@@ -1,5 +1,7 @@
 //! Monotonic time from the architecture counter.
 
+#![forbid(unsafe_code)]
+
 /// Reads a monotonic tick count.
 pub fn ticks() -> u64 {
     crate::arch::read_ticks()

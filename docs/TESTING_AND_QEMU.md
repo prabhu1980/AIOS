@@ -1,15 +1,15 @@
 # Testing and QEMU
 
-Cycle 1 is proven on the host and in disposable QEMU guests.
+Cycle 2 is proven on the host and in disposable QEMU guests.
 
 ## Host checks
 
 ```bash
 ./tests/host.sh    # cargo test --workspace --exclude aios-boot
-./tests/lint.sh    # cargo fmt --check && cargo clippy -- -D warnings
+./tests/lint.sh    # toolchain pin, L1 boundary, fmt, clippy
 ```
 
-Host tests cover contracts, the Cycle 1 serialized `&mut self` ring queue, stream handles, recovery transitions, high-volume IPC, revocation and generation-bumped slot reuse, and the seed loop against a fake platform. Multi-core lock-free concurrency arrives in later cycles.
+Host tests cover contracts, the serialized ring queue, stream handles, Prāṇa admission and energy, Apāna quarantine leaks, Samāna cadence balance, Vyāna isolated circulation, the Udāna 5-rung ladder under fault injection, A/B rollback verdicts, and the Cycle 2 seed loop.
 
 ## UEFI images
 
@@ -24,26 +24,27 @@ cargo build -p aios-boot --release --target aarch64-unknown-uefi
 
 - machine `q35`
 - OVMF firmware
-- serial log checked for the seed loop
+- serial log checked for the Cycle 2 vital loop
 
 `AArch64`:
 
 - machine `virt`
 - CPU `cortex-a72`
 - AAVMF firmware
-- serial log checked for the same seed loop
+- serial log checked for the same vital loop
 
 ```bash
 ./tests/qemu-x86_64.sh
 ./tests/qemu-aarch64.sh
 ```
 
-Each script builds the image, boots headless, waits for `AIOS_CYCLE1_COMPLETE`, asserts the required serial markers in order, and rejects panic, seed-loop failure, or `watchdog disable failed` text.
-
-Cycle 1 QEMU proves the seed loop on a serialized kernel queue. The user-durable seed record is persisted by the runtime store. Completion is printed only after the final UEFI watchdog disable succeeds. The guest does not yet prove hardware address-space isolation, disk-backed durability, or multi-core concurrency.
+Each script builds the image, boots headless, waits for `AIOS_CYCLE2_COMPLETE`, asserts the required serial markers in order, and rejects panic, seed-loop failure, Prāṇamaya failure, or `watchdog disable failed` text.
 
 ## Required serial markers
 
+- `boot slot A`
+- `boot slot contract: A active, B reserved`
+- `AIOS 0.2 Pranamaya vital sheath`
 - `AIOS 0.1 Anandamaya core`
 - `stillness: armed`
 - `cadence rings: reflex vital intelligence background`
@@ -54,10 +55,23 @@ Cycle 1 QEMU proves the seed loop on a serialized kernel queue. The user-durable
 - `fault injected`
 - `supervisor detected fault`
 - `recovery restart`
-- `health verified`
 - `AIOS status: sample entity healthy after bounded restart`
+- `prana: admission bounded`
+- `prana: heartbeat live`
+- `prana: energy budget enforced`
+- `samana: cadence balance ok`
+- `vyana: isolated circulation ok`
+- `apana: quarantine clean`
+- `udana: fault injected`
+- `udana: rung 1 retry`
+- `udana: rung 2 restart`
+- `udana: rung 3 quarantine fallback`
+- `udana: rung 4 ab rollback verdict`
+- `udana: rung 5 santa`
+- `pranamaya: health verified`
+- `AIOS status: pranamaya vital sheath healthy`
 - `stillness: enter`
-- `AIOS_CYCLE1_COMPLETE`
+- `AIOS_CYCLE2_COMPLETE`
 
 ## Determinism
 

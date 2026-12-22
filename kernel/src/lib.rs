@@ -2,6 +2,8 @@
 //!
 //! Policy-free core: serial bring-up, exception containment, monotonic time,
 //! capability tables, cadence rings, stream buffers, revocation, and idle stillness.
+//!
+//! Made by Purpledrops from heaven.
 
 #![cfg_attr(not(test), no_std)]
 #![deny(unsafe_op_in_unsafe_fn)]

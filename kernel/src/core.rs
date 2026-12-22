@@ -1,5 +1,7 @@
 //! Kernel object: cadence rings, capabilities, streams, and admitted holders.
 
+#![forbid(unsafe_code)]
+
 use aios_contracts::{
     CadenceBand, CapabilityHandle, EntityId, FlowMeta, IpcMessage, Rights, RingError, Signal,
     SignalHandle, SignalRing, StreamError,
@@ -12,8 +14,8 @@ use crate::streams::StreamPool;
 /// Ring depth for each cadence band.
 pub const RING_DEPTH: usize = 16;
 
-/// Cycle 1 holder slots. Identities are opaque `EntityId` values admitted at runtime.
-const MAX_HOLDERS: usize = 5;
+/// Holder slots. Identities are opaque `EntityId` values admitted at runtime.
+pub const MAX_HOLDERS: usize = 12;
 /// Pending mailbox depth. Large enough to hold every queued cadence signal.
 const PENDING_DEPTH: usize = RING_DEPTH * 4;
 
@@ -122,6 +124,26 @@ impl Kernel {
     /// Live stream slots. Used by tests to prove reclamation.
     pub fn stream_slots_in_use(&self) -> usize {
         self.streams.live_count()
+    }
+
+    /// Live holder slots. Used by tests to prove Laya leaves no admitted entity.
+    pub fn holder_slots_in_use(&self) -> usize {
+        self.holders
+            .iter()
+            .filter(|holder| holder.is_some())
+            .count()
+    }
+
+    /// True when `entity` currently occupies a holder slot.
+    pub fn is_admitted(&self, entity: EntityId) -> bool {
+        self.holder_index(entity).is_some()
+    }
+
+    /// Pending mailbox occupancy for an admitted entity.
+    pub fn pending_len(&self, entity: EntityId) -> usize {
+        self.holder_index(entity)
+            .map(|index| self.pending_len[index])
+            .unwrap_or(0)
     }
 
     fn authorize(&self, caller: CallerContext) -> Result<EntityId, RingError> {
@@ -749,6 +771,19 @@ mod tests {
             assert_eq!(kernel.stream_slots_in_use(), 0);
             let _ = cycle;
         }
+    }
+
+    #[test]
+    fn holder_slots_track_admit_and_revoke() {
+        let mut kernel = Kernel::new();
+        assert_eq!(kernel.holder_slots_in_use(), 0);
+        let _ = kernel.admit(SAMPLE).unwrap();
+        assert_eq!(kernel.holder_slots_in_use(), 1);
+        assert!(kernel.is_admitted(SAMPLE));
+        assert!(kernel.revoke_entity(SAMPLE));
+        assert_eq!(kernel.holder_slots_in_use(), 0);
+        assert!(!kernel.is_admitted(SAMPLE));
+        assert_eq!(kernel.pending_len(SAMPLE), 0);
     }
 
     #[test]

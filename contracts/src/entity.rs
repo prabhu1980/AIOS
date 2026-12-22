@@ -15,6 +15,18 @@ impl EntityId {
     pub const CONSOLE: Self = Self(3);
     /// Cycle 1 audit observer. Used to prove unrelated stream denial.
     pub const AUDIT: Self = Self(4);
+    /// Cycle 2 serial transport entity.
+    pub const SERIAL: Self = Self(5);
+    /// Cycle 2 block transport entity.
+    pub const BLOCK: Self = Self(6);
+    /// Cycle 2 clock entity.
+    pub const CLOCK: Self = Self(7);
+    /// Cycle 2 entropy entity.
+    pub const ENTROPY: Self = Self(8);
+    /// Cycle 2 VirtIO-class transport entity.
+    pub const VIRTIO: Self = Self(9);
+    /// Cycle 2 degraded fallback entity.
+    pub const FALLBACK: Self = Self(10);
 
     /// Returns the raw numeric identity.
     pub const fn raw(self) -> u64 {

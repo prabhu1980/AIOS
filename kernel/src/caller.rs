@@ -1,5 +1,7 @@
 //! Kernel-minted caller identity. Entities cannot forge this token.
 
+#![forbid(unsafe_code)]
+
 use aios_contracts::EntityId;
 
 /// Sealed caller token. Only the kernel can mint a live context.

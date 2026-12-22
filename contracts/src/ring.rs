@@ -1,13 +1,8 @@
 //! Serialized Cycle 1 signal ring.
 //!
-//! Head and tail are atomic. The ring never busy-waits.
-//! `push` and `pop` take `&mut self`, so Cycle 1 is a serialized exclusive
-//! queue. Multi-core lock-free concurrency arrives in later cycles.
-//! `unsafe` in this module only publishes initialized `Signal` slots.
-
-use core::cell::UnsafeCell;
-use core::mem::MaybeUninit;
-use core::sync::atomic::{AtomicUsize, Ordering};
+//! `push` and `pop` take `&mut self`, so the queue is exclusive and serialized.
+//! Multi-core lock-free concurrency arrives in later cycles.
+//! Slots are `Option<Signal>` so this module stays in safe Rust.
 
 use crate::flow::Backpressure;
 use crate::signal::Signal;
@@ -27,18 +22,18 @@ pub enum RingError {
 
 /// Bounded Cycle 1 ring queue. `N` must be a power of two.
 pub struct SignalRing<const N: usize> {
-    slots: [UnsafeCell<MaybeUninit<Signal>>; N],
-    head: AtomicUsize,
-    tail: AtomicUsize,
+    slots: [Option<Signal>; N],
+    head: usize,
+    tail: usize,
 }
 
 impl<const N: usize> SignalRing<N> {
     /// Empty ring. `N` must be a power of two and at least 2.
     pub const fn new() -> Self {
         Self {
-            slots: [const { UnsafeCell::new(MaybeUninit::uninit()) }; N],
-            head: AtomicUsize::new(0),
-            tail: AtomicUsize::new(0),
+            slots: [None; N],
+            head: 0,
+            tail: 0,
         }
     }
 
@@ -49,9 +44,7 @@ impl<const N: usize> SignalRing<N> {
 
     /// Occupied slots.
     pub fn len(&self) -> usize {
-        let tail = self.tail.load(Ordering::Acquire);
-        let head = self.head.load(Ordering::Acquire);
-        tail.wrapping_sub(head)
+        self.tail.wrapping_sub(self.head)
     }
 
     /// True when no signals are queued.
@@ -76,18 +69,12 @@ impl<const N: usize> SignalRing<N> {
         if N < 2 || !N.is_power_of_two() {
             return Err(RingError::Full);
         }
-        let tail = self.tail.load(Ordering::Relaxed);
-        let head = self.head.load(Ordering::Acquire);
-        if tail.wrapping_sub(head) >= N {
+        if self.len() >= N {
             return Err(RingError::Full);
         }
-        let index = tail & (N - 1);
-        // SAFETY: `&mut self` gives exclusive producer access to this slot
-        // until the release store of tail.
-        unsafe {
-            (*self.slots[index].get()).write(signal);
-        }
-        self.tail.store(tail.wrapping_add(1), Ordering::Release);
+        let index = self.tail & (N - 1);
+        self.slots[index] = Some(signal);
+        self.tail = self.tail.wrapping_add(1);
         Ok(())
     }
 
@@ -96,22 +83,19 @@ impl<const N: usize> SignalRing<N> {
         if N < 2 || !N.is_power_of_two() {
             return Err(RingError::Empty);
         }
-        let head = self.head.load(Ordering::Relaxed);
-        let tail = self.tail.load(Ordering::Acquire);
-        if head == tail {
+        if self.head == self.tail {
             return Err(RingError::Empty);
         }
-        let index = head & (N - 1);
-        // SAFETY: the slot stays initialized until `pop` advances head.
-        let signal = unsafe { (*self.slots[index].get()).assume_init() };
-        Ok(signal)
+        let index = self.head & (N - 1);
+        self.slots[index].ok_or(RingError::Empty)
     }
 
     /// Pops a signal. Returns `Empty` instead of waiting.
     pub fn pop(&mut self) -> Result<Signal, RingError> {
         let signal = self.peek()?;
-        let head = self.head.load(Ordering::Relaxed);
-        self.head.store(head.wrapping_add(1), Ordering::Release);
+        let index = self.head & (N - 1);
+        self.slots[index] = None;
+        self.head = self.head.wrapping_add(1);
         Ok(signal)
     }
 }

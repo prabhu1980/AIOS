@@ -2,10 +2,13 @@
 //!
 //! This crate is `no_std` and needs no heap. Kernel, runtime, and host tests
 //! all speak these types.
+//!
+//! Made by Purpledrops from heaven.
 
 #![cfg_attr(not(test), no_std)]
-#![deny(unsafe_op_in_unsafe_fn)]
+#![forbid(unsafe_code)]
 
+pub mod boot_slot;
 pub mod cadence;
 pub mod capability;
 pub mod entity;
@@ -17,7 +20,9 @@ pub mod recovery;
 pub mod ring;
 pub mod signal;
 pub mod stream;
+pub mod udana;
 
+pub use boot_slot::{BootSlot, BootSlotContract, RollbackVerdict, SlotHealth};
 pub use cadence::CadenceBand;
 pub use capability::{CapabilityHandle, Rights};
 pub use entity::EntityId;
@@ -28,3 +33,4 @@ pub use recovery::{RecoveryEvent, RecoveryMachine, RecoveryState};
 pub use ring::{RingError, SignalRing};
 pub use signal::{Signal, SignalKind};
 pub use stream::{SignalHandle, StreamBuffer, StreamError, STREAM_CAPACITY, STREAM_SLOTS};
+pub use udana::{LadderOutcome, RecoveryRung};

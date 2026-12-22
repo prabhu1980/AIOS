@@ -90,7 +90,15 @@ Cycle 1 writes one `user-durable` record through the runtime storage abstraction
 
 ## L4 · Prāṇamaya — vitality
 
-Prāṇamaya supervises entities, schedules work, and heals faults on a deterministic ladder that works offline. Cycle 1 includes a thin supervisor: detect fault, restart within budget, verify health, roll back if the budget is spent. The 5-rung ladder hardens in Cycle 2.
+Prāṇamaya lives outside L1. The `pranamaya` crate owns admission bounds, heartbeat probes, energy budgets, cadence scheduling, isolated drivers, quarantine, and the Udāna 5-rung ladder. It calls L1 only through sealed `CallerContext` tokens.
+
+| Prāṇa | Invariant |
+| --- | --- |
+| Prāṇa | Bounded admission, heartbeat liveness, dispatch energy so no entity starves or monopolizes |
+| Apāna | Quarantine and `Laya` dissolution with zero leaked slots or stale messages |
+| Samāna | `Reflex > Vital > Intelligence > Background` with anti-starvation and hysteresis backpressure |
+| Vyāna | Capability-scoped serial, block, clock, entropy, and VirtIO-class transports plus `StreamBuffer` circulation |
+| Udāna | Offline retry, restart, quarantine fallback, A/B rollback verdict, and `Śānta` |
 
 ## L5 · Annamaya — outer world
 
@@ -103,8 +111,9 @@ Annamaya is the human and device surface. Cycle 1 uses a serial text console onl
 | `contracts` | All | Shared `no_std` types and state machines |
 | `boot` | L1 | UEFI entry and A/B stub |
 | `kernel` | L1 | HAL, stillness, capabilities, rings, streams, revocation |
-| `runtime` | L4/L5 seed | Sample entity, supervisor, storage, console text |
+| `pranamaya` | L4 | Supervisor, scheduler, isolated transport, 5-rung ladder |
+| `runtime` | L4/L5 seed | Sample entity, supervisor, storage, console text, vital loop |
 
 ## Unsafe policy
 
-`unsafe` lives in HAL seams: port I/O, MMIO, interrupt tables, and UEFI table walks. Each block carries a safety comment. `contracts/src/ring.rs` contains two audited `unsafe` slot-init/read blocks with safety comments. Runtime stays safe Rust.
+`unsafe` lives in HAL seams: port I/O, MMIO, interrupt tables, and UEFI table walks. Each block carries a `// SAFETY:` comment. Pure logic crates `contracts`, kernel logic modules, `pranamaya`, and `runtime` use `#![forbid(unsafe_code)]`.

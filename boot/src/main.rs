@@ -1,4 +1,6 @@
-//! UEFI A/B boot stub. Slot A is the Cycle 1 image.
+//! UEFI A/B boot stub. Slot A is the Cycle 2 image.
+//!
+//! Made by Purpledrops from heaven.
 
 #![cfg_attr(target_os = "uefi", no_std)]
 #![cfg_attr(target_os = "uefi", no_main)]
@@ -112,6 +114,10 @@ mod uefi_boot {
         arch::halt();
     }
 
+    static mut KERNEL: Kernel = Kernel::new();
+    static mut STORE: aios_runtime::storage::MemoryStore =
+        aios_runtime::storage::MemoryStore::new();
+
     #[no_mangle]
     pub extern "efiapi" fn efi_main(
         _image: *mut core::ffi::c_void,
@@ -122,15 +128,22 @@ mod uefi_boot {
             fail_boot();
         }
         serial::writeln("boot slot A");
+        serial::writeln("boot slot contract: A active, B reserved");
         let mut platform = KernelPlatform;
-        let mut kernel = Kernel::new();
-        let mut store = aios_runtime::storage::MemoryStore::new();
-        let seed_ok = run_seed_loop(&mut platform, &mut kernel, &mut store);
+        // SAFETY: boot is single-threaded and this is the only mutable borrow of
+        // the static kernel and seed store for the life of the image.
+        let seed_ok = unsafe {
+            run_seed_loop(
+                &mut platform,
+                &mut *core::ptr::addr_of_mut!(KERNEL),
+                &mut *core::ptr::addr_of_mut!(STORE),
+            )
+        };
         if disable_watchdog(table.cast::<SystemTable>()).is_err() {
             fail_boot();
         }
         if seed_ok {
-            serial::writeln("AIOS_CYCLE1_COMPLETE");
+            serial::writeln("AIOS_CYCLE2_COMPLETE");
         }
         enter_stillness();
     }

@@ -1,8 +1,10 @@
 //! Kernel capability table.
 
+#![forbid(unsafe_code)]
+
 use aios_contracts::{CapabilityHandle, EntityId, Rights};
 
-const MAX_SLOTS: usize = 32;
+const MAX_SLOTS: usize = 64;
 const VACANT: EntityId = EntityId(u64::MAX);
 
 #[derive(Clone, Copy)]

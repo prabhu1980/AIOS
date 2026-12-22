@@ -1,5 +1,7 @@
 //! Kernel pool of capability-scoped stream buffers.
 
+#![forbid(unsafe_code)]
+
 use aios_contracts::{EntityId, Rights, SignalHandle, StreamBuffer, StreamError, STREAM_SLOTS};
 
 use crate::capability::CapabilityTable;

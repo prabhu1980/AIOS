@@ -5,7 +5,7 @@ on:
   pull_request:
 
 jobs:
-  cycle1:
+  cycle2:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -19,5 +19,5 @@ jobs:
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
             qemu-system-x86 qemu-system-arm ovmf qemu-efi-aarch64 \
             mtools dosfstools
-      - name: Cycle 1 suite twice
+      - name: Cycle 2 suite twice
         run: ./tests/check-twice.sh

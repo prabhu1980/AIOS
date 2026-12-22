@@ -4,8 +4,8 @@ use crate::capability::{CapabilityHandle, Rights};
 
 /// Maximum bytes in one Cycle 1 stream buffer.
 pub const STREAM_CAPACITY: usize = 4096;
-/// Number of kernel stream slots in Cycle 1.
-pub const STREAM_SLOTS: usize = 4;
+/// Number of kernel stream slots. Cycle 2 circulation needs a wider pool.
+pub const STREAM_SLOTS: usize = 8;
 
 /// Handle that names a shared stream. The bytes stay in the buffer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
