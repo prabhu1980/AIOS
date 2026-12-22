@@ -197,6 +197,9 @@ impl<C: Copy, A: Copy> VitalEngine<C, A> {
             if let Some((caller, cap)) = report.restarted {
                 self.forget(entity_id);
                 if !self.remember(entity_id, caller, cap) {
+                    let _ =
+                        self.apana
+                            .release_both(kernel, self.authority, &mut self.prana, entity_id);
                     outcome = LadderOutcome::Escalate(RecoveryRung::Restart);
                     break;
                 }
@@ -204,6 +207,12 @@ impl<C: Copy, A: Copy> VitalEngine<C, A> {
             if report.outcome == LadderOutcome::Degraded {
                 if let Some((caller, cap)) = report.fallback {
                     if !self.remember(fallback_id, caller, cap) {
+                        let _ = self.apana.release_both(
+                            kernel,
+                            self.authority,
+                            &mut self.prana,
+                            fallback_id,
+                        );
                         outcome = LadderOutcome::Escalate(RecoveryRung::QuarantineFallback);
                         break;
                     }
@@ -213,6 +222,12 @@ impl<C: Copy, A: Copy> VitalEngine<C, A> {
                 }
             } else if let Some((caller, cap)) = report.fallback {
                 if !self.remember(fallback_id, caller, cap) {
+                    let _ = self.apana.release_both(
+                        kernel,
+                        self.authority,
+                        &mut self.prana,
+                        fallback_id,
+                    );
                     outcome = LadderOutcome::Escalate(RecoveryRung::QuarantineFallback);
                     break;
                 }
@@ -232,7 +247,9 @@ impl<C: Copy, A: Copy> VitalEngine<C, A> {
         fallback: EntityId,
     ) -> bool {
         self.caller(fallback)
-            .map(|(caller, _)| kernel.caller_is_live(caller))
+            .map(|(caller, _)| {
+                kernel.caller_is_live(caller) && K::caller_entity(caller) == fallback
+            })
             .unwrap_or(false)
     }
 
@@ -264,17 +281,20 @@ impl<C: Copy, A: Copy> VitalEngine<C, A> {
         kernel: &mut K,
         entity: EntityId,
     ) -> bool {
-        if self
+        match self
             .apana
             .quarantine(kernel, self.authority, &mut self.prana, entity)
-            .is_err()
         {
-            self.remember_pending_containment(entity);
-            return false;
+            Ok(()) | Err(crate::apana::ApanaError::QuarantineFull) => {
+                self.clear_pending_containment(entity);
+                self.forget(entity);
+                true
+            }
+            Err(crate::apana::ApanaError::RevokeFailed) => {
+                self.remember_pending_containment(entity);
+                false
+            }
         }
-        self.clear_pending_containment(entity);
-        self.forget(entity);
-        true
     }
 
     /// One living pulse: clock, liveness, scheduled dispatch with Ojas.
@@ -886,6 +906,106 @@ mod tests {
             "{second:?}"
         );
         assert!(second.is_ok(), "{second:?}");
+    }
+
+    #[test]
+    fn persistent_fault_restart_dispatches_with_replacement_caller() {
+        let mut kernel = Kernel::new();
+        let authority = kernel.mint_vitality().unwrap();
+        let mut engine =
+            VitalEngine::<aios_kernel::CallerContext, aios_kernel::VitalityAuthority>::new(
+                authority,
+            );
+        let mut clock = StepClock::new(1);
+        let (original, _) = engine.admit(&mut kernel, EntityId::SAMPLE, 8).unwrap();
+        engine
+            .submit_work(crate::samana::Work {
+                entity: EntityId::SAMPLE,
+                band: aios_contracts::CadenceBand::Vital,
+                cost: core::num::NonZeroU32::new(1).unwrap(),
+            })
+            .unwrap();
+        engine.record_heartbeat(EntityId::SAMPLE, &clock).unwrap();
+        assert_eq!(
+            engine
+                .spanda_tick(&mut kernel, &clock)
+                .unwrap()
+                .work
+                .unwrap()
+                .entity,
+            EntityId::SAMPLE
+        );
+
+        engine.sample.inject(crate::udana::FaultKind::Persistent);
+        engine.udana = crate::udana::Udana::new(0, 1);
+        let mut sample = engine.sample;
+        let mut fallback = engine.fallback;
+        assert_eq!(
+            engine.request_recovery(&mut kernel, &mut sample, &mut fallback),
+            aios_contracts::LadderOutcome::Recovered(aios_contracts::RecoveryRung::Restart)
+        );
+        engine.sample = sample;
+        engine.fallback = fallback;
+        let (fresh, _) = engine.caller(EntityId::SAMPLE).expect("replacement caller");
+        assert_ne!(fresh, original);
+        assert!(kernel.caller_is_live(fresh));
+
+        clock.advance();
+        engine.record_heartbeat(EntityId::SAMPLE, &clock).unwrap();
+        engine
+            .submit_work(crate::samana::Work {
+                entity: EntityId::SAMPLE,
+                band: aios_contracts::CadenceBand::Vital,
+                cost: core::num::NonZeroU32::new(1).unwrap(),
+            })
+            .unwrap();
+        let report = engine.spanda_tick(&mut kernel, &clock).unwrap();
+        assert_eq!(report.work.unwrap().entity, EntityId::SAMPLE);
+    }
+
+    #[test]
+    fn quarantine_full_does_not_starve_healthy_dispatch() {
+        let mut kernel = Kernel::new();
+        let authority = kernel.mint_vitality().unwrap();
+        let mut engine =
+            VitalEngine::<aios_kernel::CallerContext, aios_kernel::VitalityAuthority>::new(
+                authority,
+            );
+        let mut clock = StepClock::new(1);
+        engine.admit(&mut kernel, EntityId::CORE, 8).unwrap();
+        engine.admit(&mut kernel, EntityId::SAMPLE, 8).unwrap();
+        for id in 0..12u64 {
+            engine
+                .apana
+                .quarantine(
+                    &mut kernel,
+                    engine.authority,
+                    &mut engine.prana,
+                    EntityId(400 + id),
+                )
+                .unwrap();
+        }
+        assert!(engine.apana.is_full());
+        engine.record_heartbeat(EntityId::CORE, &clock).unwrap();
+        for _ in 0..6 {
+            clock.advance();
+            engine.record_heartbeat(EntityId::CORE, &clock).unwrap();
+        }
+        let expired = engine.spanda_tick(&mut kernel, &clock);
+        assert!(expired.is_ok(), "{expired:?}");
+        assert!(engine.apana.is_admission_frozen());
+        assert!(!kernel.is_admitted(EntityId::SAMPLE));
+        engine
+            .submit_work(crate::samana::Work {
+                entity: EntityId::CORE,
+                band: aios_contracts::CadenceBand::Vital,
+                cost: core::num::NonZeroU32::new(1).unwrap(),
+            })
+            .unwrap();
+        clock.advance();
+        engine.record_heartbeat(EntityId::CORE, &clock).unwrap();
+        let report = engine.spanda_tick(&mut kernel, &clock).unwrap();
+        assert_eq!(report.work.unwrap().entity, EntityId::CORE);
     }
 
     #[test]
