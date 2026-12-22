@@ -10,7 +10,7 @@ AIOS grows **inside-out** through five Pañca Kośa layers. The core stays still
 
 | Layer | Kośa | Role |
 | --- | --- | --- |
-| L1 | **Ānandamaya** | Ultra-minimal `no_std` microkernel and UEFI A/B boot stub. Hardware-isolated address spaces, capability handles, zero-copy capability IPC, cadence signal rings, interrupts, monotonic time, and true idle stillness (`HLT` / `WFI`). |
+| L1 | **Ānandamaya** | Ultra-minimal `no_std` microkernel and UEFI A/B boot stub. Capability handles, sealed caller identity, zero-copy capability IPC, cadence signal rings, monotonic time, and true idle stillness (`HLT` / `WFI`). |
 | L2 | **Vijñānamaya** | Discerning intellect: system truth, live introspection, tamper-evident audit, local-first diagnostics. Hardened in Cycle 4. |
 | L3 | **Manomaya** | Coordinating mind and memory: four durable state classes, structured local memory, intent coordination, stillness/focus governor. Hardened in Cycle 3. |
 | L4 | **Prāṇamaya** | Vital engine: entity supervisor, scheduler, isolated drivers, deterministic 5-rung self-healing ladder that works offline. Hardened in Cycle 2. |
@@ -20,13 +20,15 @@ L1 carries no drivers policy, no UI, no model weights, and no worldly policy. It
 
 ## Cycle 1 — AIOS 0.1
 
-Cycle 1 is the first breath:
+Cycle 1 is the first breath. It proves:
 
 1. Silent boot of the Ānandamaya core.
-2. Capability IPC round-trip on cadence rings, including a live QEMU check.
-3. A sample entity publishes an `IntrospectionReport` and writes a durable user record.
-4. Controlled fault injection, supervisor detection, bounded restart, health verification, and one calm serial status report.
-5. The core enters stillness.
+2. Capability IPC on serialized `&mut self` cadence queues, including a live QEMU check.
+3. A sample entity publishes an `IntrospectionReport` and writes a RAM-only seed record.
+4. In-process, capability-checked seed entities, controlled fault injection, bounded restart, and one calm serial status report.
+5. Real `HLT` / `WFI` stillness after the firmware watchdog is disabled.
+
+Cycles 2–5 add hardware address-space isolation, disk-backed durable store, and multi-core lock-free concurrency.
 
 ## PDCA roadmap
 
@@ -51,7 +53,7 @@ tests/        Host, lint, and headless QEMU runners
 
 ## Quickstart
 
-Requirements: Rust 1.83 with `x86_64-unknown-uefi` and `aarch64-unknown-uefi`, QEMU, OVMF, and AAVMF.
+Requirements: Rust 1.83 with `x86_64-unknown-uefi` and `aarch64-unknown-uefi`, QEMU, OVMF, AAVMF, `mtools`, and `dosfstools`.
 
 ```bash
 rustup target add x86_64-unknown-uefi aarch64-unknown-uefi

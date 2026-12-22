@@ -19,6 +19,10 @@ pub enum RingError {
     Full,
     /// No signal available.
     Empty,
+    /// Caller or capability is not authorized.
+    Denied,
+    /// Destination is not a live holder.
+    Invalid,
 }
 
 /// Bounded lock-free ring. `N` must be a power of two.

@@ -12,12 +12,14 @@ The Cycle 1 core provides only:
 - Serial console for bring-up
 - Exception and panic containment
 - Monotonic time
-- Hardware-facing address-space identity
+- Sealed caller identity minted by the kernel
 - Capability handles
 - Zero-copy capability IPC
 - Cadence signal rings
 - Stream buffers for bulk flow
 - True idle stillness
+
+Cycle 1 proves a serialized `&mut self` ring queue, RAM-only seed records, in-process capability-checked seed entities, and real `HLT` / `WFI` stillness. Hardware address-space isolation, disk-backed durable store, and multi-core lock-free concurrency arrive in later cycles.
 
 The kernel contains no device policy, no UI, no model weights, and no application logic.
 
@@ -58,11 +60,11 @@ Vijñānamaya can later observe this live flow without scraping unstructured log
 
 ### Capability IPC
 
-An entity speaks only through handles it holds. A handle names a slot, a generation, and rights. The kernel checks the handle before it moves a signal or maps a stream. Zero-copy means the receiver is granted a view of the same `StreamBuffer`, not a duplicated payload.
+An entity speaks only through a kernel-minted `CallerContext` and handles it holds. A handle names a slot, a generation, and rights. The kernel checks the sealed caller and the handle before it moves a signal or maps a stream. Zero-copy means the owner grants the receiver a read handle on the same `StreamBuffer`. The receiver reads under its own authority. The bytes are not copied through the ring.
 
 ### Address spaces
 
-Each entity has an address-space identity. Cycle 1 records that identity and gates stream mapping by capability. HAL seams exist for `x86_64` QEMU `q35` + OVMF and `AArch64` QEMU `virt` + AAVMF / `cortex-a72`.
+Each entity has an address-space identity in the Cycle 1 contract. Cycle 1 gates stream mapping by capability inside one boot image. Hardware page-table isolation is a later HAL step. HAL seams exist for `x86_64` QEMU `q35` + OVMF and `AArch64` QEMU `virt` + AAVMF / `cortex-a72`.
 
 ### Boot
 

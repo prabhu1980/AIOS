@@ -3,42 +3,55 @@
 use aios_contracts::{
     CapabilityHandle, EntityId, IpcMessage, RingError, Signal, SignalHandle, StreamError,
 };
-use aios_kernel::Kernel;
+use aios_kernel::{CallerContext, Kernel};
 
 use crate::seed::SeedKernel;
 
 impl SeedKernel for Kernel {
-    fn grant_endpoint(&mut self, owner: EntityId) -> Option<CapabilityHandle> {
-        Kernel::grant_endpoint(self, owner)
+    fn admit(&mut self, entity: EntityId) -> Option<(CallerContext, CapabilityHandle)> {
+        Kernel::admit(self, entity)
     }
 
-    fn ipc_send(&mut self, message: IpcMessage) -> Result<u64, RingError> {
-        Kernel::ipc_send(self, message)
+    fn ipc_send(&mut self, caller: CallerContext, message: IpcMessage) -> Result<u64, RingError> {
+        Kernel::ipc_send(self, caller, message)
     }
 
     fn ipc_recv(
         &mut self,
-        holder: EntityId,
+        caller: CallerContext,
         capability: CapabilityHandle,
     ) -> Result<Signal, RingError> {
-        Kernel::ipc_recv(self, holder, capability)
+        Kernel::ipc_recv(self, caller, capability)
     }
 
-    fn alloc_stream(&mut self, owner: EntityId) -> Option<SignalHandle> {
-        Kernel::alloc_stream(self, owner)
+    fn alloc_stream(&mut self, caller: CallerContext) -> Option<SignalHandle> {
+        Kernel::alloc_stream(self, caller)
+    }
+
+    fn grant_stream_read(
+        &mut self,
+        caller: CallerContext,
+        handle: SignalHandle,
+        receiver: EntityId,
+    ) -> Option<SignalHandle> {
+        Kernel::grant_stream_read(self, caller, handle, receiver)
     }
 
     fn stream_write(
         &mut self,
-        holder: EntityId,
+        caller: CallerContext,
         handle: SignalHandle,
         data: &[u8],
     ) -> Result<(), StreamError> {
-        Kernel::stream_write(self, holder, handle, data)
+        Kernel::stream_write(self, caller, handle, data)
     }
 
-    fn stream_read(&self, holder: EntityId, handle: SignalHandle) -> Result<&[u8], StreamError> {
-        Kernel::stream_read(self, holder, handle)
+    fn stream_read(
+        &self,
+        caller: CallerContext,
+        handle: SignalHandle,
+    ) -> Result<&[u8], StreamError> {
+        Kernel::stream_read(self, caller, handle)
     }
 
     fn persist_user_record(&mut self, data: &[u8]) -> bool {

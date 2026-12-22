@@ -7,8 +7,9 @@ cd "$ROOT"
 
 OUT="$ROOT/tests/out"
 mkdir -p "$OUT"
-LOG="$OUT/qemu-x86_64.log"
-IMG="$OUT/aios-x86_64.img"
+SUFFIX="$(run_suffix)"
+LOG="$OUT/qemu-x86_64${SUFFIX}.log"
+IMG="$OUT/aios-x86_64${SUFFIX}.img"
 FW="$OUT/fw-x86_64"
 mkdir -p "$FW"
 
@@ -31,7 +32,7 @@ qemu-system-x86_64 \
   -drive if=none,id=esp,format=raw,file="$IMG" \
   -device virtio-blk-pci,drive=esp \
   -display none -serial file:"$LOG" -monitor none -no-reboot \
-  >/dev/null 2>"$OUT/qemu-x86_64.err" &
+  >/dev/null 2>"$OUT/qemu-x86_64${SUFFIX}.err" &
 pid=$!
 
 if ! wait_for_complete "$LOG" "$pid" 40; then
@@ -39,7 +40,7 @@ if ! wait_for_complete "$LOG" "$pid" 40; then
   wait "$pid" 2>/dev/null || true
   echo "x86_64 QEMU boot did not complete" >&2
   cat "$LOG" >&2 || true
-  cat "$OUT/qemu-x86_64.err" >&2 || true
+  cat "$OUT/qemu-x86_64${SUFFIX}.err" >&2 || true
   exit 1
 fi
 

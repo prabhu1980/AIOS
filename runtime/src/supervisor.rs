@@ -27,8 +27,14 @@ impl Supervisor {
         if entity.report().health != Health::Failed {
             return entity.is_healthy();
         }
-        if self.machine.apply(RecoveryEvent::FaultDetected).is_err() {
-            return false;
+        match self.machine.state() {
+            RecoveryState::Healthy => {
+                if self.machine.apply(RecoveryEvent::FaultDetected).is_err() {
+                    return false;
+                }
+            }
+            RecoveryState::Fault => {}
+            _ => return false,
         }
         if self.machine.apply(RecoveryEvent::Diagnosed).is_err() {
             return false;
@@ -88,5 +94,19 @@ mod tests {
         assert_eq!(entity.generation(), generation);
         assert!(!entity.is_healthy());
         assert_eq!(supervisor.state(), RecoveryState::Rollback);
+    }
+
+    #[test]
+    fn failed_verify_retries_within_budget() {
+        let mut entity = SampleEntity::new();
+        let mut supervisor = Supervisor::new();
+        entity.inject_fault();
+        entity.fail_next_restart();
+        assert!(!supervisor.heal(&mut entity));
+        assert_eq!(supervisor.state(), RecoveryState::Fault);
+        assert!(!entity.is_healthy());
+        assert!(supervisor.heal(&mut entity));
+        assert_eq!(supervisor.state(), RecoveryState::Healthy);
+        assert!(entity.is_healthy());
     }
 }

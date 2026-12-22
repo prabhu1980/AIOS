@@ -87,6 +87,7 @@ impl RecoveryMachine {
                     RecoveryState::Fault
                 }
             }
+            (RecoveryState::Fault, RecoveryEvent::FaultDetected) => RecoveryState::Fault,
             (RecoveryState::Diagnose, RecoveryEvent::FaultDetected) => RecoveryState::Fault,
             _ => return Err(RecoveryError::InvalidTransition),
         };
@@ -134,6 +135,27 @@ mod tests {
         assert_eq!(
             machine.apply(RecoveryEvent::VerifyFailed).unwrap(),
             RecoveryState::Rollback
+        );
+    }
+
+    #[test]
+    fn failed_verify_with_budget_can_retry() {
+        let mut machine = RecoveryMachine::new(2);
+        machine.apply(RecoveryEvent::FaultDetected).unwrap();
+        machine.apply(RecoveryEvent::Diagnosed).unwrap();
+        machine.apply(RecoveryEvent::Recovered).unwrap();
+        machine.apply(RecoveryEvent::Recovered).unwrap();
+        assert_eq!(
+            machine.apply(RecoveryEvent::VerifyFailed).unwrap(),
+            RecoveryState::Fault
+        );
+        assert_eq!(machine.budget_remaining(), 1);
+        machine.apply(RecoveryEvent::Diagnosed).unwrap();
+        machine.apply(RecoveryEvent::Recovered).unwrap();
+        machine.apply(RecoveryEvent::Recovered).unwrap();
+        assert_eq!(
+            machine.apply(RecoveryEvent::VerifyPassed).unwrap(),
+            RecoveryState::Healthy
         );
     }
 

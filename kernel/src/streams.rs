@@ -4,12 +4,22 @@ use aios_contracts::{EntityId, Rights, SignalHandle, StreamBuffer, StreamError, 
 
 use crate::capability::CapabilityTable;
 
+const MAX_GRANTS: usize = 4;
+
+#[derive(Clone, Copy)]
+struct Grant {
+    live: bool,
+    holder: EntityId,
+    cap_slot: u32,
+    cap_generation: u32,
+    rights: Rights,
+}
+
 /// Fixed stream pool.
 pub struct StreamPool {
     buffers: [StreamBuffer; STREAM_SLOTS],
     owners: [EntityId; STREAM_SLOTS],
-    cap_slots: [u32; STREAM_SLOTS],
-    cap_generations: [u32; STREAM_SLOTS],
+    grants: [[Grant; MAX_GRANTS]; STREAM_SLOTS],
     live: [bool; STREAM_SLOTS],
 }
 
@@ -19,8 +29,13 @@ impl StreamPool {
         Self {
             buffers: [StreamBuffer::new(); STREAM_SLOTS],
             owners: [EntityId::CORE; STREAM_SLOTS],
-            cap_slots: [0; STREAM_SLOTS],
-            cap_generations: [0; STREAM_SLOTS],
+            grants: [[Grant {
+                live: false,
+                holder: EntityId::CORE,
+                cap_slot: 0,
+                cap_generation: 0,
+                rights: Rights::NONE,
+            }; MAX_GRANTS]; STREAM_SLOTS],
             live: [false; STREAM_SLOTS],
         }
     }
@@ -37,10 +52,49 @@ impl StreamPool {
                 let capability = caps.grant(owner, rights)?;
                 self.live[slot] = true;
                 self.owners[slot] = owner;
-                self.cap_slots[slot] = capability.slot;
-                self.cap_generations[slot] = capability.generation;
+                self.grants[slot] = [Grant {
+                    live: false,
+                    holder: EntityId::CORE,
+                    cap_slot: 0,
+                    cap_generation: 0,
+                    rights: Rights::NONE,
+                }; MAX_GRANTS];
+                self.grants[slot][0] = Grant {
+                    live: true,
+                    holder: owner,
+                    cap_slot: capability.slot,
+                    cap_generation: capability.generation,
+                    rights,
+                };
                 self.buffers[slot] = StreamBuffer::new();
                 return Some(SignalHandle::new(capability, slot as u8));
+            }
+        }
+        None
+    }
+
+    /// Grants a receiver read authority on an existing buffer.
+    pub fn grant_read(
+        &mut self,
+        caps: &mut CapabilityTable,
+        owner: EntityId,
+        handle: SignalHandle,
+        receiver: EntityId,
+    ) -> Option<SignalHandle> {
+        self.check(caps, owner, handle, Rights::WRITE).ok()?;
+        let slot = handle.slot as usize;
+        let rights = Rights::READ.union(Rights::MAP);
+        let capability = caps.grant(receiver, rights)?;
+        for grant in &mut self.grants[slot] {
+            if !grant.live {
+                *grant = Grant {
+                    live: true,
+                    holder: receiver,
+                    cap_slot: capability.slot,
+                    cap_generation: capability.generation,
+                    rights,
+                };
+                return Some(SignalHandle::new(capability, handle.slot));
             }
         }
         None
@@ -60,12 +114,12 @@ impl StreamPool {
 
     /// Reads bytes through a checked handle. The caller receives a view, not a copy
     /// of a ring payload.
-    pub fn read<'a>(
-        &'a self,
+    pub fn read(
+        &self,
         caps: &CapabilityTable,
         holder: EntityId,
         handle: SignalHandle,
-    ) -> Result<&'a [u8], StreamError> {
+    ) -> Result<&[u8], StreamError> {
         self.check(caps, holder, handle, Rights::READ)?;
         self.buffers[handle.slot as usize].read(handle)
     }
@@ -84,10 +138,17 @@ impl StreamPool {
         if !caps.check(holder, handle.capability, needed) {
             return Err(StreamError::Denied);
         }
-        if self.owners[slot] != holder
-            || self.cap_slots[slot] != handle.capability.slot
-            || self.cap_generations[slot] != handle.capability.generation
-        {
+        let matched = self.grants[slot].iter().any(|grant| {
+            grant.live
+                && grant.holder == holder
+                && grant.cap_slot == handle.capability.slot
+                && grant.cap_generation == handle.capability.generation
+                && grant.rights.contains(needed)
+        });
+        if !matched {
+            return Err(StreamError::Denied);
+        }
+        if needed.contains(Rights::WRITE) && self.owners[slot] != holder {
             return Err(StreamError::Denied);
         }
         Ok(())

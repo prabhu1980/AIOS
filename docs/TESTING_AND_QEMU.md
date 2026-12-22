@@ -38,7 +38,9 @@ cargo build -p aios-boot --release --target aarch64-unknown-uefi
 ./tests/qemu-aarch64.sh
 ```
 
-Each script builds the image, boots headless, waits for `AIOS_CYCLE1_COMPLETE`, and asserts the required serial markers.
+Each script builds the image, boots headless, waits for `AIOS_CYCLE1_COMPLETE`, asserts the required serial markers in order, and rejects panic or seed-loop failure text.
+
+Cycle 1 QEMU proves the seed loop on a serialized kernel queue with a RAM-only user record. It does not yet prove hardware address-space isolation, disk-backed durability, or multi-core concurrency.
 
 ## Required serial markers
 
@@ -63,7 +65,7 @@ Each script builds the image, boots headless, waits for `AIOS_CYCLE1_COMPLETE`, 
 ./tests/check-twice.sh
 ```
 
-This runs host tests, lints, and both QEMU boots twice. Both passes must succeed with the same markers.
+This runs host tests, lints, and both QEMU boots twice. Both passes must succeed with the same markers. Run logs are preserved as `tests/out/qemu-*-run1.log` and `tests/out/qemu-*-run2.log`.
 
 ## Firmware paths
 

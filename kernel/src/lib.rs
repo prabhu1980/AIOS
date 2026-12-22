@@ -7,6 +7,7 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 pub mod arch;
+pub mod caller;
 pub mod capability;
 pub mod core;
 pub mod serial;
@@ -14,5 +15,6 @@ pub mod stillness;
 pub mod streams;
 pub mod time;
 
+pub use crate::caller::CallerContext;
 pub use crate::core::Kernel;
 pub use stillness::{enter_stillness, idle_once};

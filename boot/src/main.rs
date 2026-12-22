@@ -35,16 +35,84 @@ mod uefi_boot {
         arch::halt();
     }
 
+    #[repr(C)]
+    struct SystemTable {
+        _hdr: [u8; 24],
+        _firmware_vendor: *const u16,
+        _firmware_revision: u32,
+        _pad: u32,
+        _console_in_handle: *mut core::ffi::c_void,
+        _con_in: *mut core::ffi::c_void,
+        _console_out_handle: *mut core::ffi::c_void,
+        _con_out: *mut core::ffi::c_void,
+        _stderr_handle: *mut core::ffi::c_void,
+        _stderr: *mut core::ffi::c_void,
+        _runtime_services: *mut core::ffi::c_void,
+        boot_services: *mut BootServices,
+    }
+
+    #[repr(C)]
+    struct BootServices {
+        _hdr: [u8; 24],
+        _raise_tpl: usize,
+        _restore_tpl: usize,
+        _allocate_pages: usize,
+        _free_pages: usize,
+        _get_memory_map: usize,
+        _allocate_pool: usize,
+        _free_pool: usize,
+        _create_event: usize,
+        _set_timer: usize,
+        _wait_for_event: usize,
+        _signal_event: usize,
+        _close_event: usize,
+        _check_event: usize,
+        _install_protocol_interface: usize,
+        _reinstall_protocol_interface: usize,
+        _uninstall_protocol_interface: usize,
+        _handle_protocol: usize,
+        _reserved: usize,
+        _register_protocol_notify: usize,
+        _locate_handle: usize,
+        _locate_device_path: usize,
+        _install_configuration_table: usize,
+        _load_image: usize,
+        _start_image: usize,
+        _exit: usize,
+        _unload_image: usize,
+        _exit_boot_services: usize,
+        _get_next_monotonic_count: usize,
+        _stall: usize,
+        set_watchdog_timer: extern "efiapi" fn(usize, u64, usize, *const u16) -> usize,
+    }
+
+    fn disable_watchdog(table: *mut SystemTable) {
+        if table.is_null() {
+            return;
+        }
+        // SAFETY: UEFI passes a live system table to efi_main. Boot services
+        // remain valid while Cycle 1 stays in boot services.
+        unsafe {
+            let boot = (*table).boot_services;
+            if boot.is_null() {
+                return;
+            }
+            let _ = ((*boot).set_watchdog_timer)(0, 0x10000, 0, core::ptr::null());
+        }
+    }
+
     #[no_mangle]
     pub extern "efiapi" fn efi_main(
         _image: *mut core::ffi::c_void,
-        _table: *mut core::ffi::c_void,
+        table: *mut core::ffi::c_void,
     ) -> usize {
         arch::init();
+        disable_watchdog(table.cast::<SystemTable>());
         serial::writeln("boot slot A");
         let mut platform = KernelPlatform;
         let mut kernel = Kernel::new();
         let _ = run_seed_loop(&mut platform, &mut kernel);
+        disable_watchdog(table.cast::<SystemTable>());
         enter_stillness();
     }
 }

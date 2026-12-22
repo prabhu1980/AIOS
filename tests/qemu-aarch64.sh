@@ -7,8 +7,9 @@ cd "$ROOT"
 
 OUT="$ROOT/tests/out"
 mkdir -p "$OUT"
-LOG="$OUT/qemu-aarch64.log"
-IMG="$OUT/aios-aarch64.img"
+SUFFIX="$(run_suffix)"
+LOG="$OUT/qemu-aarch64${SUFFIX}.log"
+IMG="$OUT/aios-aarch64${SUFFIX}.img"
 FW="$OUT/fw-aarch64"
 mkdir -p "$FW"
 
@@ -34,7 +35,7 @@ if [[ -f "$FW/AAVMF_VARS.fd" && -f "$CODE" && "$CODE" == *AAVMF* ]]; then
     -drive if=none,id=esp,format=raw,file="$IMG" \
     -device virtio-blk-device,drive=esp \
     -display none -serial file:"$LOG" -monitor none -no-reboot \
-    >/dev/null 2>"$OUT/qemu-aarch64.err" &
+    >/dev/null 2>"$OUT/qemu-aarch64${SUFFIX}.err" &
 else
   qemu-system-aarch64 \
     -machine virt -cpu cortex-a72 -m 512M \
@@ -42,7 +43,7 @@ else
     -drive if=none,id=esp,format=raw,file="$IMG" \
     -device virtio-blk-device,drive=esp \
     -display none -serial file:"$LOG" -monitor none -no-reboot \
-    >/dev/null 2>"$OUT/qemu-aarch64.err" &
+    >/dev/null 2>"$OUT/qemu-aarch64${SUFFIX}.err" &
 fi
 pid=$!
 
@@ -51,7 +52,7 @@ if ! wait_for_complete "$LOG" "$pid" 60; then
   wait "$pid" 2>/dev/null || true
   echo "AArch64 QEMU boot did not complete" >&2
   cat "$LOG" >&2 || true
-  cat "$OUT/qemu-aarch64.err" >&2 || true
+  cat "$OUT/qemu-aarch64${SUFFIX}.err" >&2 || true
   exit 1
 fi
 

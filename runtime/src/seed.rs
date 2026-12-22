@@ -13,29 +13,43 @@ use crate::supervisor::Supervisor;
 
 /// Kernel-facing services the seed loop needs.
 pub trait SeedKernel {
-    /// Grants an endpoint capability.
-    fn grant_endpoint(&mut self, owner: EntityId) -> Option<aios_contracts::CapabilityHandle>;
+    /// Admits an entity and returns a sealed caller plus endpoint.
+    fn admit(
+        &mut self,
+        entity: EntityId,
+    ) -> Option<(aios_kernel::CallerContext, aios_contracts::CapabilityHandle)>;
     /// Sends IPC.
-    fn ipc_send(&mut self, message: IpcMessage) -> Result<u64, aios_contracts::RingError>;
+    fn ipc_send(
+        &mut self,
+        caller: aios_kernel::CallerContext,
+        message: IpcMessage,
+    ) -> Result<u64, aios_contracts::RingError>;
     /// Receives IPC.
     fn ipc_recv(
         &mut self,
-        holder: EntityId,
+        caller: aios_kernel::CallerContext,
         capability: aios_contracts::CapabilityHandle,
     ) -> Result<aios_contracts::Signal, aios_contracts::RingError>;
     /// Allocates a stream.
-    fn alloc_stream(&mut self, owner: EntityId) -> Option<SignalHandle>;
+    fn alloc_stream(&mut self, caller: aios_kernel::CallerContext) -> Option<SignalHandle>;
+    /// Grants a receiver read authority on a shared buffer.
+    fn grant_stream_read(
+        &mut self,
+        caller: aios_kernel::CallerContext,
+        handle: SignalHandle,
+        receiver: EntityId,
+    ) -> Option<SignalHandle>;
     /// Writes a stream.
     fn stream_write(
         &mut self,
-        holder: EntityId,
+        caller: aios_kernel::CallerContext,
         handle: SignalHandle,
         data: &[u8],
     ) -> Result<(), aios_contracts::StreamError>;
     /// Reads a stream.
     fn stream_read(
         &self,
-        holder: EntityId,
+        caller: aios_kernel::CallerContext,
         handle: SignalHandle,
     ) -> Result<&[u8], aios_contracts::StreamError>;
     /// Persists the user record.
@@ -50,29 +64,32 @@ pub fn run_seed_loop<P: Platform, K: SeedKernel>(platform: &mut P, kernel: &mut 
     platform.writeln("stillness: armed");
     platform.writeln("cadence rings: reflex vital intelligence background");
 
-    let core_cap = match kernel.grant_endpoint(EntityId::CORE) {
-        Some(cap) => cap,
+    let (core, core_cap) = match kernel.admit(EntityId::CORE) {
+        Some(admitted) => admitted,
         None => return fail(platform, "capability grant failed"),
     };
-    let sample_cap = match kernel.grant_endpoint(EntityId::SAMPLE) {
-        Some(cap) => cap,
+    let (sample, sample_cap) = match kernel.admit(EntityId::SAMPLE) {
+        Some(admitted) => admitted,
         None => return fail(platform, "capability grant failed"),
     };
     if kernel
-        .ipc_send(ipc(
-            core_cap,
-            EntityId::CORE,
-            EntityId::SAMPLE,
-            CadenceBand::Intelligence,
-            IpcOp::Ping,
-            1,
-            None,
-        ))
+        .ipc_send(
+            core,
+            ipc(
+                core_cap,
+                EntityId::CORE,
+                EntityId::SAMPLE,
+                CadenceBand::Intelligence,
+                IpcOp::Ping,
+                1,
+                None,
+            ),
+        )
         .is_err()
     {
         return fail(platform, "ipc ping failed");
     }
-    let ping = match kernel.ipc_recv(EntityId::SAMPLE, sample_cap) {
+    let ping = match kernel.ipc_recv(sample, sample_cap) {
         Ok(signal) => signal,
         Err(_) => return fail(platform, "ipc ping recv failed"),
     };
@@ -83,20 +100,23 @@ pub fn run_seed_loop<P: Platform, K: SeedKernel>(platform: &mut P, kernel: &mut 
         return fail(platform, "ipc band mismatch");
     }
     if kernel
-        .ipc_send(ipc(
-            sample_cap,
-            EntityId::SAMPLE,
-            EntityId::CORE,
-            CadenceBand::Intelligence,
-            IpcOp::Pong,
-            1,
-            None,
-        ))
+        .ipc_send(
+            sample,
+            ipc(
+                sample_cap,
+                EntityId::SAMPLE,
+                EntityId::CORE,
+                CadenceBand::Intelligence,
+                IpcOp::Pong,
+                1,
+                None,
+            ),
+        )
         .is_err()
     {
         return fail(platform, "ipc pong failed");
     }
-    let pong = match kernel.ipc_recv(EntityId::CORE, core_cap) {
+    let pong = match kernel.ipc_recv(core, core_cap) {
         Ok(signal) => signal,
         Err(_) => return fail(platform, "ipc pong recv failed"),
     };
@@ -105,40 +125,46 @@ pub fn run_seed_loop<P: Platform, K: SeedKernel>(platform: &mut P, kernel: &mut 
     }
     platform.writeln("IPC round-trip ok");
 
-    let stream = match kernel.alloc_stream(EntityId::SAMPLE) {
+    let stream = match kernel.alloc_stream(sample) {
         Some(handle) => handle,
         None => return fail(platform, "stream alloc failed"),
     };
     if kernel
-        .stream_write(EntityId::SAMPLE, stream, b"zero-copy-seed")
+        .stream_write(sample, stream, b"zero-copy-seed")
         .is_err()
     {
         return fail(platform, "stream write failed");
     }
+    let core_read = match kernel.grant_stream_read(sample, stream, EntityId::CORE) {
+        Some(handle) => handle,
+        None => return fail(platform, "stream grant failed"),
+    };
     if kernel
-        .ipc_send(ipc(
-            sample_cap,
-            EntityId::SAMPLE,
-            EntityId::CORE,
-            CadenceBand::Intelligence,
-            IpcOp::PublishIntrospection,
-            0,
-            Some(stream),
-        ))
+        .ipc_send(
+            sample,
+            ipc(
+                sample_cap,
+                EntityId::SAMPLE,
+                EntityId::CORE,
+                CadenceBand::Intelligence,
+                IpcOp::PublishIntrospection,
+                0,
+                Some(core_read),
+            ),
+        )
         .is_err()
     {
         return fail(platform, "stream signal failed");
     }
-    let ready = match kernel.ipc_recv(EntityId::CORE, core_cap) {
+    let ready = match kernel.ipc_recv(core, core_cap) {
         Ok(signal) => signal,
         Err(_) => return fail(platform, "stream signal recv failed"),
     };
     let Some(handle) = ready.stream else {
         return fail(platform, "stream handle missing");
     };
-    // The core reads the shared buffer. The sample still owns the same slot.
-    // Cycle 1 maps the handle; it does not copy the payload through the ring.
-    let view = match kernel.stream_read(EntityId::SAMPLE, handle) {
+    // CORE reads the shared buffer under CORE's own read grant.
+    let view = match kernel.stream_read(core, handle) {
         Ok(bytes) => bytes,
         Err(_) => return fail(platform, "stream read failed"),
     };
@@ -241,7 +267,6 @@ mod tests {
     }
 
     struct FakeInner {
-        next_slot: u32,
         queue: [Option<Signal>; 8],
         qlen: usize,
         stream: [u8; 32],
@@ -251,16 +276,18 @@ mod tests {
     }
 
     impl SeedKernel for FakeKernel {
-        fn grant_endpoint(&mut self, _owner: EntityId) -> Option<CapabilityHandle> {
-            let slot = self.inner.next_slot;
-            self.inner.next_slot += 1;
-            Some(CapabilityHandle::new(
-                slot,
-                1,
-                aios_contracts::Rights::SEND.union(aios_contracts::Rights::RECV),
-            ))
+        fn admit(
+            &mut self,
+            entity: EntityId,
+        ) -> Option<(aios_kernel::CallerContext, CapabilityHandle)> {
+            let _ = entity;
+            None
         }
-        fn ipc_send(&mut self, message: aios_contracts::IpcMessage) -> Result<u64, RingError> {
+        fn ipc_send(
+            &mut self,
+            _caller: aios_kernel::CallerContext,
+            message: aios_contracts::IpcMessage,
+        ) -> Result<u64, RingError> {
             if self.inner.qlen >= 8 {
                 return Err(RingError::Full);
             }
@@ -270,14 +297,12 @@ mod tests {
         }
         fn ipc_recv(
             &mut self,
-            _holder: EntityId,
+            _caller: aios_kernel::CallerContext,
             _capability: CapabilityHandle,
         ) -> Result<Signal, RingError> {
-            // Host fake pops from a shared queue stored behind interior mutability?
-            // The trait takes &self, so this fake cannot pop. Tests use a kernel adapter.
             Err(RingError::Empty)
         }
-        fn alloc_stream(&mut self, _owner: EntityId) -> Option<SignalHandle> {
+        fn alloc_stream(&mut self, _caller: aios_kernel::CallerContext) -> Option<SignalHandle> {
             Some(SignalHandle::new(
                 CapabilityHandle::new(
                     9,
@@ -289,9 +314,17 @@ mod tests {
                 0,
             ))
         }
+        fn grant_stream_read(
+            &mut self,
+            _caller: aios_kernel::CallerContext,
+            handle: SignalHandle,
+            _receiver: EntityId,
+        ) -> Option<SignalHandle> {
+            Some(handle)
+        }
         fn stream_write(
             &mut self,
-            _holder: EntityId,
+            _caller: aios_kernel::CallerContext,
             _handle: SignalHandle,
             data: &[u8],
         ) -> Result<(), StreamError> {
@@ -301,7 +334,7 @@ mod tests {
         }
         fn stream_read(
             &self,
-            _holder: EntityId,
+            _caller: aios_kernel::CallerContext,
             _handle: SignalHandle,
         ) -> Result<&[u8], StreamError> {
             Ok(&self.inner.stream[..self.inner.stream_len])
@@ -323,7 +356,6 @@ mod tests {
         };
         let mut kernel = FakeKernel {
             inner: FakeInner {
-                next_slot: 0,
                 queue: [None; 8],
                 qlen: 0,
                 stream: [0; 32],

@@ -20,14 +20,30 @@ require_markers() {
     "AIOS_CYCLE1_COMPLETE"
   )
   local marker
+  local last_line=0
+  local line
   for marker in "${markers[@]}"; do
-    if ! grep -F -q "$marker" "$log"; then
+    line="$(grep -n -F -m1 "$marker" "$log" | cut -d: -f1 || true)"
+    if [[ -z "$line" ]]; then
       echo "missing marker: $marker" >&2
       echo "---- serial log ----" >&2
       cat "$log" >&2
       return 1
     fi
+    if (( line < last_line )); then
+      echo "marker out of order: $marker" >&2
+      echo "---- serial log ----" >&2
+      cat "$log" >&2
+      return 1
+    fi
+    last_line="$line"
   done
+  if grep -E -q "panic contained|seed loop failed|exception contained" "$log"; then
+    echo "unexpected panic or error output" >&2
+    echo "---- serial log ----" >&2
+    cat "$log" >&2
+    return 1
+  fi
 }
 
 make_esp() {
@@ -62,4 +78,10 @@ wait_for_complete() {
     sleep 1
   done
   return 1
+}
+
+run_suffix() {
+  if [[ -n "${AIOS_RUN_ID:-}" ]]; then
+    printf '%s' "-${AIOS_RUN_ID}"
+  fi
 }

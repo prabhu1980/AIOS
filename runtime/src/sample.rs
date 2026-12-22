@@ -6,6 +6,7 @@ use aios_contracts::{EntityState, FlowSnapshot, Health, IntrospectionReport};
 pub struct SampleEntity {
     faulted: bool,
     generation: u32,
+    fail_next_restart: bool,
 }
 
 impl SampleEntity {
@@ -14,7 +15,13 @@ impl SampleEntity {
         Self {
             faulted: false,
             generation: 1,
+            fail_next_restart: false,
         }
+    }
+
+    /// Makes the next restart leave the entity faulted.
+    pub fn fail_next_restart(&mut self) {
+        self.fail_next_restart = true;
     }
 
     /// Injects a controlled fault.
@@ -24,8 +31,13 @@ impl SampleEntity {
 
     /// Bounded restart.
     pub fn restart(&mut self) {
-        self.faulted = false;
         self.generation = self.generation.saturating_add(1);
+        if self.fail_next_restart {
+            self.fail_next_restart = false;
+            self.faulted = true;
+            return;
+        }
+        self.faulted = false;
     }
 
     /// True when the entity can serve.

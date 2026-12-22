@@ -13,6 +13,8 @@ impl EntityId {
     pub const SUPERVISOR: Self = Self(2);
     /// Cycle 1 text console.
     pub const CONSOLE: Self = Self(3);
+    /// Cycle 1 audit observer. Used to prove unrelated stream denial.
+    pub const AUDIT: Self = Self(4);
 
     /// Returns the raw numeric identity.
     pub const fn raw(self) -> u64 {
