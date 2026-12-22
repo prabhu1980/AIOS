@@ -19,13 +19,5 @@ jobs:
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
             qemu-system-x86 qemu-system-arm ovmf qemu-efi-aarch64 \
             mtools dosfstools
-      - name: Host tests
-        run: ./tests/host.sh
-      - name: Format and clippy
-        run: ./tests/lint.sh
-      - name: QEMU x86_64
-        run: ./tests/qemu-x86_64.sh
-      - name: QEMU AArch64
-        run: ./tests/qemu-aarch64.sh
-      - name: Repeat full suite
-        run: ./tests/run-all.sh
+      - name: Cycle 1 suite twice
+        run: ./tests/check-twice.sh

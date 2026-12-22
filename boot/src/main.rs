@@ -88,6 +88,7 @@ mod uefi_boot {
 
     fn disable_watchdog(table: *mut SystemTable) {
         if table.is_null() {
+            serial::writeln("watchdog disable failed: missing system table");
             return;
         }
         // SAFETY: UEFI passes a live system table to efi_main. Boot services
@@ -95,9 +96,13 @@ mod uefi_boot {
         unsafe {
             let boot = (*table).boot_services;
             if boot.is_null() {
+                serial::writeln("watchdog disable failed: missing boot services");
                 return;
             }
-            let _ = ((*boot).set_watchdog_timer)(0, 0x10000, 0, core::ptr::null());
+            let status = ((*boot).set_watchdog_timer)(0, 0x10000, 0, core::ptr::null());
+            if status != 0 {
+                serial::writeln("watchdog disable failed");
+            }
         }
     }
 

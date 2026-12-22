@@ -83,21 +83,17 @@ impl StreamPool {
     ) -> Option<SignalHandle> {
         self.check(caps, owner, handle, Rights::WRITE).ok()?;
         let slot = handle.slot as usize;
+        let free = self.grants[slot].iter().position(|grant| !grant.live)?;
         let rights = Rights::READ.union(Rights::MAP);
         let capability = caps.grant(receiver, rights)?;
-        for grant in &mut self.grants[slot] {
-            if !grant.live {
-                *grant = Grant {
-                    live: true,
-                    holder: receiver,
-                    cap_slot: capability.slot,
-                    cap_generation: capability.generation,
-                    rights,
-                };
-                return Some(SignalHandle::new(capability, handle.slot));
-            }
-        }
-        None
+        self.grants[slot][free] = Grant {
+            live: true,
+            holder: receiver,
+            cap_slot: capability.slot,
+            cap_generation: capability.generation,
+            rights,
+        };
+        Some(SignalHandle::new(capability, handle.slot))
     }
 
     /// Writes bytes through a checked handle.

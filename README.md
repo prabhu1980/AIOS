@@ -16,7 +16,7 @@ AIOS grows **inside-out** through five Pañca Kośa layers. The core stays still
 | L4 | **Prāṇamaya** | Vital engine: entity supervisor, scheduler, isolated drivers, deterministic 5-rung self-healing ladder that works offline. Hardened in Cycle 2. |
 | L5 | **Annamaya** | Outer world: human shell, compositor, daily apps, opt-in networks, direct human override. Matured in Cycle 5. |
 
-L1 carries no drivers policy, no UI, no model weights, and no worldly policy. It does provide the I/O and memory primitives intelligence needs: lock-free cadence rings for control signals, and capability-scoped `StreamBuffer` handles for bulk zero-copy flow.
+L1 carries no drivers policy, no UI, no model weights, and no worldly policy. It does provide the I/O and memory primitives intelligence needs: a Cycle 1 serialized `&mut self` cadence ring queue for control signals, and capability-scoped `StreamBuffer` handles for bulk zero-copy flow. Multi-core lock-free concurrency arrives in later cycles.
 
 ## Cycle 1 — AIOS 0.1
 

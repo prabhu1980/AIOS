@@ -59,13 +59,21 @@ impl Kernel {
     }
 
     /// Admits an entity and mints a sealed caller context plus endpoint.
+    ///
+    /// Cycle 1 trust boundary: the in-process boot/runtime harness calls this
+    /// through `&mut Kernel`. Hardware privilege separation arrives later.
     pub fn admit(&mut self, entity: EntityId) -> Option<(CallerContext, CapabilityHandle)> {
         let index = Self::holder_index(entity)?;
+        let endpoint = self.grant_endpoint(entity)?;
         let seal = self.next_seal;
         self.next_seal = self.next_seal.saturating_add(1);
         self.seals[index] = seal;
-        let endpoint = self.grant_endpoint(entity)?;
         Some((CallerContext::mint(entity, seal), endpoint))
+    }
+
+    /// Live capability slots. Used by tests to prove failed grants do not leak.
+    pub fn capability_slots_in_use(&self) -> usize {
+        self.caps.live_count()
     }
 
     fn authorize(&self, caller: CallerContext) -> Result<EntityId, RingError> {
@@ -172,18 +180,10 @@ impl Kernel {
         if !self.caps.check(holder, capability, Rights::RECV) {
             return Err(RingError::Denied);
         }
-        if let Some(signal) = self.take_pending(holder) {
-            return Ok(signal);
-        }
         loop {
             let Some((band, signal)) = self.peek_drain() else {
-                return Err(RingError::Empty);
+                break;
             };
-            if signal.destination == holder {
-                let delivered = self.ring_mut(band).pop()?;
-                self.note_left_ring(delivered.destination);
-                return Ok(delivered);
-            }
             if !self.mailbox_has_space(signal.destination) {
                 return Err(RingError::Full);
             }
@@ -191,6 +191,7 @@ impl Kernel {
             self.note_left_ring(moved.destination);
             self.stash_pending(moved)?;
         }
+        self.take_pending(holder).ok_or(RingError::Empty)
     }
 
     fn holder_index(entity: EntityId) -> Option<usize> {
@@ -552,5 +553,97 @@ mod tests {
             SignalKind::Heartbeat,
             0,
         );
+    }
+
+    #[test]
+    fn newer_reflex_beats_stashed_background() {
+        let mut kernel = Kernel::new();
+        let (core, core_cap) = kernel.admit(EntityId::CORE).unwrap();
+        let (sample, sample_cap) = kernel.admit(EntityId::SAMPLE).unwrap();
+        kernel
+            .ipc_send(
+                core,
+                IpcMessage {
+                    capability: core_cap,
+                    from: EntityId::CORE,
+                    to: EntityId::SAMPLE,
+                    op: IpcOp::Ping,
+                    flow: FlowMeta::new(CadenceBand::Background, 1, EntityId::CORE),
+                    stream: None,
+                    word: 1,
+                },
+            )
+            .unwrap();
+        assert!(kernel.ipc_recv(core, core_cap).is_err());
+        kernel
+            .ipc_send(
+                core,
+                IpcMessage {
+                    capability: core_cap,
+                    from: EntityId::CORE,
+                    to: EntityId::SAMPLE,
+                    op: IpcOp::HealthCheck,
+                    flow: FlowMeta::new(CadenceBand::Reflex, 2, EntityId::CORE),
+                    stream: None,
+                    word: 2,
+                },
+            )
+            .unwrap();
+        let first = kernel.ipc_recv(sample, sample_cap).unwrap();
+        assert_eq!(first.band(), CadenceBand::Reflex);
+        assert_eq!(first.word, 2);
+        let second = kernel.ipc_recv(sample, sample_cap).unwrap();
+        assert_eq!(second.band(), CadenceBand::Background);
+        assert_eq!(second.word, 1);
+    }
+
+    #[test]
+    fn failed_grant_read_does_not_leak_capability_slot() {
+        let mut kernel = Kernel::new();
+        let (sample, _) = kernel.admit(EntityId::SAMPLE).unwrap();
+        let _ = kernel.admit(EntityId::CORE).unwrap();
+        let _ = kernel.admit(EntityId::SUPERVISOR).unwrap();
+        let _ = kernel.admit(EntityId::CONSOLE).unwrap();
+        let _ = kernel.admit(EntityId::AUDIT).unwrap();
+        let owned = kernel.alloc_stream(sample).unwrap();
+        kernel
+            .grant_stream_read(sample, owned, EntityId::CORE)
+            .unwrap();
+        kernel
+            .grant_stream_read(sample, owned, EntityId::SUPERVISOR)
+            .unwrap();
+        kernel
+            .grant_stream_read(sample, owned, EntityId::CONSOLE)
+            .unwrap();
+        let before = kernel.capability_slots_in_use();
+        assert!(kernel
+            .grant_stream_read(sample, owned, EntityId::AUDIT)
+            .is_none());
+        assert_eq!(kernel.capability_slots_in_use(), before);
+    }
+
+    #[test]
+    fn failed_readmit_keeps_existing_caller() {
+        let mut kernel = Kernel::new();
+        let (core, core_cap) = kernel.admit(EntityId::CORE).unwrap();
+        let (sample, sample_cap) = kernel.admit(EntityId::SAMPLE).unwrap();
+        while kernel.grant_endpoint(EntityId::CONSOLE).is_some() {}
+        assert!(kernel.admit(EntityId::SAMPLE).is_none());
+        kernel
+            .ipc_send(
+                core,
+                IpcMessage {
+                    capability: core_cap,
+                    from: EntityId::CORE,
+                    to: EntityId::SAMPLE,
+                    op: IpcOp::Ping,
+                    flow: FlowMeta::new(CadenceBand::Vital, 3, EntityId::CORE),
+                    stream: None,
+                    word: 3,
+                },
+            )
+            .unwrap();
+        let ping = kernel.ipc_recv(sample, sample_cap).unwrap();
+        assert_eq!(ping.word, 3);
     }
 }

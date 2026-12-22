@@ -9,7 +9,7 @@ Cycle 1 is proven on the host and in disposable QEMU guests.
 ./tests/lint.sh    # cargo fmt --check && cargo clippy -- -D warnings
 ```
 
-Host tests cover contracts, lock-free rings, stream handles, recovery transitions, high-volume IPC, and the seed loop against a fake platform.
+Host tests cover contracts, the Cycle 1 serialized `&mut self` ring queue, stream handles, recovery transitions, high-volume IPC, and the seed loop against a fake platform. Multi-core lock-free concurrency arrives in later cycles.
 
 ## UEFI images
 

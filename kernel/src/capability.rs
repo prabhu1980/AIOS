@@ -43,6 +43,11 @@ impl CapabilityTable {
         None
     }
 
+    /// Number of live capability slots.
+    pub fn live_count(&self) -> usize {
+        self.slots.iter().filter(|slot| slot.live).count()
+    }
+
     /// Checks that `holder` owns a live handle with `needed` rights.
     pub fn check(&self, holder: EntityId, handle: CapabilityHandle, needed: Rights) -> bool {
         let Some(slot) = self.slots.get(handle.slot as usize) else {

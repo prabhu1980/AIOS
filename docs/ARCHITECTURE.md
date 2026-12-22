@@ -36,7 +36,7 @@ A wake source is an interrupt, a timer tick, or a signal posted to a cadence rin
 
 ### Cadence bands
 
-IPC and I/O signaling use typed, lock-free **signal rings** in four cadence bands:
+IPC and I/O signaling use typed cadence **signal rings** in four bands. Cycle 1 runs these rings as a serialized `&mut self` queue. Multi-core lock-free concurrency arrives in later cycles.
 
 | Band | Use |
 | --- | --- |
@@ -60,7 +60,7 @@ Vijñānamaya can later observe this live flow without scraping unstructured log
 
 ### Capability IPC
 
-An entity speaks only through a kernel-minted `CallerContext` and handles it holds. A handle names a slot, a generation, and rights. The kernel checks the sealed caller and the handle before it moves a signal or maps a stream. Zero-copy means the owner grants the receiver a read handle on the same `StreamBuffer`. The receiver reads under its own authority. The bytes are not copied through the ring.
+Cycle 1 uses an explicit in-process trust boundary: the boot/runtime harness mints `CallerContext` tokens through `&mut Kernel` via `Kernel::admit`. Hardware privilege separation arrives in later cycles. An entity then speaks only through that kernel-minted `CallerContext` and handles it holds. A handle names a slot, a generation, and rights. The kernel checks the sealed caller and the handle before it moves a signal or maps a stream. Zero-copy means the owner grants the receiver a read handle on the same `StreamBuffer`. The receiver reads under its own authority. The bytes are not copied through the ring.
 
 ### Address spaces
 
@@ -104,4 +104,4 @@ Annamaya is the human and device surface. Cycle 1 uses a serial text console onl
 
 ## Unsafe policy
 
-`unsafe` lives in HAL seams: port I/O, MMIO, interrupt tables, and UEFI table walks. Each block carries a safety comment. Contracts and runtime stay safe Rust.
+`unsafe` lives in HAL seams: port I/O, MMIO, interrupt tables, and UEFI table walks. Each block carries a safety comment. `contracts/src/ring.rs` contains two audited `unsafe` slot-init/read blocks with safety comments. Runtime stays safe Rust.

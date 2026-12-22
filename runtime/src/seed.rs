@@ -264,6 +264,7 @@ mod tests {
 
     struct FakeKernel {
         inner: FakeInner,
+        admitter: aios_kernel::Kernel,
     }
 
     struct FakeInner {
@@ -280,8 +281,7 @@ mod tests {
             &mut self,
             entity: EntityId,
         ) -> Option<(aios_kernel::CallerContext, CapabilityHandle)> {
-            let _ = entity;
-            None
+            self.admitter.admit(entity)
         }
         fn ipc_send(
             &mut self,
@@ -363,8 +363,10 @@ mod tests {
                 record: [0; 32],
                 record_len: 0,
             },
+            admitter: aios_kernel::Kernel::new(),
         };
         assert!(!run_seed_loop(&mut platform, &mut kernel));
+        assert!(platform.log.contains("ipc ping recv failed"));
     }
 
     #[test]
