@@ -19,7 +19,7 @@ pub enum SignalKind {
     StreamReady,
 }
 
-/// One lock-free ring message.
+/// One Cycle 1 ring message. Multi-core lock-free concurrency arrives later.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Signal {
     /// Flow metadata observed by Vijñānamaya.

@@ -52,10 +52,6 @@ pub trait SeedKernel {
         caller: aios_kernel::CallerContext,
         handle: SignalHandle,
     ) -> Result<&[u8], aios_contracts::StreamError>;
-    /// Persists the user record.
-    fn persist_user_record(&mut self, data: &[u8]) -> bool;
-    /// Reads the user record.
-    fn user_record(&self) -> &[u8];
 }
 
 /// Runs the Cycle 1 seed loop. Returns true when every step succeeds.
@@ -181,10 +177,10 @@ pub fn run_seed_loop<P: Platform, K: SeedKernel>(platform: &mut P, kernel: &mut 
     platform.writeln("introspection published");
 
     let mut store = MemoryStore::new();
-    if !store.put(b"user-durable:cycle1") || !kernel.persist_user_record(store.get()) {
+    if !store.put(b"user-durable:cycle1") {
         return fail(platform, "persist failed");
     }
-    if kernel.user_record() != b"user-durable:cycle1" {
+    if store.get() != b"user-durable:cycle1" {
         return fail(platform, "persist readback failed");
     }
     platform.writeln("user record persisted");
@@ -207,7 +203,6 @@ pub fn run_seed_loop<P: Platform, K: SeedKernel>(platform: &mut P, kernel: &mut 
     platform.writeln("health verified");
     console::calm_status(platform);
     platform.writeln("stillness: enter");
-    platform.writeln("AIOS_CYCLE1_COMPLETE");
     let _ = platform.ticks();
     true
 }
@@ -272,8 +267,6 @@ mod tests {
         qlen: usize,
         stream: [u8; 32],
         stream_len: usize,
-        record: [u8; 32],
-        record_len: usize,
     }
 
     impl SeedKernel for FakeKernel {
@@ -312,6 +305,7 @@ mod tests {
                         .union(aios_contracts::Rights::MAP),
                 ),
                 0,
+                1,
             ))
         }
         fn grant_stream_read(
@@ -339,14 +333,6 @@ mod tests {
         ) -> Result<&[u8], StreamError> {
             Ok(&self.inner.stream[..self.inner.stream_len])
         }
-        fn persist_user_record(&mut self, data: &[u8]) -> bool {
-            self.inner.record[..data.len()].copy_from_slice(data);
-            self.inner.record_len = data.len();
-            true
-        }
-        fn user_record(&self) -> &[u8] {
-            &self.inner.record[..self.inner.record_len]
-        }
     }
 
     #[test]
@@ -360,8 +346,6 @@ mod tests {
                 qlen: 0,
                 stream: [0; 32],
                 stream_len: 0,
-                record: [0; 32],
-                record_len: 0,
             },
             admitter: aios_kernel::Kernel::new(),
         };
@@ -378,7 +362,9 @@ mod tests {
         assert!(run_seed_loop(&mut platform, &mut kernel));
         assert!(platform.log.contains("IPC round-trip ok"));
         assert!(platform.log.contains("stream buffer zero-copy ok"));
-        assert!(platform.log.contains("AIOS_CYCLE1_COMPLETE"));
-        assert_eq!(kernel.user_record(), b"user-durable:cycle1");
+        assert!(platform.log.contains("user record persisted"));
+        assert!(platform.log.contains("stillness: enter"));
+        assert!(!platform.log.contains("AIOS_CYCLE1_COMPLETE"));
+        let _ = kernel;
     }
 }

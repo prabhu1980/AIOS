@@ -1,7 +1,7 @@
 //! Ānandamaya microkernel.
 //!
 //! Policy-free core: serial bring-up, exception containment, monotonic time,
-//! capability tables, cadence rings, stream buffers, and idle stillness.
+//! capability tables, cadence rings, stream buffers, revocation, and idle stillness.
 
 #![cfg_attr(not(test), no_std)]
 #![deny(unsafe_op_in_unsafe_fn)]

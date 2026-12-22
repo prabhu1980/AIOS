@@ -14,12 +14,18 @@ pub struct SignalHandle {
     pub capability: CapabilityHandle,
     /// Slot in the stream table.
     pub slot: u8,
+    /// Stream-slot generation. Stale handles from a reclaimed slot fail this check.
+    pub generation: u32,
 }
 
 impl SignalHandle {
     /// Builds a stream handle.
-    pub const fn new(capability: CapabilityHandle, slot: u8) -> Self {
-        Self { capability, slot }
+    pub const fn new(capability: CapabilityHandle, slot: u8, generation: u32) -> Self {
+        Self {
+            capability,
+            slot,
+            generation,
+        }
     }
 }
 
@@ -45,11 +51,23 @@ pub struct StreamBuffer {
 impl StreamBuffer {
     /// Empty buffer.
     pub const fn new() -> Self {
+        Self::with_generation(1)
+    }
+
+    /// Empty buffer at `generation`.
+    pub const fn with_generation(generation: u32) -> Self {
         Self {
             bytes: [0; STREAM_CAPACITY],
             len: 0,
-            generation: 1,
+            generation,
         }
+    }
+
+    /// Clears the payload and advances the generation so stale handles fail.
+    pub fn reclaim(&mut self) {
+        self.bytes = [0; STREAM_CAPACITY];
+        self.len = 0;
+        self.generation = self.generation.saturating_add(1);
     }
 
     /// Live generation used by capability handles.
@@ -72,7 +90,7 @@ impl StreamBuffer {
         if !handle.capability.allows(Rights::WRITE) {
             return Err(StreamError::Denied);
         }
-        if handle.capability.generation != self.generation {
+        if handle.generation != self.generation {
             return Err(StreamError::Missing);
         }
         if data.len() > STREAM_CAPACITY {
@@ -88,7 +106,7 @@ impl StreamBuffer {
         if !(handle.capability.allows(Rights::READ) || handle.capability.allows(Rights::MAP)) {
             return Err(StreamError::Denied);
         }
-        if handle.capability.generation != self.generation {
+        if handle.generation != self.generation {
             return Err(StreamError::Missing);
         }
         Ok(&self.bytes[..self.len])
@@ -110,6 +128,7 @@ mod tests {
         SignalHandle::new(
             CapabilityHandle::new(0, 1, Rights::WRITE.union(Rights::READ).union(Rights::MAP)),
             0,
+            1,
         )
     }
 
@@ -125,8 +144,21 @@ mod tests {
     #[test]
     fn read_without_right_is_denied() {
         let mut buffer = StreamBuffer::new();
-        let write_only = SignalHandle::new(CapabilityHandle::new(0, 1, Rights::WRITE), 0);
+        let write_only = SignalHandle::new(CapabilityHandle::new(0, 1, Rights::WRITE), 0, 1);
         buffer.write(write_only, b"secret").unwrap();
         assert_eq!(buffer.read(write_only), Err(StreamError::Denied));
+    }
+
+    #[test]
+    fn reclaimed_generation_rejects_stale_handle() {
+        let mut buffer = StreamBuffer::new();
+        let handle = writer();
+        buffer.write(handle, b"live").unwrap();
+        buffer.reclaim();
+        assert_eq!(buffer.write(handle, b"stale"), Err(StreamError::Missing));
+        assert_eq!(buffer.read(handle), Err(StreamError::Missing));
+        let next = SignalHandle::new(handle.capability, handle.slot, buffer.generation());
+        buffer.write(next, b"fresh").unwrap();
+        assert_eq!(buffer.read(next).unwrap(), b"fresh");
     }
 }

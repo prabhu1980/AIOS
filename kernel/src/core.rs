@@ -1,4 +1,4 @@
-//! Kernel object: cadence rings, capabilities, streams, durable record.
+//! Kernel object: cadence rings, capabilities, streams, and admitted holders.
 
 use aios_contracts::{
     CadenceBand, CapabilityHandle, EntityId, FlowMeta, IpcMessage, Rights, RingError, Signal,
@@ -12,9 +12,7 @@ use crate::streams::StreamPool;
 /// Ring depth for each cadence band.
 pub const RING_DEPTH: usize = 16;
 
-/// Durable user-record capacity.
-pub const USER_RECORD_CAP: usize = 128;
-/// Cycle 1 holder slots: core, sample, supervisor, console, audit.
+/// Cycle 1 holder slots. Identities are opaque `EntityId` values admitted at runtime.
 const MAX_HOLDERS: usize = 5;
 /// Pending mailbox depth. Large enough to hold every queued cadence signal.
 const PENDING_DEPTH: usize = RING_DEPTH * 4;
@@ -27,13 +25,12 @@ pub struct Kernel {
     vital: SignalRing<RING_DEPTH>,
     intelligence: SignalRing<RING_DEPTH>,
     background: SignalRing<RING_DEPTH>,
+    holders: [Option<EntityId>; MAX_HOLDERS],
     pending: [[Option<Signal>; PENDING_DEPTH]; MAX_HOLDERS],
     pending_len: [usize; MAX_HOLDERS],
     inflight: [usize; MAX_HOLDERS],
     seals: [u64; MAX_HOLDERS],
     next_seal: u64,
-    user_record: [u8; USER_RECORD_CAP],
-    user_record_len: usize,
     next_trace: u64,
 }
 
@@ -47,13 +44,12 @@ impl Kernel {
             vital: SignalRing::new(),
             intelligence: SignalRing::new(),
             background: SignalRing::new(),
+            holders: [None; MAX_HOLDERS],
             pending: [[None; PENDING_DEPTH]; MAX_HOLDERS],
             pending_len: [0; MAX_HOLDERS],
             inflight: [0; MAX_HOLDERS],
             seals: [0; MAX_HOLDERS],
             next_seal: 1,
-            user_record: [0; USER_RECORD_CAP],
-            user_record_len: 0,
             next_trace: 1,
         }
     }
@@ -62,13 +58,60 @@ impl Kernel {
     ///
     /// Cycle 1 trust boundary: the in-process boot/runtime harness calls this
     /// through `&mut Kernel`. Hardware privilege separation arrives later.
+    /// Re-admission of a live entity reclaims that entity's previous slots
+    /// after the new endpoint grant succeeds.
     pub fn admit(&mut self, entity: EntityId) -> Option<(CallerContext, CapabilityHandle)> {
-        let index = Self::holder_index(entity)?;
+        let existing = self.holder_index(entity);
+        let index = match existing {
+            Some(index) => index,
+            None => self.holders.iter().position(Option::is_none)?,
+        };
         let endpoint = self.grant_endpoint(entity)?;
+        if existing.is_some() {
+            self.reclaim_entity_resources(entity, Some(endpoint));
+        }
+        self.holders[index] = Some(entity);
         let seal = self.next_seal;
         self.next_seal = self.next_seal.saturating_add(1);
         self.seals[index] = seal;
         Some((CallerContext::mint(entity, seal), endpoint))
+    }
+
+    /// Dissolves an admitted entity: capabilities, streams, mailbox, and holder slot.
+    pub fn revoke_entity(&mut self, entity: EntityId) -> bool {
+        let Some(index) = self.holder_index(entity) else {
+            return false;
+        };
+        self.reclaim_entity_resources(entity, None);
+        self.holders[index] = None;
+        self.seals[index] = 0;
+        self.pending_len[index] = 0;
+        self.inflight[index] = 0;
+        self.pending[index] = [None; PENDING_DEPTH];
+        true
+    }
+
+    /// Revokes one capability held by the sealed caller.
+    pub fn revoke_capability(&mut self, caller: CallerContext, handle: CapabilityHandle) -> bool {
+        let Ok(holder) = self.authorize(caller) else {
+            return false;
+        };
+        if !self.caps.revoke(holder, handle) {
+            return false;
+        }
+        self.streams
+            .drop_capability(&mut self.caps, handle.slot, handle.generation);
+        true
+    }
+
+    /// Releases a stream owned by the sealed caller and reclaims its slot.
+    pub fn release_stream(
+        &mut self,
+        caller: CallerContext,
+        handle: SignalHandle,
+    ) -> Result<(), StreamError> {
+        let holder = self.authorize(caller).map_err(|_| StreamError::Denied)?;
+        self.streams.release(&mut self.caps, holder, handle)
     }
 
     /// Live capability slots. Used by tests to prove failed grants do not leak.
@@ -76,8 +119,13 @@ impl Kernel {
         self.caps.live_count()
     }
 
+    /// Live stream slots. Used by tests to prove reclamation.
+    pub fn stream_slots_in_use(&self) -> usize {
+        self.streams.live_count()
+    }
+
     fn authorize(&self, caller: CallerContext) -> Result<EntityId, RingError> {
-        let Some(index) = Self::holder_index(caller.entity()) else {
+        let Some(index) = self.holder_index(caller.entity()) else {
             return Err(RingError::Denied);
         };
         if self.seals[index] == 0 || self.seals[index] != caller.seal() {
@@ -133,7 +181,7 @@ impl Kernel {
     }
 
     fn queued_for(&self, dest: EntityId) -> usize {
-        Self::holder_index(dest)
+        self.holder_index(dest)
             .map(|index| self.pending_len[index] + self.inflight[index])
             .unwrap_or(PENDING_DEPTH)
     }
@@ -151,7 +199,7 @@ impl Kernel {
         if !self.caps.check(holder, message.capability, Rights::SEND) {
             return Err(RingError::Denied);
         }
-        if Self::holder_index(message.to).is_none() {
+        if self.holder_index(message.to).is_none() {
             return Err(RingError::Invalid);
         }
         if self.queued_for(message.to) >= PENDING_DEPTH {
@@ -164,7 +212,7 @@ impl Kernel {
         outbound.from = holder;
         outbound.flow = flow;
         self.post(outbound.to_signal())?;
-        if let Some(index) = Self::holder_index(message.to) {
+        if let Some(index) = self.holder_index(message.to) {
             self.inflight[index] = self.inflight[index].saturating_add(1);
         }
         Ok(trace)
@@ -194,31 +242,26 @@ impl Kernel {
         self.take_pending(holder).ok_or(RingError::Empty)
     }
 
-    fn holder_index(entity: EntityId) -> Option<usize> {
-        match entity.raw() {
-            0 => Some(0),
-            1 => Some(1),
-            2 => Some(2),
-            3 => Some(3),
-            4 => Some(4),
-            _ => None,
-        }
+    fn holder_index(&self, entity: EntityId) -> Option<usize> {
+        self.holders
+            .iter()
+            .position(|holder| *holder == Some(entity))
     }
 
     fn note_left_ring(&mut self, dest: EntityId) {
-        if let Some(index) = Self::holder_index(dest) {
+        if let Some(index) = self.holder_index(dest) {
             self.inflight[index] = self.inflight[index].saturating_sub(1);
         }
     }
 
     fn mailbox_has_space(&self, dest: EntityId) -> bool {
-        Self::holder_index(dest)
+        self.holder_index(dest)
             .map(|index| self.pending_len[index] < PENDING_DEPTH)
             .unwrap_or(false)
     }
 
     fn take_pending(&mut self, holder: EntityId) -> Option<Signal> {
-        let index = Self::holder_index(holder)?;
+        let index = self.holder_index(holder)?;
         if self.pending_len[index] == 0 {
             return None;
         }
@@ -243,7 +286,7 @@ impl Kernel {
     }
 
     fn stash_pending(&mut self, signal: Signal) -> Result<(), RingError> {
-        let Some(index) = Self::holder_index(signal.destination) else {
+        let Some(index) = self.holder_index(signal.destination) else {
             return Err(RingError::Invalid);
         };
         let len = self.pending_len[index];
@@ -269,7 +312,7 @@ impl Kernel {
         receiver: EntityId,
     ) -> Option<SignalHandle> {
         let owner = self.authorize(caller).ok()?;
-        Self::holder_index(receiver)?;
+        self.holder_index(receiver)?;
         self.streams
             .grant_read(&mut self.caps, owner, handle, receiver)
     }
@@ -295,19 +338,42 @@ impl Kernel {
         self.streams.read(&self.caps, holder, handle)
     }
 
-    /// Writes the user-durable record.
-    pub fn persist_user_record(&mut self, data: &[u8]) -> bool {
-        if data.len() > USER_RECORD_CAP {
-            return false;
+    fn reclaim_entity_resources(
+        &mut self,
+        entity: EntityId,
+        keep_endpoint: Option<CapabilityHandle>,
+    ) {
+        self.streams.release_owned_by(&mut self.caps, entity);
+        if let Some(keep) = keep_endpoint {
+            self.caps
+                .revoke_owned_by_except(entity, keep.slot, keep.generation);
+        } else {
+            self.caps.revoke_owned_by(entity);
         }
-        self.user_record[..data.len()].copy_from_slice(data);
-        self.user_record_len = data.len();
-        true
+        self.drop_signals_for(entity);
+        if let Some(index) = self.holder_index(entity) {
+            self.pending[index] = [None; PENDING_DEPTH];
+            self.pending_len[index] = 0;
+            self.inflight[index] = 0;
+        }
     }
 
-    /// Reads the user-durable record.
-    pub fn user_record(&self) -> &[u8] {
-        &self.user_record[..self.user_record_len]
+    fn drop_signals_for(&mut self, entity: EntityId) {
+        for band in CadenceBand::DRAIN_ORDER {
+            let mut kept = [None; RING_DEPTH];
+            let mut kept_len = 0usize;
+            while let Ok(signal) = self.ring_mut(band).pop() {
+                if signal.destination != entity && signal.flow.source_entity != entity {
+                    kept[kept_len] = Some(signal);
+                    kept_len += 1;
+                } else {
+                    self.note_left_ring(signal.destination);
+                }
+            }
+            for signal in kept.iter().take(kept_len).flatten() {
+                let _ = self.ring_mut(band).push(*signal);
+            }
+        }
     }
 }
 
@@ -322,20 +388,26 @@ mod tests {
     use super::{Kernel, PENDING_DEPTH};
     use aios_contracts::{CadenceBand, EntityId, FlowMeta, IpcMessage, IpcOp, Signal, SignalKind};
 
+    const CORE: EntityId = EntityId(10);
+    const SAMPLE: EntityId = EntityId(11);
+    const SUPERVISOR: EntityId = EntityId(12);
+    const CONSOLE: EntityId = EntityId(13);
+    const AUDIT: EntityId = EntityId(14);
+
     #[test]
     fn ipc_round_trip_on_vital_band() {
         let mut kernel = Kernel::new();
-        let (core, core_cap) = kernel.admit(EntityId::CORE).unwrap();
-        let (sample, sample_cap) = kernel.admit(EntityId::SAMPLE).unwrap();
+        let (core, core_cap) = kernel.admit(CORE).unwrap();
+        let (sample, sample_cap) = kernel.admit(SAMPLE).unwrap();
         kernel
             .ipc_send(
                 core,
                 IpcMessage {
                     capability: core_cap,
-                    from: EntityId::CORE,
-                    to: EntityId::SAMPLE,
+                    from: CORE,
+                    to: SAMPLE,
                     op: IpcOp::Ping,
-                    flow: FlowMeta::new(CadenceBand::Vital, 1, EntityId::CORE),
+                    flow: FlowMeta::new(CadenceBand::Vital, 1, CORE),
                     stream: None,
                     word: 1,
                 },
@@ -348,10 +420,10 @@ mod tests {
                 sample,
                 IpcMessage {
                     capability: sample_cap,
-                    from: EntityId::SAMPLE,
-                    to: EntityId::CORE,
+                    from: SAMPLE,
+                    to: CORE,
                     op: IpcOp::Pong,
-                    flow: FlowMeta::new(CadenceBand::Vital, 1, EntityId::SAMPLE),
+                    flow: FlowMeta::new(CadenceBand::Vital, 1, SAMPLE),
                     stream: None,
                     word: 1,
                 },
@@ -363,26 +435,30 @@ mod tests {
     }
 
     #[test]
-    fn persist_round_trip() {
+    fn kernel_admits_opaque_entity_ids() {
         let mut kernel = Kernel::new();
-        assert!(kernel.persist_user_record(b"user-durable:cycle1"));
-        assert_eq!(kernel.user_record(), b"user-durable:cycle1");
+        let opaque = EntityId(99);
+        let (caller, cap) = kernel.admit(opaque).unwrap();
+        assert_eq!(caller.entity(), opaque);
+        assert!(kernel.capability_slots_in_use() >= 1);
+        let _ = cap;
+        assert!(kernel.admit(EntityId(100)).is_some());
     }
 
     #[test]
     fn recv_preserves_signals_for_other_entities() {
         let mut kernel = Kernel::new();
-        let (core, core_cap) = kernel.admit(EntityId::CORE).unwrap();
-        let (sample, sample_cap) = kernel.admit(EntityId::SAMPLE).unwrap();
+        let (core, core_cap) = kernel.admit(CORE).unwrap();
+        let (sample, sample_cap) = kernel.admit(SAMPLE).unwrap();
         kernel
             .ipc_send(
                 core,
                 IpcMessage {
                     capability: core_cap,
-                    from: EntityId::CORE,
-                    to: EntityId::SAMPLE,
+                    from: CORE,
+                    to: SAMPLE,
                     op: IpcOp::Ping,
-                    flow: FlowMeta::new(CadenceBand::Vital, 7, EntityId::CORE),
+                    flow: FlowMeta::new(CadenceBand::Vital, 7, CORE),
                     stream: None,
                     word: 7,
                 },
@@ -391,21 +467,21 @@ mod tests {
         assert!(kernel.ipc_recv(core, core_cap).is_err());
         let ping = kernel.ipc_recv(sample, sample_cap).unwrap();
         assert_eq!(ping.word, 7);
-        assert_eq!(ping.destination, EntityId::SAMPLE);
+        assert_eq!(ping.destination, SAMPLE);
     }
 
     #[test]
     fn forged_caller_is_rejected() {
         let mut kernel = Kernel::new();
-        let (_core, core_cap) = kernel.admit(EntityId::CORE).unwrap();
-        let (sample, sample_cap) = kernel.admit(EntityId::SAMPLE).unwrap();
-        let forged = crate::caller::CallerContext::mint(EntityId::CORE, 0);
+        let (_core, core_cap) = kernel.admit(CORE).unwrap();
+        let (sample, sample_cap) = kernel.admit(SAMPLE).unwrap();
+        let forged = crate::caller::CallerContext::mint(CORE, 0);
         let message = IpcMessage {
             capability: core_cap,
-            from: EntityId::CORE,
-            to: EntityId::SAMPLE,
+            from: CORE,
+            to: SAMPLE,
             op: IpcOp::Ping,
-            flow: FlowMeta::new(CadenceBand::Vital, 1, EntityId::CORE),
+            flow: FlowMeta::new(CadenceBand::Vital, 1, CORE),
             stream: None,
             word: 1,
         };
@@ -419,10 +495,10 @@ mod tests {
                 sample,
                 IpcMessage {
                     capability: core_cap,
-                    from: EntityId::SAMPLE,
-                    to: EntityId::CORE,
+                    from: SAMPLE,
+                    to: CORE,
                     op: IpcOp::Ping,
-                    flow: FlowMeta::new(CadenceBand::Vital, 1, EntityId::SAMPLE),
+                    flow: FlowMeta::new(CadenceBand::Vital, 1, SAMPLE),
                     stream: None,
                     word: 1,
                 },
@@ -434,13 +510,14 @@ mod tests {
     #[test]
     fn stream_handle_cannot_open_a_different_buffer() {
         let mut kernel = Kernel::new();
-        let (sample, _) = kernel.admit(EntityId::SAMPLE).unwrap();
-        let (core, _) = kernel.admit(EntityId::CORE).unwrap();
+        let (sample, _) = kernel.admit(SAMPLE).unwrap();
+        let (core, _) = kernel.admit(CORE).unwrap();
         let first = kernel.alloc_stream(sample).unwrap();
         let second = kernel.alloc_stream(core).unwrap();
         kernel.stream_write(sample, first, b"sample-bytes").unwrap();
         kernel.stream_write(core, second, b"core-bytes").unwrap();
-        let forged = aios_contracts::SignalHandle::new(first.capability, second.slot);
+        let forged =
+            aios_contracts::SignalHandle::new(first.capability, second.slot, first.generation);
         assert!(kernel.stream_read(sample, forged).is_err());
         assert_eq!(kernel.stream_read(sample, first).unwrap(), b"sample-bytes");
     }
@@ -448,16 +525,14 @@ mod tests {
     #[test]
     fn receiver_reads_shared_stream_under_own_authority() {
         let mut kernel = Kernel::new();
-        let (sample, _) = kernel.admit(EntityId::SAMPLE).unwrap();
-        let (core, _) = kernel.admit(EntityId::CORE).unwrap();
-        let (audit, _) = kernel.admit(EntityId::AUDIT).unwrap();
+        let (sample, _) = kernel.admit(SAMPLE).unwrap();
+        let (core, _) = kernel.admit(CORE).unwrap();
+        let (audit, _) = kernel.admit(AUDIT).unwrap();
         let owned = kernel.alloc_stream(sample).unwrap();
         kernel
             .stream_write(sample, owned, b"zero-copy-seed")
             .unwrap();
-        let core_read = kernel
-            .grant_stream_read(sample, owned, EntityId::CORE)
-            .unwrap();
+        let core_read = kernel.grant_stream_read(sample, owned, CORE).unwrap();
         assert_eq!(
             kernel.stream_read(core, core_read).unwrap(),
             b"zero-copy-seed"
@@ -469,18 +544,18 @@ mod tests {
     #[test]
     fn full_mailbox_preserves_accepted_signals() {
         let mut kernel = Kernel::new();
-        let (core, core_cap) = kernel.admit(EntityId::CORE).unwrap();
-        let (sample, sample_cap) = kernel.admit(EntityId::SAMPLE).unwrap();
+        let (core, core_cap) = kernel.admit(CORE).unwrap();
+        let (sample, sample_cap) = kernel.admit(SAMPLE).unwrap();
         for word in 0..PENDING_DEPTH as u64 {
             kernel
                 .ipc_send(
                     core,
                     IpcMessage {
                         capability: core_cap,
-                        from: EntityId::CORE,
-                        to: EntityId::SAMPLE,
+                        from: CORE,
+                        to: SAMPLE,
                         op: IpcOp::Ping,
-                        flow: FlowMeta::new(CadenceBand::Background, word, EntityId::CORE),
+                        flow: FlowMeta::new(CadenceBand::Background, word, CORE),
                         stream: None,
                         word,
                     },
@@ -494,10 +569,10 @@ mod tests {
                 core,
                 IpcMessage {
                     capability: core_cap,
-                    from: EntityId::CORE,
-                    to: EntityId::SAMPLE,
+                    from: CORE,
+                    to: SAMPLE,
                     op: IpcOp::Ping,
-                    flow: FlowMeta::new(CadenceBand::Vital, 99, EntityId::CORE),
+                    flow: FlowMeta::new(CadenceBand::Vital, 99, CORE),
                     stream: None,
                     word: 99,
                 },
@@ -511,17 +586,17 @@ mod tests {
     #[test]
     fn pending_mailbox_prefers_reflex_over_background() {
         let mut kernel = Kernel::new();
-        let (core, core_cap) = kernel.admit(EntityId::CORE).unwrap();
-        let (sample, sample_cap) = kernel.admit(EntityId::SAMPLE).unwrap();
+        let (core, core_cap) = kernel.admit(CORE).unwrap();
+        let (sample, sample_cap) = kernel.admit(SAMPLE).unwrap();
         kernel
             .ipc_send(
                 core,
                 IpcMessage {
                     capability: core_cap,
-                    from: EntityId::CORE,
-                    to: EntityId::SAMPLE,
+                    from: CORE,
+                    to: SAMPLE,
                     op: IpcOp::Ping,
-                    flow: FlowMeta::new(CadenceBand::Background, 1, EntityId::CORE),
+                    flow: FlowMeta::new(CadenceBand::Background, 1, CORE),
                     stream: None,
                     word: 1,
                 },
@@ -532,10 +607,10 @@ mod tests {
                 core,
                 IpcMessage {
                     capability: core_cap,
-                    from: EntityId::CORE,
-                    to: EntityId::SAMPLE,
+                    from: CORE,
+                    to: SAMPLE,
                     op: IpcOp::HealthCheck,
-                    flow: FlowMeta::new(CadenceBand::Reflex, 2, EntityId::CORE),
+                    flow: FlowMeta::new(CadenceBand::Reflex, 2, CORE),
                     stream: None,
                     word: 2,
                 },
@@ -548,8 +623,8 @@ mod tests {
         assert_eq!(first.band(), CadenceBand::Reflex);
         assert_eq!(first.word, 2);
         let _ = Signal::new(
-            FlowMeta::new(CadenceBand::Vital, 0, EntityId::CORE),
-            EntityId::SAMPLE,
+            FlowMeta::new(CadenceBand::Vital, 0, CORE),
+            SAMPLE,
             SignalKind::Heartbeat,
             0,
         );
@@ -558,17 +633,17 @@ mod tests {
     #[test]
     fn newer_reflex_beats_stashed_background() {
         let mut kernel = Kernel::new();
-        let (core, core_cap) = kernel.admit(EntityId::CORE).unwrap();
-        let (sample, sample_cap) = kernel.admit(EntityId::SAMPLE).unwrap();
+        let (core, core_cap) = kernel.admit(CORE).unwrap();
+        let (sample, sample_cap) = kernel.admit(SAMPLE).unwrap();
         kernel
             .ipc_send(
                 core,
                 IpcMessage {
                     capability: core_cap,
-                    from: EntityId::CORE,
-                    to: EntityId::SAMPLE,
+                    from: CORE,
+                    to: SAMPLE,
                     op: IpcOp::Ping,
-                    flow: FlowMeta::new(CadenceBand::Background, 1, EntityId::CORE),
+                    flow: FlowMeta::new(CadenceBand::Background, 1, CORE),
                     stream: None,
                     word: 1,
                 },
@@ -580,10 +655,10 @@ mod tests {
                 core,
                 IpcMessage {
                     capability: core_cap,
-                    from: EntityId::CORE,
-                    to: EntityId::SAMPLE,
+                    from: CORE,
+                    to: SAMPLE,
                     op: IpcOp::HealthCheck,
-                    flow: FlowMeta::new(CadenceBand::Reflex, 2, EntityId::CORE),
+                    flow: FlowMeta::new(CadenceBand::Reflex, 2, CORE),
                     stream: None,
                     word: 2,
                 },
@@ -600,44 +675,36 @@ mod tests {
     #[test]
     fn failed_grant_read_does_not_leak_capability_slot() {
         let mut kernel = Kernel::new();
-        let (sample, _) = kernel.admit(EntityId::SAMPLE).unwrap();
-        let _ = kernel.admit(EntityId::CORE).unwrap();
-        let _ = kernel.admit(EntityId::SUPERVISOR).unwrap();
-        let _ = kernel.admit(EntityId::CONSOLE).unwrap();
-        let _ = kernel.admit(EntityId::AUDIT).unwrap();
+        let (sample, _) = kernel.admit(SAMPLE).unwrap();
+        let _ = kernel.admit(CORE).unwrap();
+        let _ = kernel.admit(SUPERVISOR).unwrap();
+        let _ = kernel.admit(CONSOLE).unwrap();
+        let _ = kernel.admit(AUDIT).unwrap();
         let owned = kernel.alloc_stream(sample).unwrap();
-        kernel
-            .grant_stream_read(sample, owned, EntityId::CORE)
-            .unwrap();
-        kernel
-            .grant_stream_read(sample, owned, EntityId::SUPERVISOR)
-            .unwrap();
-        kernel
-            .grant_stream_read(sample, owned, EntityId::CONSOLE)
-            .unwrap();
+        kernel.grant_stream_read(sample, owned, CORE).unwrap();
+        kernel.grant_stream_read(sample, owned, SUPERVISOR).unwrap();
+        kernel.grant_stream_read(sample, owned, CONSOLE).unwrap();
         let before = kernel.capability_slots_in_use();
-        assert!(kernel
-            .grant_stream_read(sample, owned, EntityId::AUDIT)
-            .is_none());
+        assert!(kernel.grant_stream_read(sample, owned, AUDIT).is_none());
         assert_eq!(kernel.capability_slots_in_use(), before);
     }
 
     #[test]
     fn failed_readmit_keeps_existing_caller() {
         let mut kernel = Kernel::new();
-        let (core, core_cap) = kernel.admit(EntityId::CORE).unwrap();
-        let (sample, sample_cap) = kernel.admit(EntityId::SAMPLE).unwrap();
-        while kernel.grant_endpoint(EntityId::CONSOLE).is_some() {}
-        assert!(kernel.admit(EntityId::SAMPLE).is_none());
+        let (core, core_cap) = kernel.admit(CORE).unwrap();
+        let (sample, sample_cap) = kernel.admit(SAMPLE).unwrap();
+        while kernel.grant_endpoint(CONSOLE).is_some() {}
+        assert!(kernel.admit(SAMPLE).is_none());
         kernel
             .ipc_send(
                 core,
                 IpcMessage {
                     capability: core_cap,
-                    from: EntityId::CORE,
-                    to: EntityId::SAMPLE,
+                    from: CORE,
+                    to: SAMPLE,
                     op: IpcOp::Ping,
-                    flow: FlowMeta::new(CadenceBand::Vital, 3, EntityId::CORE),
+                    flow: FlowMeta::new(CadenceBand::Vital, 3, CORE),
                     stream: None,
                     word: 3,
                 },
@@ -645,5 +712,84 @@ mod tests {
             .unwrap();
         let ping = kernel.ipc_recv(sample, sample_cap).unwrap();
         assert_eq!(ping.word, 3);
+    }
+
+    #[test]
+    fn repeated_admit_revoke_never_exhausts_slots() {
+        let mut kernel = Kernel::new();
+        for cycle in 0..64u64 {
+            let entity = EntityId(20);
+            let (caller, cap) = kernel.admit(entity).unwrap();
+            let stream = kernel.alloc_stream(caller).unwrap();
+            kernel.stream_write(caller, stream, b"cycle").unwrap();
+            assert_eq!(kernel.stream_read(caller, stream).unwrap(), b"cycle");
+            assert!(kernel.revoke_entity(entity));
+            assert!(kernel.ipc_recv(caller, cap).is_err());
+            assert!(kernel.stream_read(caller, stream).is_err());
+            assert_eq!(kernel.capability_slots_in_use(), 0);
+            assert_eq!(kernel.stream_slots_in_use(), 0);
+            let _ = cycle;
+        }
+    }
+
+    #[test]
+    fn stale_handles_are_rejected_after_slot_reuse() {
+        let mut kernel = Kernel::new();
+        let entity = EntityId(21);
+        let (old_caller, old_cap) = kernel.admit(entity).unwrap();
+        let old_stream = kernel.alloc_stream(old_caller).unwrap();
+        kernel
+            .stream_write(old_caller, old_stream, b"generation-one")
+            .unwrap();
+        assert!(kernel.revoke_entity(entity));
+
+        let (new_caller, new_cap) = kernel.admit(entity).unwrap();
+        let new_stream = kernel.alloc_stream(new_caller).unwrap();
+        kernel
+            .stream_write(new_caller, new_stream, b"generation-two")
+            .unwrap();
+
+        assert!(kernel.ipc_recv(old_caller, old_cap).is_err());
+        assert!(kernel
+            .ipc_send(
+                new_caller,
+                IpcMessage {
+                    capability: old_cap,
+                    from: entity,
+                    to: entity,
+                    op: IpcOp::Ping,
+                    flow: FlowMeta::new(CadenceBand::Vital, 1, entity),
+                    stream: None,
+                    word: 1,
+                },
+            )
+            .is_err());
+        assert!(kernel.stream_read(new_caller, old_stream).is_err());
+        assert!(kernel
+            .stream_write(new_caller, old_stream, b"nope")
+            .is_err());
+        assert_eq!(
+            kernel.stream_read(new_caller, new_stream).unwrap(),
+            b"generation-two"
+        );
+        assert_ne!(old_cap.generation, new_cap.generation);
+        assert_ne!(old_stream.generation, new_stream.generation);
+    }
+
+    #[test]
+    fn release_stream_reclaims_slot_and_rejects_stale_handle() {
+        let mut kernel = Kernel::new();
+        let (sample, _) = kernel.admit(SAMPLE).unwrap();
+        let first = kernel.alloc_stream(sample).unwrap();
+        kernel.stream_write(sample, first, b"one").unwrap();
+        kernel.release_stream(sample, first).unwrap();
+        assert_eq!(kernel.stream_slots_in_use(), 0);
+        assert!(kernel.stream_read(sample, first).is_err());
+        let second = kernel.alloc_stream(sample).unwrap();
+        assert_eq!(second.slot, first.slot);
+        assert_ne!(second.generation, first.generation);
+        kernel.stream_write(sample, second, b"two").unwrap();
+        assert!(kernel.stream_read(sample, first).is_err());
+        assert_eq!(kernel.stream_read(sample, second).unwrap(), b"two");
     }
 }

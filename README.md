@@ -16,7 +16,7 @@ AIOS grows **inside-out** through five Pañca Kośa layers. The core stays still
 | L4 | **Prāṇamaya** | Vital engine: entity supervisor, scheduler, isolated drivers, deterministic 5-rung self-healing ladder that works offline. Hardened in Cycle 2. |
 | L5 | **Annamaya** | Outer world: human shell, compositor, daily apps, opt-in networks, direct human override. Matured in Cycle 5. |
 
-L1 carries no drivers policy, no UI, no model weights, and no worldly policy. It does provide the I/O and memory primitives intelligence needs: a Cycle 1 serialized `&mut self` cadence ring queue for control signals, and capability-scoped `StreamBuffer` handles for bulk zero-copy flow. Multi-core lock-free concurrency arrives in later cycles.
+L1 carries no drivers policy, no UI, no model weights, no worldly policy, and no user records. It does provide the I/O and memory primitives intelligence needs: a Cycle 1 serialized `&mut self` cadence ring queue for control signals, capability-scoped `StreamBuffer` handles for bulk zero-copy flow, and generation-bumped revocation so fixed kernel slots can be reused. Multi-core lock-free concurrency arrives in later cycles.
 
 ## Cycle 1 — AIOS 0.1
 
@@ -24,9 +24,9 @@ Cycle 1 is the first breath. It proves:
 
 1. Silent boot of the Ānandamaya core.
 2. Capability IPC on serialized `&mut self` cadence queues, including a live QEMU check.
-3. A sample entity publishes an `IntrospectionReport` and writes a RAM-only seed record.
+3. A sample entity publishes an `IntrospectionReport` and writes a RAM-only seed record in the runtime store, outside L1.
 4. In-process, capability-checked seed entities, controlled fault injection, bounded restart, and one calm serial status report.
-5. Real `HLT` / `WFI` stillness after the firmware watchdog is disabled.
+5. Real `HLT` / `WFI` stillness after the firmware watchdog disable succeeds; boot fails if that disablement fails.
 
 Cycles 2–5 add hardware address-space isolation, disk-backed durable store, and multi-core lock-free concurrency.
 

@@ -1,6 +1,6 @@
 //! Deterministic persistence for the Cycle 1 user-durable record.
-
-/// In-memory durable record used by host tests and the kernel store.
+//!
+//! This outer-sheath seed store is owned by runtime. L1 holds no user records.
 pub struct MemoryStore {
     bytes: [u8; 128],
     len: usize,

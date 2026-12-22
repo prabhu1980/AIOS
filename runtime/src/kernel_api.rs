@@ -53,12 +53,4 @@ impl SeedKernel for Kernel {
     ) -> Result<&[u8], StreamError> {
         Kernel::stream_read(self, caller, handle)
     }
-
-    fn persist_user_record(&mut self, data: &[u8]) -> bool {
-        Kernel::persist_user_record(self, data)
-    }
-
-    fn user_record(&self) -> &[u8] {
-        Kernel::user_record(self)
-    }
 }

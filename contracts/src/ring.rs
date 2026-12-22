@@ -1,9 +1,9 @@
-//! Lock-free single-producer single-consumer signal ring.
+//! Serialized Cycle 1 signal ring.
 //!
-//! Head and tail are atomic. The ring never takes a lock and never busy-waits.
-//! `push` and `pop` take `&mut self`, so the type system enforces exclusive
-//! producer and consumer access. `unsafe` in this module only publishes
-//! initialized `Signal` slots.
+//! Head and tail are atomic. The ring never busy-waits.
+//! `push` and `pop` take `&mut self`, so Cycle 1 is a serialized exclusive
+//! queue. Multi-core lock-free concurrency arrives in later cycles.
+//! `unsafe` in this module only publishes initialized `Signal` slots.
 
 use core::cell::UnsafeCell;
 use core::mem::MaybeUninit;
@@ -25,7 +25,7 @@ pub enum RingError {
     Invalid,
 }
 
-/// Bounded lock-free ring. `N` must be a power of two.
+/// Bounded Cycle 1 ring queue. `N` must be a power of two.
 pub struct SignalRing<const N: usize> {
     slots: [UnsafeCell<MaybeUninit<Signal>>; N],
     head: AtomicUsize,

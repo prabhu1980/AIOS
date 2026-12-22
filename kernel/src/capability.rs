@@ -3,6 +3,7 @@
 use aios_contracts::{CapabilityHandle, EntityId, Rights};
 
 const MAX_SLOTS: usize = 32;
+const VACANT: EntityId = EntityId(u64::MAX);
 
 #[derive(Clone, Copy)]
 struct Slot {
@@ -24,7 +25,7 @@ impl CapabilityTable {
             slots: [Slot {
                 live: false,
                 generation: 1,
-                owner: EntityId::CORE,
+                owner: VACANT,
                 rights: Rights::NONE,
             }; MAX_SLOTS],
         }
@@ -59,6 +60,57 @@ impl CapabilityTable {
             && slot.rights.contains(needed)
             && handle.allows(needed)
     }
+
+    /// Revokes one live handle owned by `holder` and bumps the slot generation.
+    pub fn revoke(&mut self, holder: EntityId, handle: CapabilityHandle) -> bool {
+        let Some(slot) = self.slots.get_mut(handle.slot as usize) else {
+            return false;
+        };
+        if !slot.live || slot.owner != holder || slot.generation != handle.generation {
+            return false;
+        }
+        Self::reclaim(slot);
+        true
+    }
+
+    /// Revokes every live handle owned by `owner`.
+    pub fn revoke_owned_by(&mut self, owner: EntityId) {
+        self.revoke_owned_by_except(owner, u32::MAX, 0);
+    }
+
+    /// Revokes every live handle owned by `owner` except one kept slot/generation.
+    pub fn revoke_owned_by_except(
+        &mut self,
+        owner: EntityId,
+        keep_slot: u32,
+        keep_generation: u32,
+    ) {
+        for (index, slot) in self.slots.iter_mut().enumerate() {
+            if slot.live
+                && slot.owner == owner
+                && !(index as u32 == keep_slot && slot.generation == keep_generation)
+            {
+                Self::reclaim(slot);
+            }
+        }
+    }
+
+    /// Revokes a live slot by index, used when a stream grant is torn down.
+    pub fn revoke_slot(&mut self, slot_index: u32, generation: u32) {
+        let Some(slot) = self.slots.get_mut(slot_index as usize) else {
+            return;
+        };
+        if slot.live && slot.generation == generation {
+            Self::reclaim(slot);
+        }
+    }
+
+    fn reclaim(slot: &mut Slot) {
+        slot.live = false;
+        slot.owner = VACANT;
+        slot.rights = Rights::NONE;
+        slot.generation = slot.generation.saturating_add(1);
+    }
 }
 
 impl Default for CapabilityTable {
@@ -81,5 +133,19 @@ mod tests {
         assert!(table.check(EntityId::SAMPLE, handle, Rights::SEND));
         assert!(!table.check(EntityId::CORE, handle, Rights::SEND));
         assert!(!table.check(EntityId::SAMPLE, handle, Rights::MAP));
+    }
+
+    #[test]
+    fn revoke_bumps_generation_and_rejects_stale_handle() {
+        let mut table = CapabilityTable::new();
+        let owner = EntityId(42);
+        let first = table.grant(owner, Rights::SEND).unwrap();
+        assert!(table.revoke(owner, first));
+        assert!(!table.check(owner, first, Rights::SEND));
+        let second = table.grant(owner, Rights::SEND).unwrap();
+        assert_eq!(second.slot, first.slot);
+        assert_ne!(second.generation, first.generation);
+        assert!(!table.check(owner, first, Rights::SEND));
+        assert!(table.check(owner, second, Rights::SEND));
     }
 }

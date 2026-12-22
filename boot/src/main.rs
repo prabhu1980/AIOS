@@ -86,10 +86,10 @@ mod uefi_boot {
         set_watchdog_timer: extern "efiapi" fn(usize, u64, usize, *const u16) -> usize,
     }
 
-    fn disable_watchdog(table: *mut SystemTable) {
+    fn disable_watchdog(table: *mut SystemTable) -> Result<(), ()> {
         if table.is_null() {
             serial::writeln("watchdog disable failed: missing system table");
-            return;
+            return Err(());
         }
         // SAFETY: UEFI passes a live system table to efi_main. Boot services
         // remain valid while Cycle 1 stays in boot services.
@@ -97,13 +97,19 @@ mod uefi_boot {
             let boot = (*table).boot_services;
             if boot.is_null() {
                 serial::writeln("watchdog disable failed: missing boot services");
-                return;
+                return Err(());
             }
             let status = ((*boot).set_watchdog_timer)(0, 0x10000, 0, core::ptr::null());
             if status != 0 {
                 serial::writeln("watchdog disable failed");
+                return Err(());
             }
         }
+        Ok(())
+    }
+
+    fn fail_boot() -> ! {
+        arch::halt();
     }
 
     #[no_mangle]
@@ -112,12 +118,19 @@ mod uefi_boot {
         table: *mut core::ffi::c_void,
     ) -> usize {
         arch::init();
-        disable_watchdog(table.cast::<SystemTable>());
+        if disable_watchdog(table.cast::<SystemTable>()).is_err() {
+            fail_boot();
+        }
         serial::writeln("boot slot A");
         let mut platform = KernelPlatform;
         let mut kernel = Kernel::new();
-        let _ = run_seed_loop(&mut platform, &mut kernel);
-        disable_watchdog(table.cast::<SystemTable>());
+        let seed_ok = run_seed_loop(&mut platform, &mut kernel);
+        if disable_watchdog(table.cast::<SystemTable>()).is_err() {
+            fail_boot();
+        }
+        if seed_ok {
+            serial::writeln("AIOS_CYCLE1_COMPLETE");
+        }
         enter_stillness();
     }
 }

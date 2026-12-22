@@ -38,7 +38,7 @@ require_markers() {
     fi
     last_line="$line"
   done
-  if grep -E -q "panic contained|seed loop failed|exception contained" "$log"; then
+  if grep -E -q "panic contained|seed loop failed|exception contained|watchdog disable failed" "$log"; then
     echo "unexpected panic or error output" >&2
     echo "---- serial log ----" >&2
     cat "$log" >&2

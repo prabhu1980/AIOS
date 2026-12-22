@@ -9,7 +9,7 @@ Cycle 1 is proven on the host and in disposable QEMU guests.
 ./tests/lint.sh    # cargo fmt --check && cargo clippy -- -D warnings
 ```
 
-Host tests cover contracts, the Cycle 1 serialized `&mut self` ring queue, stream handles, recovery transitions, high-volume IPC, and the seed loop against a fake platform. Multi-core lock-free concurrency arrives in later cycles.
+Host tests cover contracts, the Cycle 1 serialized `&mut self` ring queue, stream handles, recovery transitions, high-volume IPC, revocation and generation-bumped slot reuse, and the seed loop against a fake platform. Multi-core lock-free concurrency arrives in later cycles.
 
 ## UEFI images
 
@@ -38,9 +38,9 @@ cargo build -p aios-boot --release --target aarch64-unknown-uefi
 ./tests/qemu-aarch64.sh
 ```
 
-Each script builds the image, boots headless, waits for `AIOS_CYCLE1_COMPLETE`, asserts the required serial markers in order, and rejects panic or seed-loop failure text.
+Each script builds the image, boots headless, waits for `AIOS_CYCLE1_COMPLETE`, asserts the required serial markers in order, and rejects panic, seed-loop failure, or `watchdog disable failed` text.
 
-Cycle 1 QEMU proves the seed loop on a serialized kernel queue with a RAM-only user record. It does not yet prove hardware address-space isolation, disk-backed durability, or multi-core concurrency.
+Cycle 1 QEMU proves the seed loop on a serialized kernel queue. The user-durable seed record is persisted by the runtime store. Completion is printed only after the final UEFI watchdog disable succeeds. The guest does not yet prove hardware address-space isolation, disk-backed durability, or multi-core concurrency.
 
 ## Required serial markers
 
