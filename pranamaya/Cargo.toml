@@ -1,0 +1,17 @@
+[package]
+name = "aios-pranamaya"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Prāṇamaya vital sheath: supervisor, scheduler, isolated transport, 5-rung recovery"
+
+[lib]
+name = "aios_pranamaya"
+path = "src/lib.rs"
+
+[dependencies]
+aios-contracts = { path = "../contracts" }
+
+[dev-dependencies]
+aios-kernel = { path = "../kernel" }

@@ -1,0 +1,420 @@
+//! Samāna: Reflex priority with burst hysteresis and deficit fairness.
+
+use core::num::NonZeroU32;
+
+use aios_contracts::{Backpressure, CadenceBand, EntityId};
+
+/// Per-band queue depth.
+pub const QUEUE_DEPTH: usize = 16;
+/// Consecutive Reflex dispatches allowed before lower bands are served.
+pub const REFLEX_BURST: u8 = 3;
+
+/// One schedulable dispatch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Work {
+    /// Entity that will run.
+    pub entity: EntityId,
+    /// Cadence band of the work.
+    pub band: CadenceBand,
+    /// NonZero Ojas cost.
+    pub cost: NonZeroU32,
+}
+
+/// Queue or governor failure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SamanaError {
+    /// No work is queued.
+    Empty,
+    /// Governor refused the enqueue because the band is saturated.
+    Backpressure,
+    /// Remaining work is only transiently unrunnable.
+    Deferred,
+}
+
+/// Decision for one candidate work item.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DispatchDecision {
+    /// Pop and run this item.
+    Run,
+    /// Leave this item queued and try another.
+    Defer,
+    /// Permanently remove this item.
+    Drop,
+}
+
+/// Hysteresis governor. Saturated clears only after occupancy falls to half.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BackpressureGovernor {
+    state: Backpressure,
+}
+
+impl BackpressureGovernor {
+    /// Clear governor.
+    pub const fn new() -> Self {
+        Self {
+            state: Backpressure::Clear,
+        }
+    }
+
+    /// Current state.
+    pub const fn state(self) -> Backpressure {
+        self.state
+    }
+
+    /// Updates state from occupancy.
+    pub fn observe(&mut self, occupancy: usize, capacity: usize) -> Backpressure {
+        if capacity == 0 {
+            self.state = Backpressure::Saturated;
+            return self.state;
+        }
+        let saturated = occupancy >= capacity;
+        let rising = occupancy * 4 >= capacity * 3;
+        let half = occupancy * 2 <= capacity;
+        self.state = match self.state {
+            Backpressure::Saturated if !half => Backpressure::Saturated,
+            Backpressure::Saturated if rising => Backpressure::Rising,
+            _ if saturated => Backpressure::Saturated,
+            _ if rising => Backpressure::Rising,
+            _ => Backpressure::Clear,
+        };
+        self.state
+    }
+}
+
+impl Default for BackpressureGovernor {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+const LOWER_BANDS: [CadenceBand; 3] = [
+    CadenceBand::Vital,
+    CadenceBand::Intelligence,
+    CadenceBand::Background,
+];
+
+/// Deterministic cadence scheduler.
+pub struct Samana {
+    queues: [[Option<Work>; QUEUE_DEPTH]; 4],
+    lens: [usize; 4],
+    reflex_streak: u8,
+    governors: [BackpressureGovernor; 4],
+    dispatched: [u32; 4],
+    lower_cursor: u8,
+}
+
+impl Samana {
+    /// Empty scheduler.
+    pub const fn new() -> Self {
+        Self {
+            queues: [[None; QUEUE_DEPTH]; 4],
+            lens: [0; 4],
+            reflex_streak: 0,
+            governors: [BackpressureGovernor::new(); 4],
+            dispatched: [0; 4],
+            lower_cursor: 0,
+        }
+    }
+
+    /// Occupancy of `band`.
+    pub fn occupancy(&self, band: CadenceBand) -> usize {
+        self.lens[band as usize]
+    }
+
+    /// Governor state of `band`.
+    pub fn backpressure(&self, band: CadenceBand) -> Backpressure {
+        self.governors[band as usize].state()
+    }
+
+    /// Dispatch count for `band`.
+    pub fn dispatched(&self, band: CadenceBand) -> u32 {
+        self.dispatched[band as usize]
+    }
+
+    /// Enqueues work unless the band is saturated.
+    pub fn enqueue(&mut self, work: Work) -> Result<(), SamanaError> {
+        let index = work.band as usize;
+        let occupancy = self.lens[index];
+        if occupancy >= QUEUE_DEPTH
+            || self.governors[index].observe(occupancy, QUEUE_DEPTH) == Backpressure::Saturated
+        {
+            self.governors[index].observe(occupancy, QUEUE_DEPTH);
+            return Err(SamanaError::Backpressure);
+        }
+        self.queues[index][occupancy] = Some(work);
+        self.lens[index] += 1;
+        self.governors[index].observe(self.lens[index], QUEUE_DEPTH);
+        Ok(())
+    }
+
+    /// Next work item without removing it or mutating scheduler cursors.
+    pub fn peek(&self) -> Result<Work, SamanaError> {
+        let band = self.choose_band().ok_or(SamanaError::Empty)?;
+        self.queues[band as usize][0].ok_or(SamanaError::Empty)
+    }
+
+    /// Dispatches the next work item.
+    pub fn dispatch(&mut self) -> Result<Work, SamanaError> {
+        self.dispatch_where(|_| DispatchDecision::Run)
+    }
+
+    /// Inspects, drops, defers, or runs work in one atomic pass.
+    pub fn dispatch_where(
+        &mut self,
+        mut decide: impl FnMut(&Work) -> DispatchDecision,
+    ) -> Result<Work, SamanaError> {
+        let mut deferred = false;
+        let mut skipped = [false; 4];
+        let mut guard = 0usize;
+        while guard < QUEUE_DEPTH * 8 {
+            guard += 1;
+            let Some(band) = self.choose_band_skipping(&skipped) else {
+                return if deferred {
+                    Err(SamanaError::Deferred)
+                } else {
+                    Err(SamanaError::Empty)
+                };
+            };
+            let mut index = 0usize;
+            let mut band_deferred = false;
+            while index < self.lens[band as usize] {
+                let work = self.queues[band as usize][index].ok_or(SamanaError::Empty)?;
+                match decide(&work) {
+                    DispatchDecision::Drop => {
+                        let _ = self.remove_at(band, index);
+                    }
+                    DispatchDecision::Defer => {
+                        deferred = true;
+                        band_deferred = true;
+                        index += 1;
+                    }
+                    DispatchDecision::Run => {
+                        let work = self.remove_at(band, index).ok_or(SamanaError::Empty)?;
+                        self.note_dispatch(band);
+                        return Ok(work);
+                    }
+                }
+            }
+            if band_deferred && self.lens[band as usize] > 0 {
+                skipped[band as usize] = true;
+            }
+        }
+        if deferred {
+            Err(SamanaError::Deferred)
+        } else {
+            Err(SamanaError::Empty)
+        }
+    }
+
+    fn choose_band(&self) -> Option<CadenceBand> {
+        self.choose_band_skipping(&[false; 4])
+    }
+
+    fn choose_band_skipping(&self, skipped: &[bool; 4]) -> Option<CadenceBand> {
+        let reflex_waiting =
+            self.lens[CadenceBand::Reflex as usize] > 0 && !skipped[CadenceBand::Reflex as usize];
+        let lower_waiting = LOWER_BANDS
+            .iter()
+            .any(|band| self.lens[*band as usize] > 0 && !skipped[*band as usize]);
+        if reflex_waiting && !(self.reflex_streak >= REFLEX_BURST && lower_waiting) {
+            return Some(CadenceBand::Reflex);
+        }
+        if lower_waiting {
+            return self.choose_lower(skipped);
+        }
+        if reflex_waiting {
+            return Some(CadenceBand::Reflex);
+        }
+        None
+    }
+
+    fn choose_lower(&self, skipped: &[bool; 4]) -> Option<CadenceBand> {
+        // Weighted schedule: Vital, Intelligence, Vital, Background.
+        const SCHEDULE: [CadenceBand; 4] = [
+            CadenceBand::Vital,
+            CadenceBand::Intelligence,
+            CadenceBand::Vital,
+            CadenceBand::Background,
+        ];
+        let mut cursor = self.lower_cursor;
+        for _ in 0..SCHEDULE.len() {
+            let band = SCHEDULE[cursor as usize % SCHEDULE.len()];
+            cursor = cursor.wrapping_add(1);
+            if self.lens[band as usize] > 0 && !skipped[band as usize] {
+                return Some(band);
+            }
+        }
+        LOWER_BANDS
+            .into_iter()
+            .find(|&band| self.lens[band as usize] > 0 && !skipped[band as usize])
+    }
+
+    fn note_dispatch(&mut self, band: CadenceBand) {
+        if band == CadenceBand::Reflex {
+            self.reflex_streak = self.reflex_streak.saturating_add(1);
+        } else {
+            self.reflex_streak = 0;
+            self.advance_lower_cursor(band);
+        }
+        self.dispatched[band as usize] = self.dispatched[band as usize].saturating_add(1);
+    }
+
+    fn advance_lower_cursor(&mut self, chosen: CadenceBand) {
+        const SCHEDULE: [CadenceBand; 4] = [
+            CadenceBand::Vital,
+            CadenceBand::Intelligence,
+            CadenceBand::Vital,
+            CadenceBand::Background,
+        ];
+        for _ in 0..SCHEDULE.len() {
+            let band = SCHEDULE[self.lower_cursor as usize % SCHEDULE.len()];
+            self.lower_cursor = self.lower_cursor.wrapping_add(1);
+            if band == chosen {
+                return;
+            }
+        }
+    }
+
+    fn remove_at(&mut self, band: CadenceBand, index: usize) -> Option<Work> {
+        let slot = band as usize;
+        if index >= self.lens[slot] {
+            return None;
+        }
+        let work = self.queues[slot][index]?;
+        let len = self.lens[slot];
+        for cursor in (index + 1)..len {
+            self.queues[slot][cursor - 1] = self.queues[slot][cursor];
+        }
+        self.queues[slot][len - 1] = None;
+        self.lens[slot] -= 1;
+        self.governors[slot].observe(self.lens[slot], QUEUE_DEPTH);
+        Some(work)
+    }
+}
+
+impl Default for Samana {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BackpressureGovernor, Samana, Work, QUEUE_DEPTH, REFLEX_BURST};
+    use aios_contracts::{Backpressure, CadenceBand, EntityId};
+    use core::num::NonZeroU32;
+
+    fn work(band: CadenceBand, word: u64) -> Work {
+        Work {
+            entity: EntityId(word),
+            band,
+            cost: NonZeroU32::new(1).unwrap(),
+        }
+    }
+
+    #[test]
+    fn reflex_runs_first_under_mixed_load() {
+        let mut samana = Samana::new();
+        samana.enqueue(work(CadenceBand::Background, 1)).unwrap();
+        samana.enqueue(work(CadenceBand::Intelligence, 2)).unwrap();
+        samana.enqueue(work(CadenceBand::Vital, 3)).unwrap();
+        samana.enqueue(work(CadenceBand::Reflex, 4)).unwrap();
+        assert_eq!(samana.dispatch().unwrap().band, CadenceBand::Reflex);
+    }
+
+    #[test]
+    fn sustained_reflex_cannot_starve_background() {
+        let mut samana = Samana::new();
+        for i in 0..8 {
+            samana.enqueue(work(CadenceBand::Reflex, i)).unwrap();
+        }
+        samana.enqueue(work(CadenceBand::Background, 99)).unwrap();
+        let mut saw_background = false;
+        for step in 0..8 {
+            let next = samana.dispatch().unwrap();
+            if next.band == CadenceBand::Background {
+                saw_background = true;
+                assert!(step as u8 >= REFLEX_BURST);
+                break;
+            }
+            assert_eq!(next.band, CadenceBand::Reflex);
+        }
+        assert!(saw_background);
+    }
+
+    #[test]
+    fn steady_reflex_and_vital_cannot_starve_intelligence_or_background() {
+        let mut samana = Samana::new();
+        samana.enqueue(work(CadenceBand::Intelligence, 1)).unwrap();
+        samana.enqueue(work(CadenceBand::Background, 2)).unwrap();
+        for i in 0..24u64 {
+            let _ = samana.enqueue(work(CadenceBand::Reflex, 10 + i));
+            let _ = samana.enqueue(work(CadenceBand::Vital, 40 + i));
+            let _ = samana.dispatch();
+        }
+        assert!(samana.dispatched(CadenceBand::Intelligence) >= 1);
+        assert!(samana.dispatched(CadenceBand::Background) >= 1);
+        assert!(samana.dispatched(CadenceBand::Reflex) >= 1);
+    }
+
+    #[test]
+    fn saturation_does_not_oscillate() {
+        let mut governor = BackpressureGovernor::new();
+        assert_eq!(
+            governor.observe(QUEUE_DEPTH, QUEUE_DEPTH),
+            Backpressure::Saturated
+        );
+        assert_eq!(
+            governor.observe(QUEUE_DEPTH - 1, QUEUE_DEPTH),
+            Backpressure::Saturated
+        );
+        assert_eq!(
+            governor.observe(QUEUE_DEPTH / 2, QUEUE_DEPTH),
+            Backpressure::Clear
+        );
+    }
+
+    #[test]
+    fn saturated_band_applies_backpressure() {
+        let mut samana = Samana::new();
+        for i in 0..QUEUE_DEPTH as u64 {
+            samana.enqueue(work(CadenceBand::Background, i)).unwrap();
+        }
+        assert_eq!(
+            samana.enqueue(work(CadenceBand::Background, 99)),
+            Err(super::SamanaError::Backpressure)
+        );
+    }
+
+    #[test]
+    fn peek_is_read_only_across_lower_band_rotation() {
+        let mut samana = Samana::new();
+        samana.enqueue(work(CadenceBand::Vital, 1)).unwrap();
+        samana.enqueue(work(CadenceBand::Intelligence, 2)).unwrap();
+        samana.enqueue(work(CadenceBand::Background, 3)).unwrap();
+        for _ in 0..3 {
+            let peeked = samana.peek().unwrap();
+            assert_eq!(samana.peek().unwrap(), peeked);
+            let dispatched = samana.dispatch().unwrap();
+            assert_eq!(dispatched, peeked);
+        }
+    }
+
+    #[test]
+    fn dispatch_where_drops_unrunnable_head_and_runs_the_next_item() {
+        let mut samana = Samana::new();
+        samana.enqueue(work(CadenceBand::Background, 1)).unwrap();
+        samana.enqueue(work(CadenceBand::Background, 2)).unwrap();
+        let ran = samana
+            .dispatch_where(|item| {
+                if item.entity == EntityId(1) {
+                    super::DispatchDecision::Drop
+                } else {
+                    super::DispatchDecision::Run
+                }
+            })
+            .unwrap();
+        assert_eq!(ran.entity, EntityId(2));
+        assert_eq!(samana.occupancy(CadenceBand::Background), 0);
+    }
+}

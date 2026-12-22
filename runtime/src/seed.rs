@@ -1,4 +1,4 @@
-//! Cycle 1 seed loop: boot proof, IPC, introspection, persist, fault, recover.
+//! Cycle 2 seed loop: L1 first breath, then the Prāṇamaya vital proofs.
 
 use aios_contracts::{
     CadenceBand, CapabilityHandle, EntityId, FlowMeta, Health, IpcMessage, IpcOp, SignalHandle,
@@ -12,47 +12,7 @@ use crate::storage::MemoryStore;
 use crate::supervisor::Supervisor;
 
 /// Kernel-facing services the seed loop needs.
-pub trait SeedKernel {
-    /// Admits an entity and returns a sealed caller plus endpoint.
-    fn admit(
-        &mut self,
-        entity: EntityId,
-    ) -> Option<(aios_kernel::CallerContext, aios_contracts::CapabilityHandle)>;
-    /// Sends IPC.
-    fn ipc_send(
-        &mut self,
-        caller: aios_kernel::CallerContext,
-        message: IpcMessage,
-    ) -> Result<u64, aios_contracts::RingError>;
-    /// Receives IPC.
-    fn ipc_recv(
-        &mut self,
-        caller: aios_kernel::CallerContext,
-        capability: aios_contracts::CapabilityHandle,
-    ) -> Result<aios_contracts::Signal, aios_contracts::RingError>;
-    /// Allocates a stream.
-    fn alloc_stream(&mut self, caller: aios_kernel::CallerContext) -> Option<SignalHandle>;
-    /// Grants a receiver read authority on a shared buffer.
-    fn grant_stream_read(
-        &mut self,
-        caller: aios_kernel::CallerContext,
-        handle: SignalHandle,
-        receiver: EntityId,
-    ) -> Option<SignalHandle>;
-    /// Writes a stream.
-    fn stream_write(
-        &mut self,
-        caller: aios_kernel::CallerContext,
-        handle: SignalHandle,
-        data: &[u8],
-    ) -> Result<(), aios_contracts::StreamError>;
-    /// Reads a stream.
-    fn stream_read(
-        &self,
-        caller: aios_kernel::CallerContext,
-        handle: SignalHandle,
-    ) -> Result<&[u8], aios_contracts::StreamError>;
-}
+pub use aios_pranamaya::VitalKernel as SeedKernel;
 
 /// Runs the Cycle 1 seed loop. Returns true when every step succeeds.
 ///
@@ -66,11 +26,14 @@ pub fn run_seed_loop<P: Platform, K: SeedKernel>(
     platform.writeln("stillness: armed");
     platform.writeln("cadence rings: reflex vital intelligence background");
 
-    let (core, core_cap) = match kernel.admit(EntityId::CORE) {
+    let Some(authority) = kernel.mint_vitality() else {
+        return fail(platform, "vitality authority missing");
+    };
+    let (core, core_cap) = match kernel.admit(authority, EntityId::CORE) {
         Some(admitted) => admitted,
         None => return fail(platform, "capability grant failed"),
     };
-    let (sample, sample_cap) = match kernel.admit(EntityId::SAMPLE) {
+    let (sample_caller, sample_cap) = match kernel.admit(authority, EntityId::SAMPLE) {
         Some(admitted) => admitted,
         None => return fail(platform, "capability grant failed"),
     };
@@ -91,7 +54,7 @@ pub fn run_seed_loop<P: Platform, K: SeedKernel>(
     {
         return fail(platform, "ipc ping failed");
     }
-    let ping = match kernel.ipc_recv(sample, sample_cap) {
+    let ping = match kernel.ipc_recv(sample_caller, sample_cap) {
         Ok(signal) => signal,
         Err(_) => return fail(platform, "ipc ping recv failed"),
     };
@@ -103,7 +66,7 @@ pub fn run_seed_loop<P: Platform, K: SeedKernel>(
     }
     if kernel
         .ipc_send(
-            sample,
+            sample_caller,
             ipc(
                 sample_cap,
                 EntityId::SAMPLE,
@@ -127,23 +90,23 @@ pub fn run_seed_loop<P: Platform, K: SeedKernel>(
     }
     platform.writeln("IPC round-trip ok");
 
-    let stream = match kernel.alloc_stream(sample) {
+    let stream = match kernel.alloc_stream(sample_caller) {
         Some(handle) => handle,
         None => return fail(platform, "stream alloc failed"),
     };
     if kernel
-        .stream_write(sample, stream, b"zero-copy-seed")
+        .stream_write(sample_caller, stream, b"zero-copy-seed")
         .is_err()
     {
         return fail(platform, "stream write failed");
     }
-    let core_read = match kernel.grant_stream_read(sample, stream, EntityId::CORE) {
+    let core_read = match kernel.grant_stream_read(sample_caller, stream, EntityId::CORE) {
         Some(handle) => handle,
         None => return fail(platform, "stream grant failed"),
     };
     if kernel
         .ipc_send(
-            sample,
+            sample_caller,
             ipc(
                 sample_cap,
                 EntityId::SAMPLE,
@@ -207,9 +170,58 @@ pub fn run_seed_loop<P: Platform, K: SeedKernel>(
     }
     platform.writeln("health verified");
     console::calm_status(platform);
+
+    if !run_cycle2(
+        platform,
+        kernel,
+        authority,
+        core,
+        core_cap,
+        sample_caller,
+        sample_cap,
+    ) {
+        return false;
+    }
+
     platform.writeln("stillness: enter");
     let _ = platform.ticks();
     true
+}
+
+struct ConsoleAdapter<'a, P: Platform> {
+    platform: &'a mut P,
+}
+
+impl<P: Platform> aios_pranamaya::engine::VitalConsole for ConsoleAdapter<'_, P> {
+    fn writeln(&mut self, text: &str) {
+        self.platform.writeln(text);
+    }
+}
+
+fn run_cycle2<P: Platform, K: SeedKernel>(
+    platform: &mut P,
+    kernel: &mut K,
+    authority: K::Authority,
+    core: K::Caller,
+    core_cap: CapabilityHandle,
+    sample: K::Caller,
+    sample_cap: CapabilityHandle,
+) -> bool {
+    let mut console = ConsoleAdapter { platform };
+    // Deterministic vital clock. Hardware TSC stays on the platform seam.
+    let mut clock = aios_pranamaya::clock::StepClock::new(1);
+    aios_pranamaya::run_vital_loop(
+        &mut console,
+        kernel,
+        &mut clock,
+        aios_pranamaya::engine::BoundCallers {
+            authority,
+            core,
+            core_cap,
+            sample,
+            sample_cap,
+        },
+    )
 }
 
 fn ipc(
@@ -240,11 +252,12 @@ fn fail<P: Platform>(platform: &mut P, reason: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{run_seed_loop, SeedKernel};
+    use super::run_seed_loop;
     use crate::platform::Platform;
     use aios_contracts::{
         CapabilityHandle, EntityId, RingError, Signal, SignalHandle, StreamError,
     };
+    use aios_pranamaya::VitalKernel;
 
     struct FakePlatform {
         log: std::string::String,
@@ -274,16 +287,40 @@ mod tests {
         stream_len: usize,
     }
 
-    impl SeedKernel for FakeKernel {
+    impl VitalKernel for FakeKernel {
+        type Caller = aios_kernel::CallerContext;
+        type Authority = aios_kernel::VitalityAuthority;
+
+        fn caller_entity(caller: Self::Caller) -> EntityId {
+            caller.entity()
+        }
+        fn caller_is_live(&self, caller: Self::Caller) -> bool {
+            self.admitter.caller_is_live(caller)
+        }
+        fn mint_vitality(&mut self) -> Option<Self::Authority> {
+            self.admitter.mint_vitality()
+        }
         fn admit(
             &mut self,
+            authority: Self::Authority,
             entity: EntityId,
-        ) -> Option<(aios_kernel::CallerContext, CapabilityHandle)> {
-            self.admitter.admit(entity)
+        ) -> Option<(Self::Caller, CapabilityHandle)> {
+            self.admitter.admit(authority, entity)
+        }
+        fn revoke_entity(&mut self, authority: Self::Authority, entity: EntityId) -> bool {
+            self.admitter.revoke_entity(authority, entity)
+        }
+        fn check_capability(
+            &self,
+            caller: Self::Caller,
+            capability: CapabilityHandle,
+            needed: aios_contracts::Rights,
+        ) -> bool {
+            self.admitter.check_capability(caller, capability, needed)
         }
         fn ipc_send(
             &mut self,
-            _caller: aios_kernel::CallerContext,
+            _caller: Self::Caller,
             message: aios_contracts::IpcMessage,
         ) -> Result<u64, RingError> {
             if self.inner.qlen >= 8 {
@@ -338,6 +375,28 @@ mod tests {
         ) -> Result<&[u8], StreamError> {
             Ok(&self.inner.stream[..self.inner.stream_len])
         }
+        fn release_stream(
+            &mut self,
+            caller: aios_kernel::CallerContext,
+            handle: SignalHandle,
+        ) -> Result<(), StreamError> {
+            self.admitter.release_stream(caller, handle)
+        }
+        fn capability_slots_in_use(&self) -> usize {
+            self.admitter.capability_slots_in_use()
+        }
+        fn stream_slots_in_use(&self) -> usize {
+            self.admitter.stream_slots_in_use()
+        }
+        fn holder_slots_in_use(&self) -> usize {
+            self.admitter.holder_slots_in_use()
+        }
+        fn is_admitted(&self, entity: EntityId) -> bool {
+            self.admitter.is_admitted(entity)
+        }
+        fn pending_len(&self, entity: EntityId) -> usize {
+            self.admitter.pending_len(entity)
+        }
     }
 
     #[test]
@@ -364,14 +423,19 @@ mod tests {
         let mut platform = FakePlatform {
             log: std::string::String::new(),
         };
-        let mut kernel = aios_kernel::Kernel::new();
+        let mut raw = aios_kernel::Kernel::new();
+        let mut kernel = crate::kernel_api::KernelAdapter::new(&mut raw);
         let mut store = crate::storage::MemoryStore::new();
         assert!(run_seed_loop(&mut platform, &mut kernel, &mut store));
         assert!(platform.log.contains("IPC round-trip ok"));
         assert!(platform.log.contains("stream buffer zero-copy ok"));
         assert!(platform.log.contains("user record persisted"));
+        assert!(platform.log.contains("prana: admission bounded"));
+        assert!(platform.log.contains("samana: cadence balance ok"));
+        assert!(platform.log.contains("vyana: isolated circulation ok"));
+        assert!(platform.log.contains("udana: rung 5 santa"));
         assert!(platform.log.contains("stillness: enter"));
-        assert!(!platform.log.contains("AIOS_CYCLE1_COMPLETE"));
+        assert!(!platform.log.contains("AIOS_CYCLE2_COMPLETE"));
         assert_eq!(store.get(), b"user-durable:cycle1");
         let _ = kernel;
     }

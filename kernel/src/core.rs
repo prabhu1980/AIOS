@@ -1,19 +1,21 @@
 //! Kernel object: cadence rings, capabilities, streams, and admitted holders.
 
+#![forbid(unsafe_code)]
+
+use crate::caller::CallerContext;
+use crate::capability::CapabilityTable;
+use crate::streams::StreamPool;
+use crate::vitality::VitalityAuthority;
 use aios_contracts::{
     CadenceBand, CapabilityHandle, EntityId, FlowMeta, IpcMessage, Rights, RingError, Signal,
     SignalHandle, SignalRing, StreamError,
 };
 
-use crate::caller::CallerContext;
-use crate::capability::CapabilityTable;
-use crate::streams::StreamPool;
-
 /// Ring depth for each cadence band.
 pub const RING_DEPTH: usize = 16;
 
-/// Cycle 1 holder slots. Identities are opaque `EntityId` values admitted at runtime.
-const MAX_HOLDERS: usize = 5;
+/// Holder slots. Identities are opaque `EntityId` values admitted at runtime.
+pub const MAX_HOLDERS: usize = 12;
 /// Pending mailbox depth. Large enough to hold every queued cadence signal.
 const PENDING_DEPTH: usize = RING_DEPTH * 4;
 
@@ -32,6 +34,8 @@ pub struct Kernel {
     seals: [u64; MAX_HOLDERS],
     next_seal: u64,
     next_trace: u64,
+    vitality: VitalityAuthority,
+    vitality_minted: bool,
 }
 
 impl Kernel {
@@ -51,16 +55,37 @@ impl Kernel {
             seals: [0; MAX_HOLDERS],
             next_seal: 1,
             next_trace: 1,
+            vitality: VitalityAuthority::mint(0xA11A_5A11_71A1_0001),
+            vitality_minted: false,
         }
+    }
+
+    /// Mints the single boot lifecycle authority. Later calls return `None`.
+    pub fn mint_vitality(&mut self) -> Option<VitalityAuthority> {
+        if self.vitality_minted {
+            return None;
+        }
+        self.vitality_minted = true;
+        Some(self.vitality)
+    }
+
+    fn authorize_vitality(&self, authority: VitalityAuthority) -> bool {
+        self.vitality_minted && authority.seal() == self.vitality.seal()
     }
 
     /// Admits an entity and mints a sealed caller context plus endpoint.
     ///
-    /// Cycle 1 trust boundary: the in-process boot/runtime harness calls this
-    /// through `&mut Kernel`. Hardware privilege separation arrives later.
+    /// Privileged path: the caller must present the boot-minted `VitalityAuthority`.
     /// Re-admission of a live entity reclaims that entity's previous slots
     /// after the new endpoint grant succeeds.
-    pub fn admit(&mut self, entity: EntityId) -> Option<(CallerContext, CapabilityHandle)> {
+    pub fn admit(
+        &mut self,
+        authority: VitalityAuthority,
+        entity: EntityId,
+    ) -> Option<(CallerContext, CapabilityHandle)> {
+        if !self.authorize_vitality(authority) {
+            return None;
+        }
         let existing = self.holder_index(entity);
         let index = match existing {
             Some(index) => index,
@@ -78,7 +103,10 @@ impl Kernel {
     }
 
     /// Dissolves an admitted entity: capabilities, streams, mailbox, and holder slot.
-    pub fn revoke_entity(&mut self, entity: EntityId) -> bool {
+    pub fn revoke_entity(&mut self, authority: VitalityAuthority, entity: EntityId) -> bool {
+        if !self.authorize_vitality(authority) {
+            return false;
+        }
         let Some(index) = self.holder_index(entity) else {
             return false;
         };
@@ -119,9 +147,47 @@ impl Kernel {
         self.caps.live_count()
     }
 
+    /// True when `caller` holds a live handle with `needed` rights.
+    pub fn check_capability(
+        &self,
+        caller: CallerContext,
+        capability: CapabilityHandle,
+        needed: Rights,
+    ) -> bool {
+        let Ok(holder) = self.authorize(caller) else {
+            return false;
+        };
+        self.caps.check(holder, capability, needed)
+    }
+
     /// Live stream slots. Used by tests to prove reclamation.
     pub fn stream_slots_in_use(&self) -> usize {
         self.streams.live_count()
+    }
+
+    /// Live holder slots. Used by tests to prove Laya leaves no admitted entity.
+    pub fn holder_slots_in_use(&self) -> usize {
+        self.holders
+            .iter()
+            .filter(|holder| holder.is_some())
+            .count()
+    }
+
+    /// True when `entity` currently occupies a holder slot.
+    pub fn is_admitted(&self, entity: EntityId) -> bool {
+        self.holder_index(entity).is_some()
+    }
+
+    /// Pending mailbox occupancy for an admitted entity.
+    pub fn pending_len(&self, entity: EntityId) -> usize {
+        self.holder_index(entity)
+            .map(|index| self.pending_len[index])
+            .unwrap_or(0)
+    }
+
+    /// True when `caller` still matches the live seal.
+    pub fn caller_is_live(&self, caller: CallerContext) -> bool {
+        self.authorize(caller).is_ok()
     }
 
     fn authorize(&self, caller: CallerContext) -> Result<EntityId, RingError> {
@@ -413,11 +479,29 @@ mod tests {
     const CONSOLE: EntityId = EntityId(13);
     const AUDIT: EntityId = EntityId(14);
 
+    fn armed() -> (Kernel, crate::vitality::VitalityAuthority) {
+        let mut kernel = Kernel::new();
+        let authority = kernel.mint_vitality().unwrap();
+        (kernel, authority)
+    }
+
+    #[test]
+    fn admit_requires_minted_vitality_authority() {
+        let mut kernel = Kernel::new();
+        let forged = crate::vitality::VitalityAuthority::mint(1);
+        assert!(kernel.admit(forged, SAMPLE).is_none());
+        let authority = kernel.mint_vitality().unwrap();
+        assert!(kernel.mint_vitality().is_none());
+        assert!(kernel.admit(authority, SAMPLE).is_some());
+        assert!(!kernel.revoke_entity(forged, SAMPLE));
+        assert!(kernel.revoke_entity(authority, SAMPLE));
+    }
+
     #[test]
     fn ipc_round_trip_on_vital_band() {
-        let mut kernel = Kernel::new();
-        let (core, core_cap) = kernel.admit(CORE).unwrap();
-        let (sample, sample_cap) = kernel.admit(SAMPLE).unwrap();
+        let (mut kernel, authority) = armed();
+        let (core, core_cap) = kernel.admit(authority, CORE).unwrap();
+        let (sample, sample_cap) = kernel.admit(authority, SAMPLE).unwrap();
         kernel
             .ipc_send(
                 core,
@@ -455,20 +539,20 @@ mod tests {
 
     #[test]
     fn kernel_admits_opaque_entity_ids() {
-        let mut kernel = Kernel::new();
+        let (mut kernel, authority) = armed();
         let opaque = EntityId(99);
-        let (caller, cap) = kernel.admit(opaque).unwrap();
+        let (caller, cap) = kernel.admit(authority, opaque).unwrap();
         assert_eq!(caller.entity(), opaque);
         assert!(kernel.capability_slots_in_use() >= 1);
         let _ = cap;
-        assert!(kernel.admit(EntityId(100)).is_some());
+        assert!(kernel.admit(authority, EntityId(100)).is_some());
     }
 
     #[test]
     fn recv_preserves_signals_for_other_entities() {
-        let mut kernel = Kernel::new();
-        let (core, core_cap) = kernel.admit(CORE).unwrap();
-        let (sample, sample_cap) = kernel.admit(SAMPLE).unwrap();
+        let (mut kernel, authority) = armed();
+        let (core, core_cap) = kernel.admit(authority, CORE).unwrap();
+        let (sample, sample_cap) = kernel.admit(authority, SAMPLE).unwrap();
         kernel
             .ipc_send(
                 core,
@@ -491,9 +575,9 @@ mod tests {
 
     #[test]
     fn forged_caller_is_rejected() {
-        let mut kernel = Kernel::new();
-        let (_core, core_cap) = kernel.admit(CORE).unwrap();
-        let (sample, sample_cap) = kernel.admit(SAMPLE).unwrap();
+        let (mut kernel, authority) = armed();
+        let (_core, core_cap) = kernel.admit(authority, CORE).unwrap();
+        let (sample, sample_cap) = kernel.admit(authority, SAMPLE).unwrap();
         let forged = crate::caller::CallerContext::mint(CORE, 0);
         let message = IpcMessage {
             capability: core_cap,
@@ -528,9 +612,9 @@ mod tests {
 
     #[test]
     fn stream_handle_cannot_open_a_different_buffer() {
-        let mut kernel = Kernel::new();
-        let (sample, _) = kernel.admit(SAMPLE).unwrap();
-        let (core, _) = kernel.admit(CORE).unwrap();
+        let (mut kernel, authority) = armed();
+        let (sample, _) = kernel.admit(authority, SAMPLE).unwrap();
+        let (core, _) = kernel.admit(authority, CORE).unwrap();
         let first = kernel.alloc_stream(sample).unwrap();
         let second = kernel.alloc_stream(core).unwrap();
         kernel.stream_write(sample, first, b"sample-bytes").unwrap();
@@ -543,10 +627,10 @@ mod tests {
 
     #[test]
     fn receiver_reads_shared_stream_under_own_authority() {
-        let mut kernel = Kernel::new();
-        let (sample, _) = kernel.admit(SAMPLE).unwrap();
-        let (core, _) = kernel.admit(CORE).unwrap();
-        let (audit, _) = kernel.admit(AUDIT).unwrap();
+        let (mut kernel, authority) = armed();
+        let (sample, _) = kernel.admit(authority, SAMPLE).unwrap();
+        let (core, _) = kernel.admit(authority, CORE).unwrap();
+        let (audit, _) = kernel.admit(authority, AUDIT).unwrap();
         let owned = kernel.alloc_stream(sample).unwrap();
         kernel
             .stream_write(sample, owned, b"zero-copy-seed")
@@ -562,9 +646,9 @@ mod tests {
 
     #[test]
     fn full_mailbox_preserves_accepted_signals() {
-        let mut kernel = Kernel::new();
-        let (core, core_cap) = kernel.admit(CORE).unwrap();
-        let (sample, sample_cap) = kernel.admit(SAMPLE).unwrap();
+        let (mut kernel, authority) = armed();
+        let (core, core_cap) = kernel.admit(authority, CORE).unwrap();
+        let (sample, sample_cap) = kernel.admit(authority, SAMPLE).unwrap();
         for word in 0..PENDING_DEPTH as u64 {
             kernel
                 .ipc_send(
@@ -604,9 +688,9 @@ mod tests {
 
     #[test]
     fn pending_mailbox_prefers_reflex_over_background() {
-        let mut kernel = Kernel::new();
-        let (core, core_cap) = kernel.admit(CORE).unwrap();
-        let (sample, sample_cap) = kernel.admit(SAMPLE).unwrap();
+        let (mut kernel, authority) = armed();
+        let (core, core_cap) = kernel.admit(authority, CORE).unwrap();
+        let (sample, sample_cap) = kernel.admit(authority, SAMPLE).unwrap();
         kernel
             .ipc_send(
                 core,
@@ -651,9 +735,9 @@ mod tests {
 
     #[test]
     fn newer_reflex_beats_stashed_background() {
-        let mut kernel = Kernel::new();
-        let (core, core_cap) = kernel.admit(CORE).unwrap();
-        let (sample, sample_cap) = kernel.admit(SAMPLE).unwrap();
+        let (mut kernel, authority) = armed();
+        let (core, core_cap) = kernel.admit(authority, CORE).unwrap();
+        let (sample, sample_cap) = kernel.admit(authority, SAMPLE).unwrap();
         kernel
             .ipc_send(
                 core,
@@ -693,12 +777,12 @@ mod tests {
 
     #[test]
     fn failed_grant_read_does_not_leak_capability_slot() {
-        let mut kernel = Kernel::new();
-        let (sample, _) = kernel.admit(SAMPLE).unwrap();
-        let _ = kernel.admit(CORE).unwrap();
-        let _ = kernel.admit(SUPERVISOR).unwrap();
-        let _ = kernel.admit(CONSOLE).unwrap();
-        let _ = kernel.admit(AUDIT).unwrap();
+        let (mut kernel, authority) = armed();
+        let (sample, _) = kernel.admit(authority, SAMPLE).unwrap();
+        let _ = kernel.admit(authority, CORE).unwrap();
+        let _ = kernel.admit(authority, SUPERVISOR).unwrap();
+        let _ = kernel.admit(authority, CONSOLE).unwrap();
+        let _ = kernel.admit(authority, AUDIT).unwrap();
         let owned = kernel.alloc_stream(sample).unwrap();
         kernel.grant_stream_read(sample, owned, CORE).unwrap();
         kernel.grant_stream_read(sample, owned, SUPERVISOR).unwrap();
@@ -710,11 +794,11 @@ mod tests {
 
     #[test]
     fn failed_readmit_keeps_existing_caller() {
-        let mut kernel = Kernel::new();
-        let (core, core_cap) = kernel.admit(CORE).unwrap();
-        let (sample, sample_cap) = kernel.admit(SAMPLE).unwrap();
+        let (mut kernel, authority) = armed();
+        let (core, core_cap) = kernel.admit(authority, CORE).unwrap();
+        let (sample, sample_cap) = kernel.admit(authority, SAMPLE).unwrap();
         while kernel.grant_endpoint(CONSOLE).is_some() {}
-        assert!(kernel.admit(SAMPLE).is_none());
+        assert!(kernel.admit(authority, SAMPLE).is_none());
         kernel
             .ipc_send(
                 core,
@@ -735,14 +819,14 @@ mod tests {
 
     #[test]
     fn repeated_admit_revoke_never_exhausts_slots() {
-        let mut kernel = Kernel::new();
+        let (mut kernel, authority) = armed();
         for cycle in 0..64u64 {
             let entity = EntityId(20);
-            let (caller, cap) = kernel.admit(entity).unwrap();
+            let (caller, cap) = kernel.admit(authority, entity).unwrap();
             let stream = kernel.alloc_stream(caller).unwrap();
             kernel.stream_write(caller, stream, b"cycle").unwrap();
             assert_eq!(kernel.stream_read(caller, stream).unwrap(), b"cycle");
-            assert!(kernel.revoke_entity(entity));
+            assert!(kernel.revoke_entity(authority, entity));
             assert!(kernel.ipc_recv(caller, cap).is_err());
             assert!(kernel.stream_read(caller, stream).is_err());
             assert_eq!(kernel.capability_slots_in_use(), 0);
@@ -752,17 +836,30 @@ mod tests {
     }
 
     #[test]
+    fn holder_slots_track_admit_and_revoke() {
+        let (mut kernel, authority) = armed();
+        assert_eq!(kernel.holder_slots_in_use(), 0);
+        let _ = kernel.admit(authority, SAMPLE).unwrap();
+        assert_eq!(kernel.holder_slots_in_use(), 1);
+        assert!(kernel.is_admitted(SAMPLE));
+        assert!(kernel.revoke_entity(authority, SAMPLE));
+        assert_eq!(kernel.holder_slots_in_use(), 0);
+        assert!(!kernel.is_admitted(SAMPLE));
+        assert_eq!(kernel.pending_len(SAMPLE), 0);
+    }
+
+    #[test]
     fn stale_handles_are_rejected_after_slot_reuse() {
-        let mut kernel = Kernel::new();
+        let (mut kernel, authority) = armed();
         let entity = EntityId(21);
-        let (old_caller, old_cap) = kernel.admit(entity).unwrap();
+        let (old_caller, old_cap) = kernel.admit(authority, entity).unwrap();
         let old_stream = kernel.alloc_stream(old_caller).unwrap();
         kernel
             .stream_write(old_caller, old_stream, b"generation-one")
             .unwrap();
-        assert!(kernel.revoke_entity(entity));
+        assert!(kernel.revoke_entity(authority, entity));
 
-        let (new_caller, new_cap) = kernel.admit(entity).unwrap();
+        let (new_caller, new_cap) = kernel.admit(authority, entity).unwrap();
         let new_stream = kernel.alloc_stream(new_caller).unwrap();
         kernel
             .stream_write(new_caller, new_stream, b"generation-two")
@@ -797,9 +894,9 @@ mod tests {
 
     #[test]
     fn revoke_drops_sender_signals_already_stashed_for_another_entity() {
-        let mut kernel = Kernel::new();
-        let (core, core_cap) = kernel.admit(CORE).unwrap();
-        let (sample, sample_cap) = kernel.admit(SAMPLE).unwrap();
+        let (mut kernel, authority) = armed();
+        let (core, core_cap) = kernel.admit(authority, CORE).unwrap();
+        let (sample, sample_cap) = kernel.admit(authority, SAMPLE).unwrap();
         kernel
             .ipc_send(
                 core,
@@ -816,14 +913,14 @@ mod tests {
             .unwrap();
         // Drain the ring into SAMPLE's mailbox without delivering to SAMPLE.
         assert!(kernel.ipc_recv(core, core_cap).is_err());
-        assert!(kernel.revoke_entity(CORE));
+        assert!(kernel.revoke_entity(authority, CORE));
         assert!(kernel.ipc_recv(sample, sample_cap).is_err());
     }
 
     #[test]
     fn release_stream_reclaims_slot_and_rejects_stale_handle() {
-        let mut kernel = Kernel::new();
-        let (sample, _) = kernel.admit(SAMPLE).unwrap();
+        let (mut kernel, authority) = armed();
+        let (sample, _) = kernel.admit(authority, SAMPLE).unwrap();
         let first = kernel.alloc_stream(sample).unwrap();
         kernel.stream_write(sample, first, b"one").unwrap();
         kernel.release_stream(sample, first).unwrap();

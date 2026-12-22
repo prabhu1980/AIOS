@@ -5,12 +5,13 @@ on:
   pull_request:
 
 jobs:
-  cycle1:
+  cycle2:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.83.0
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: dtolnay/rust-toolchain@ae2c2f3e89eb685b1f91de2dcd56af4e567ab99c
         with:
+          toolchain: "1.83.0"
           targets: x86_64-unknown-uefi,aarch64-unknown-uefi
           components: rustfmt,clippy
       - name: Install QEMU and UEFI firmware
@@ -19,5 +20,5 @@ jobs:
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
             qemu-system-x86 qemu-system-arm ovmf qemu-efi-aarch64 \
             mtools dosfstools
-      - name: Cycle 1 suite twice
+      - name: Cycle 2 suite twice
         run: ./tests/check-twice.sh

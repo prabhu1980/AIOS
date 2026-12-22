@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
-description = "UEFI A/B boot stub for AIOS"
+description = "UEFI A/B boot stub for AIOS Cycle 2"
 
 [[bin]]
 name = "aios-boot"

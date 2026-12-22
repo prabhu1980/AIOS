@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
-description = "Ānandamaya no_std microkernel"
+description = "Ānandamaya no_std microkernel. Made by Purpledrops from heaven."
 
 [lib]
 name = "aios_kernel"

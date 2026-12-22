@@ -16,19 +16,19 @@ AIOS grows **inside-out** through five Pañca Kośa layers. The core stays still
 | L4 | **Prāṇamaya** | Vital engine: entity supervisor, scheduler, isolated drivers, deterministic 5-rung self-healing ladder that works offline. Hardened in Cycle 2. |
 | L5 | **Annamaya** | Outer world: human shell, compositor, daily apps, opt-in networks, direct human override. Matured in Cycle 5. |
 
-L1 carries no drivers policy, no UI, no model weights, no worldly policy, and no user records. It does provide the I/O and memory primitives intelligence needs: a Cycle 1 serialized `&mut self` cadence ring queue for control signals, capability-scoped `StreamBuffer` handles for bulk zero-copy flow, and generation-bumped revocation so fixed kernel slots can be reused. Multi-core lock-free concurrency arrives in later cycles.
+L1 carries no drivers policy, no UI, no model weights, no worldly policy, and no user records. Prāṇamaya lives in its own crate and speaks to L1 only through sealed `CallerContext` tokens and `contracts`.
 
-## Cycle 1 — AIOS 0.1
+## Cycle 2 — AIOS 0.2
 
-Cycle 1 is the first breath. It proves:
+Cycle 2 is the vital sheath. It proves the Pañca Prāṇas as engineering invariants:
 
-1. Silent boot of the Ānandamaya core.
-2. Capability IPC on serialized `&mut self` cadence queues, including a live QEMU check.
-3. A sample entity publishes an `IntrospectionReport` and writes a RAM-only seed record in the runtime store, outside L1.
-4. In-process, capability-checked seed entities, controlled fault injection, bounded restart, and one calm serial status report.
-5. Real `HLT` / `WFI` stillness after the firmware watchdog disable succeeds; boot fails if that disablement fails.
+1. **Prāṇa** — bounded admission, heartbeat liveness, and dispatch energy budgets.
+2. **Apāna** — quarantine and L1 `Laya` dissolution with zero leaked slots or stale messages.
+3. **Samāna** — cadence-balanced scheduling (`Reflex > Vital > Intelligence > Background`) with anti-starvation and hysteresis backpressure.
+4. **Vyāna** — isolated serial, block, clock, entropy, and VirtIO-class transports plus capability-scoped `StreamBuffer` circulation.
+5. **Udāna** — offline deterministic 5-rung recovery: retry, restart, quarantine fallback, A/B rollback verdict, and `Śānta` stillness.
 
-Cycles 2–5 add hardware address-space isolation, disk-backed durable store, and multi-core lock-free concurrency.
+The Rust toolchain is pinned in `rust-toolchain.toml`. Pure logic crates forbid `unsafe`.
 
 ## PDCA roadmap
 
@@ -44,11 +44,12 @@ Cycles 2–5 add hardware address-space isolation, disk-backed durable store, an
 
 ```
 docs/         Vision, architecture, introspection, recovery, QEMU testing
-contracts/    no_std types: entities, capabilities, signals, streams, recovery
+contracts/    no_std types: entities, capabilities, signals, streams, recovery, boot slots
 boot/         UEFI A/B boot stub
 kernel/       Ānandamaya microkernel and HAL seams
-runtime/      Cycle 1 seed entities, supervisor, storage, text console
-tests/        Host, lint, and headless QEMU runners
+pranamaya/    Vital supervisor, scheduler, isolated transport, 5-rung ladder
+runtime/      Seed entities, storage, text console, Cycle 2 vital loop
+tests/        Host, lint, boundary, toolchain, and headless QEMU runners
 ```
 
 ## Quickstart

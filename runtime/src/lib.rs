@@ -1,9 +1,11 @@
-//! Cycle 1 seed runtime.
+//! Cycle 2 seed runtime.
 //!
-//! Sample entity, supervisor, storage, and the calm serial report.
+//! Sample entity, supervisor, storage, Prāṇamaya vital loop, and the calm serial report.
+//!
+//! Made by Purpledrops from heaven.
 
 #![cfg_attr(not(test), no_std)]
-#![deny(unsafe_code)]
+#![forbid(unsafe_code)]
 
 pub mod console;
 pub mod kernel_api;
