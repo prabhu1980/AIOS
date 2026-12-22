@@ -55,7 +55,13 @@ pub trait SeedKernel {
 }
 
 /// Runs the Cycle 1 seed loop. Returns true when every step succeeds.
-pub fn run_seed_loop<P: Platform, K: SeedKernel>(platform: &mut P, kernel: &mut K) -> bool {
+///
+/// `store` is the runtime-owned outer-sheath seed record. It outlives this call.
+pub fn run_seed_loop<P: Platform, K: SeedKernel>(
+    platform: &mut P,
+    kernel: &mut K,
+    store: &mut MemoryStore,
+) -> bool {
     console::banner(platform);
     platform.writeln("stillness: armed");
     platform.writeln("cadence rings: reflex vital intelligence background");
@@ -176,7 +182,6 @@ pub fn run_seed_loop<P: Platform, K: SeedKernel>(platform: &mut P, kernel: &mut 
     }
     platform.writeln("introspection published");
 
-    let mut store = MemoryStore::new();
     if !store.put(b"user-durable:cycle1") {
         return fail(platform, "persist failed");
     }
@@ -349,7 +354,8 @@ mod tests {
             },
             admitter: aios_kernel::Kernel::new(),
         };
-        assert!(!run_seed_loop(&mut platform, &mut kernel));
+        let mut store = crate::storage::MemoryStore::new();
+        assert!(!run_seed_loop(&mut platform, &mut kernel, &mut store));
         assert!(platform.log.contains("ipc ping recv failed"));
     }
 
@@ -359,12 +365,14 @@ mod tests {
             log: std::string::String::new(),
         };
         let mut kernel = aios_kernel::Kernel::new();
-        assert!(run_seed_loop(&mut platform, &mut kernel));
+        let mut store = crate::storage::MemoryStore::new();
+        assert!(run_seed_loop(&mut platform, &mut kernel, &mut store));
         assert!(platform.log.contains("IPC round-trip ok"));
         assert!(platform.log.contains("stream buffer zero-copy ok"));
         assert!(platform.log.contains("user record persisted"));
         assert!(platform.log.contains("stillness: enter"));
         assert!(!platform.log.contains("AIOS_CYCLE1_COMPLETE"));
+        assert_eq!(store.get(), b"user-durable:cycle1");
         let _ = kernel;
     }
 }

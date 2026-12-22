@@ -374,6 +374,25 @@ impl Kernel {
                 let _ = self.ring_mut(band).push(*signal);
             }
         }
+        self.drop_pending_from(entity);
+    }
+
+    fn drop_pending_from(&mut self, entity: EntityId) {
+        for index in 0..MAX_HOLDERS {
+            let mut kept = [None; PENDING_DEPTH];
+            let mut kept_len = 0usize;
+            for slot in 0..self.pending_len[index] {
+                if let Some(signal) = self.pending[index][slot] {
+                    if signal.destination != entity && signal.flow.source_entity != entity {
+                        kept[kept_len] = Some(signal);
+                        kept_len += 1;
+                    }
+                }
+            }
+            self.pending[index] = [None; PENDING_DEPTH];
+            self.pending[index][..kept_len].copy_from_slice(&kept[..kept_len]);
+            self.pending_len[index] = kept_len;
+        }
     }
 }
 
@@ -774,6 +793,31 @@ mod tests {
         );
         assert_ne!(old_cap.generation, new_cap.generation);
         assert_ne!(old_stream.generation, new_stream.generation);
+    }
+
+    #[test]
+    fn revoke_drops_sender_signals_already_stashed_for_another_entity() {
+        let mut kernel = Kernel::new();
+        let (core, core_cap) = kernel.admit(CORE).unwrap();
+        let (sample, sample_cap) = kernel.admit(SAMPLE).unwrap();
+        kernel
+            .ipc_send(
+                core,
+                IpcMessage {
+                    capability: core_cap,
+                    from: CORE,
+                    to: SAMPLE,
+                    op: IpcOp::Ping,
+                    flow: FlowMeta::new(CadenceBand::Vital, 4, CORE),
+                    stream: None,
+                    word: 4,
+                },
+            )
+            .unwrap();
+        // Drain the ring into SAMPLE's mailbox without delivering to SAMPLE.
+        assert!(kernel.ipc_recv(core, core_cap).is_err());
+        assert!(kernel.revoke_entity(CORE));
+        assert!(kernel.ipc_recv(sample, sample_cap).is_err());
     }
 
     #[test]

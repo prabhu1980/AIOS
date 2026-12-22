@@ -124,7 +124,8 @@ mod uefi_boot {
         serial::writeln("boot slot A");
         let mut platform = KernelPlatform;
         let mut kernel = Kernel::new();
-        let seed_ok = run_seed_loop(&mut platform, &mut kernel);
+        let mut store = aios_runtime::storage::MemoryStore::new();
+        let seed_ok = run_seed_loop(&mut platform, &mut kernel, &mut store);
         if disable_watchdog(table.cast::<SystemTable>()).is_err() {
             fail_boot();
         }
