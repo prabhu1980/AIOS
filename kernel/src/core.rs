@@ -2,11 +2,13 @@
 
 #![forbid(unsafe_code)]
 
+use crate::caller::CallerContext;
 use crate::capability::CapabilityTable;
 use crate::streams::StreamPool;
+use crate::vitality::VitalityAuthority;
 use aios_contracts::{
-    CadenceBand, CallerContext, CapabilityHandle, EntityId, FlowMeta, IpcMessage, Rights,
-    RingError, Signal, SignalHandle, SignalRing, StreamError, VitalityAuthority,
+    CadenceBand, CapabilityHandle, EntityId, FlowMeta, IpcMessage, Rights, RingError, Signal,
+    SignalHandle, SignalRing, StreamError,
 };
 
 /// Ring depth for each cadence band.
@@ -53,7 +55,7 @@ impl Kernel {
             seals: [0; MAX_HOLDERS],
             next_seal: 1,
             next_trace: 1,
-            vitality: VitalityAuthority::kernel_mint(0xA11A_5A11_71A1_0001),
+            vitality: VitalityAuthority::mint(0xA11A_5A11_71A1_0001),
             vitality_minted: false,
         }
     }
@@ -97,7 +99,7 @@ impl Kernel {
         let seal = self.next_seal;
         self.next_seal = self.next_seal.saturating_add(1);
         self.seals[index] = seal;
-        Some((CallerContext::kernel_mint(entity, seal), endpoint))
+        Some((CallerContext::mint(entity, seal), endpoint))
     }
 
     /// Dissolves an admitted entity: capabilities, streams, mailbox, and holder slot.
@@ -145,6 +147,19 @@ impl Kernel {
         self.caps.live_count()
     }
 
+    /// True when `caller` holds a live handle with `needed` rights.
+    pub fn check_capability(
+        &self,
+        caller: CallerContext,
+        capability: CapabilityHandle,
+        needed: Rights,
+    ) -> bool {
+        let Ok(holder) = self.authorize(caller) else {
+            return false;
+        };
+        self.caps.check(holder, capability, needed)
+    }
+
     /// Live stream slots. Used by tests to prove reclamation.
     pub fn stream_slots_in_use(&self) -> usize {
         self.streams.live_count()
@@ -168,6 +183,11 @@ impl Kernel {
         self.holder_index(entity)
             .map(|index| self.pending_len[index])
             .unwrap_or(0)
+    }
+
+    /// True when `caller` still matches the live seal.
+    pub fn caller_is_live(&self, caller: CallerContext) -> bool {
+        self.authorize(caller).is_ok()
     }
 
     fn authorize(&self, caller: CallerContext) -> Result<EntityId, RingError> {
@@ -459,7 +479,7 @@ mod tests {
     const CONSOLE: EntityId = EntityId(13);
     const AUDIT: EntityId = EntityId(14);
 
-    fn armed() -> (Kernel, aios_contracts::VitalityAuthority) {
+    fn armed() -> (Kernel, crate::vitality::VitalityAuthority) {
         let mut kernel = Kernel::new();
         let authority = kernel.mint_vitality().unwrap();
         (kernel, authority)
@@ -468,7 +488,7 @@ mod tests {
     #[test]
     fn admit_requires_minted_vitality_authority() {
         let mut kernel = Kernel::new();
-        let forged = aios_contracts::VitalityAuthority::kernel_mint(1);
+        let forged = crate::vitality::VitalityAuthority::mint(1);
         assert!(kernel.admit(forged, SAMPLE).is_none());
         let authority = kernel.mint_vitality().unwrap();
         assert!(kernel.mint_vitality().is_none());
@@ -558,7 +578,7 @@ mod tests {
         let (mut kernel, authority) = armed();
         let (_core, core_cap) = kernel.admit(authority, CORE).unwrap();
         let (sample, sample_cap) = kernel.admit(authority, SAMPLE).unwrap();
-        let forged = aios_contracts::CallerContext::kernel_mint(CORE, 0);
+        let forged = crate::caller::CallerContext::mint(CORE, 0);
         let message = IpcMessage {
             capability: core_cap,
             from: CORE,

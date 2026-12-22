@@ -1,7 +1,7 @@
 //! Vyāna / Nāḍī: isolated transports and leak-proof StreamBuffer circulation.
 
 use aios_contracts::{
-    CallerContext, CapabilityHandle, EntityId, Rights, SignalHandle, StreamError, STREAM_CAPACITY,
+    CapabilityHandle, EntityId, Rights, SignalHandle, StreamError, STREAM_CAPACITY,
 };
 
 use crate::ids;
@@ -83,40 +83,43 @@ impl TransportPort {
         }
     }
 
-    fn authorize(
+    fn authorize<K: VitalKernel>(
         &self,
-        caller: CallerContext,
+        kernel: &K,
+        caller: K::Caller,
         capability: CapabilityHandle,
     ) -> Result<(), DriverError> {
-        if caller.entity() != self.owner
+        if K::caller_entity(caller) != self.owner
             || capability.slot != self.capability.slot
             || capability.generation != self.capability.generation
-            || !capability.allows(Rights::WRITE)
+            || !kernel.check_capability(caller, capability, Rights::SEND)
         {
             return Err(DriverError::Denied);
         }
         Ok(())
     }
 
-    /// Writes serial bytes through a checked capability.
-    pub fn serial_write(
+    /// Writes serial bytes through a live kernel capability.
+    pub fn serial_write<K: VitalKernel>(
         &mut self,
-        caller: CallerContext,
+        kernel: &K,
+        caller: K::Caller,
         capability: CapabilityHandle,
         data: &[u8],
     ) -> Result<(), DriverError> {
-        self.authorize(caller, capability)?;
+        self.authorize(kernel, caller, capability)?;
         self.driver.serial_write(data)
     }
 
-    /// Submits a simulated VirtIO descriptor through a checked capability.
-    pub fn virtio_submit(
+    /// Submits a simulated VirtIO descriptor through a live kernel capability.
+    pub fn virtio_submit<K: VitalKernel>(
         &mut self,
-        caller: CallerContext,
+        kernel: &K,
+        caller: K::Caller,
         capability: CapabilityHandle,
         data: &[u8],
     ) -> Result<(), DriverError> {
-        self.authorize(caller, capability)?;
+        self.authorize(kernel, caller, capability)?;
         self.driver.virtio_submit(data)
     }
 
@@ -128,11 +131,6 @@ impl TransportPort {
     /// Inner simulated driver.
     pub fn driver(&self) -> &IsolatedDriver {
         &self.driver
-    }
-
-    /// Mutable simulated driver after the port has been authorized by the engine.
-    pub fn driver_mut(&mut self) -> &mut IsolatedDriver {
-        &mut self.driver
     }
 }
 
@@ -290,9 +288,9 @@ pub enum DriverError {
 /// Every path after allocation releases the stream. Cleanup errors are preserved.
 pub fn circulate<K: VitalKernel>(
     kernel: &mut K,
-    producer: CallerContext,
-    consumer: CallerContext,
-    unrelated: CallerContext,
+    producer: K::Caller,
+    consumer: K::Caller,
+    unrelated: K::Caller,
     payload: &[u8],
 ) -> Result<(), CirculateError> {
     let owned = kernel.alloc_stream(producer).ok_or(CirculateError::Alloc)?;
@@ -310,9 +308,9 @@ pub fn circulate<K: VitalKernel>(
 
 fn circulate_body<K: VitalKernel>(
     kernel: &mut K,
-    producer: CallerContext,
-    consumer: CallerContext,
-    unrelated: CallerContext,
+    producer: K::Caller,
+    consumer: K::Caller,
+    unrelated: K::Caller,
     owned: SignalHandle,
     payload: &[u8],
 ) -> Result<(), CirculateError> {
@@ -323,7 +321,7 @@ fn circulate_body<K: VitalKernel>(
         .stream_write(producer, owned, payload)
         .map_err(CirculateError::Write)?;
     let granted = kernel
-        .grant_stream_read(producer, owned, consumer.entity())
+        .grant_stream_read(producer, owned, K::caller_entity(consumer))
         .ok_or(CirculateError::Grant)?;
     let view = kernel
         .stream_read(consumer, granted)
@@ -383,98 +381,10 @@ pub enum CirculateError {
 mod tests {
     use super::{circulate, DriverKind, IsolatedDriver, TransportPort, VirtioMmioSeam};
     use crate::ids;
-    use crate::kernel_api::VitalKernel;
-    use aios_contracts::{CallerContext, CapabilityHandle, EntityId, Rights, STREAM_CAPACITY};
-    use aios_kernel::Kernel;
+    use aios_contracts::{CapabilityHandle, EntityId, STREAM_CAPACITY};
+    use aios_kernel::{Kernel, VitalityAuthority};
 
-    struct KernelL1<'a> {
-        kernel: &'a mut Kernel,
-        authority: aios_contracts::VitalityAuthority,
-    }
-
-    impl VitalKernel for KernelL1<'_> {
-        fn mint_vitality(&mut self) -> Option<aios_contracts::VitalityAuthority> {
-            self.kernel.mint_vitality()
-        }
-        fn admit(
-            &mut self,
-            authority: aios_contracts::VitalityAuthority,
-            entity: EntityId,
-        ) -> Option<(CallerContext, CapabilityHandle)> {
-            self.kernel.admit(authority, entity)
-        }
-        fn revoke_entity(
-            &mut self,
-            authority: aios_contracts::VitalityAuthority,
-            entity: EntityId,
-        ) -> bool {
-            self.kernel.revoke_entity(authority, entity)
-        }
-        fn ipc_send(
-            &mut self,
-            caller: CallerContext,
-            message: aios_contracts::IpcMessage,
-        ) -> Result<u64, aios_contracts::RingError> {
-            self.kernel.ipc_send(caller, message)
-        }
-        fn ipc_recv(
-            &mut self,
-            caller: CallerContext,
-            capability: CapabilityHandle,
-        ) -> Result<aios_contracts::Signal, aios_contracts::RingError> {
-            self.kernel.ipc_recv(caller, capability)
-        }
-        fn alloc_stream(&mut self, caller: CallerContext) -> Option<aios_contracts::SignalHandle> {
-            self.kernel.alloc_stream(caller)
-        }
-        fn grant_stream_read(
-            &mut self,
-            caller: CallerContext,
-            handle: aios_contracts::SignalHandle,
-            receiver: EntityId,
-        ) -> Option<aios_contracts::SignalHandle> {
-            self.kernel.grant_stream_read(caller, handle, receiver)
-        }
-        fn stream_write(
-            &mut self,
-            caller: CallerContext,
-            handle: aios_contracts::SignalHandle,
-            data: &[u8],
-        ) -> Result<(), aios_contracts::StreamError> {
-            self.kernel.stream_write(caller, handle, data)
-        }
-        fn stream_read(
-            &self,
-            caller: CallerContext,
-            handle: aios_contracts::SignalHandle,
-        ) -> Result<&[u8], aios_contracts::StreamError> {
-            self.kernel.stream_read(caller, handle)
-        }
-        fn release_stream(
-            &mut self,
-            caller: CallerContext,
-            handle: aios_contracts::SignalHandle,
-        ) -> Result<(), aios_contracts::StreamError> {
-            self.kernel.release_stream(caller, handle)
-        }
-        fn capability_slots_in_use(&self) -> usize {
-            self.kernel.capability_slots_in_use()
-        }
-        fn stream_slots_in_use(&self) -> usize {
-            self.kernel.stream_slots_in_use()
-        }
-        fn holder_slots_in_use(&self) -> usize {
-            self.kernel.holder_slots_in_use()
-        }
-        fn is_admitted(&self, entity: EntityId) -> bool {
-            self.kernel.is_admitted(entity)
-        }
-        fn pending_len(&self, entity: EntityId) -> usize {
-            self.kernel.pending_len(entity)
-        }
-    }
-
-    fn armed() -> (Kernel, aios_contracts::VitalityAuthority) {
+    fn armed() -> (Kernel, VitalityAuthority) {
         let mut kernel = Kernel::new();
         let authority = kernel.mint_vitality().unwrap();
         (kernel, authority)
@@ -487,15 +397,19 @@ mod tests {
         assert_eq!(serial.serial_read().unwrap(), b"vyana");
         assert!(serial.block_write(b"nope").is_err());
 
-        let owner = CallerContext::kernel_mint(ids::SERIAL, 1);
-        let cap = CapabilityHandle::new(1, 1, Rights::WRITE.union(Rights::SEND));
+        let (mut kernel, authority) = armed();
+        let (owner, cap) = kernel.admit(authority, ids::SERIAL).unwrap();
+        let (stranger, _) = kernel.admit(authority, ids::BLOCK).unwrap();
         let mut port =
             TransportPort::bind(IsolatedDriver::new(DriverKind::Serial), ids::SERIAL, cap);
-        port.serial_write(owner, cap, b"ok").unwrap();
-        let stranger = CallerContext::kernel_mint(ids::BLOCK, 2);
-        assert!(port.serial_write(stranger, cap, b"no").is_err());
-        port.quarantine();
-        assert!(port.serial_write(owner, cap, b"late").is_err());
+        port.serial_write(&kernel, owner, cap, b"ok").unwrap();
+        assert!(port.serial_write(&kernel, stranger, cap, b"no").is_err());
+        let forged = CapabilityHandle::new(cap.slot, cap.generation.wrapping_add(9), cap.rights);
+        assert!(port
+            .serial_write(&kernel, owner, forged, b"forged")
+            .is_err());
+        assert!(kernel.revoke_entity(authority, ids::SERIAL));
+        assert!(port.serial_write(&kernel, owner, cap, b"revoked").is_err());
 
         let seam = VirtioMmioSeam::new(0x0a00_0000);
         assert_eq!(seam.base(), 0x0a00_0000);
@@ -507,13 +421,15 @@ mod tests {
         let (producer, _) = kernel.admit(authority, ids::VIRTIO).unwrap();
         let (consumer, _) = kernel.admit(authority, EntityId::CORE).unwrap();
         let (unrelated, _) = kernel.admit(authority, EntityId::AUDIT).unwrap();
-        let mut l1 = KernelL1 {
-            kernel: &mut kernel,
-            authority,
-        };
-        circulate(&mut l1, producer, consumer, unrelated, b"circulate-bytes").unwrap();
-        assert_eq!(l1.stream_slots_in_use(), 0);
-        let _ = l1.authority;
+        circulate(
+            &mut kernel,
+            producer,
+            consumer,
+            unrelated,
+            b"circulate-bytes",
+        )
+        .unwrap();
+        assert_eq!(kernel.stream_slots_in_use(), 0);
     }
 
     #[test]
@@ -522,15 +438,11 @@ mod tests {
         let (producer, _) = kernel.admit(authority, ids::VIRTIO).unwrap();
         let (consumer, _) = kernel.admit(authority, EntityId::CORE).unwrap();
         let (unrelated, _) = kernel.admit(authority, EntityId::AUDIT).unwrap();
-        let mut l1 = KernelL1 {
-            kernel: &mut kernel,
-            authority,
-        };
         let huge = [7u8; STREAM_CAPACITY + 1];
         for _ in 0..128 {
-            assert!(circulate(&mut l1, producer, consumer, unrelated, &huge).is_err());
-            assert_eq!(l1.stream_slots_in_use(), 0);
-            assert_eq!(l1.capability_slots_in_use(), 3);
+            assert!(circulate(&mut kernel, producer, consumer, unrelated, &huge).is_err());
+            assert_eq!(kernel.stream_slots_in_use(), 0);
+            assert_eq!(kernel.capability_slots_in_use(), 3);
         }
     }
 }

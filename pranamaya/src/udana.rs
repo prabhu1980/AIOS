@@ -1,6 +1,6 @@
 //! Udāna: offline deterministic 5-rung recovery ladder.
 
-use aios_contracts::{EntityId, LadderOutcome, RecoveryRung, VitalityAuthority};
+use aios_contracts::{EntityId, LadderOutcome, RecoveryRung};
 
 use crate::apana::Apana;
 use crate::kernel_api::VitalKernel;
@@ -122,7 +122,7 @@ pub struct HealRequest<'a, K: VitalKernel> {
     /// L1 surface.
     pub kernel: &'a mut K,
     /// Lifecycle authority.
-    pub authority: VitalityAuthority,
+    pub authority: K::Authority,
     /// Vital table.
     pub prana: &'a mut Prana,
     /// Quarantine ledger.
@@ -142,6 +142,7 @@ pub struct Udana {
     santa: bool,
     last_rung: RecoveryRung,
     slots: BootSlotLedger,
+    resume: RecoveryRung,
 }
 
 impl Udana {
@@ -153,6 +154,7 @@ impl Udana {
             santa: false,
             last_rung: RecoveryRung::Retry,
             slots: BootSlotLedger::new(),
+            resume: RecoveryRung::Retry,
         }
     }
 
@@ -191,23 +193,27 @@ impl Udana {
             return LadderOutcome::Santa;
         }
         if entity.is_healthy() {
+            self.resume = RecoveryRung::Retry;
             return LadderOutcome::Recovered(RecoveryRung::Retry);
         }
 
-        self.last_rung = RecoveryRung::Retry;
-        let mut remaining = self.retry_budget;
-        let mut attempt = 1u8;
-        while remaining > 0 {
-            *clock = clock.saturating_add(backoff_ticks(attempt));
-            if entity.retry() {
-                return LadderOutcome::Recovered(RecoveryRung::Retry);
+        if self.resume == RecoveryRung::Retry {
+            self.last_rung = RecoveryRung::Retry;
+            let mut remaining = self.retry_budget;
+            let mut attempt = 1u8;
+            while remaining > 0 {
+                *clock = clock.saturating_add(backoff_ticks(attempt));
+                if entity.retry() {
+                    self.resume = RecoveryRung::Retry;
+                    return LadderOutcome::Recovered(RecoveryRung::Retry);
+                }
+                remaining -= 1;
+                attempt = attempt.saturating_add(1);
             }
-            remaining -= 1;
-            attempt = attempt.saturating_add(1);
         }
 
         self.last_rung = RecoveryRung::Restart;
-        if self.restart_budget > 0 {
+        if self.resume as u8 <= RecoveryRung::Restart as u8 && self.restart_budget > 0 {
             self.restart_budget -= 1;
             if apana
                 .release_both(kernel, authority, prana, entity.id())
@@ -220,6 +226,7 @@ impl Udana {
                 && prana.admit(entity.id(), DEFAULT_ENERGY).is_ok()
                 && entity.restart()
             {
+                self.resume = RecoveryRung::Retry;
                 return LadderOutcome::Recovered(RecoveryRung::Restart);
             }
         }
@@ -232,16 +239,26 @@ impl Udana {
             return self.escalate_or_santa(RecoveryRung::QuarantineFallback);
         }
         if fallback.is_healthy() && entity.fault() != Some(FaultKind::Systemic) {
-            if !kernel.is_admitted(fallback.id()) {
-                if kernel.admit(authority, fallback.id()).is_none() {
-                    let _ = apana.release_both(kernel, authority, prana, fallback.id());
-                    return self.escalate_or_santa(RecoveryRung::QuarantineFallback);
-                }
-                if prana.admit(fallback.id(), DEFAULT_ENERGY).is_err() {
-                    let _ = apana.release_both(kernel, authority, prana, fallback.id());
-                    return self.escalate_or_santa(RecoveryRung::QuarantineFallback);
-                }
+            if !kernel.is_admitted(fallback.id())
+                && kernel.admit(authority, fallback.id()).is_none()
+            {
+                let _ = apana.release_both(kernel, authority, prana, fallback.id());
+                return self.escalate_or_santa(RecoveryRung::QuarantineFallback);
             }
+            if !prana.is_admitted(fallback.id())
+                && prana.admit(fallback.id(), DEFAULT_ENERGY).is_err()
+            {
+                let _ = apana.release_both(kernel, authority, prana, fallback.id());
+                return self.escalate_or_santa(RecoveryRung::QuarantineFallback);
+            }
+            if !kernel.is_admitted(fallback.id())
+                || !prana.is_admitted(fallback.id())
+                || !prana.is_live(fallback.id())
+                || apana.is_quarantined(fallback.id())
+            {
+                return self.escalate_or_santa(RecoveryRung::QuarantineFallback);
+            }
+            self.resume = RecoveryRung::Retry;
             return LadderOutcome::Degraded;
         }
 
@@ -263,6 +280,7 @@ impl Udana {
     fn escalate_or_santa(&mut self, rung: RecoveryRung) -> LadderOutcome {
         let next = next_rung(rung);
         self.last_rung = next;
+        self.resume = next;
         if next == RecoveryRung::Santa {
             self.santa = true;
             LadderOutcome::Santa
@@ -286,92 +304,10 @@ mod tests {
     use crate::kernel_api::VitalKernel;
     use crate::prana::{Prana, DEFAULT_ENERGY};
     use aios_contracts::{
-        BootSlot, CallerContext, CapabilityHandle, EntityId, IpcMessage, LadderOutcome,
-        RecoveryRung, RingError, Signal, SignalHandle, SlotHealth, StreamError, VitalityAuthority,
+        BootSlot, CapabilityHandle, EntityId, IpcMessage, LadderOutcome, RecoveryRung, RingError,
+        Signal, SignalHandle, SlotHealth, StreamError,
     };
-    use aios_kernel::Kernel;
-
-    struct KernelL1<'a> {
-        kernel: &'a mut Kernel,
-    }
-
-    impl VitalKernel for KernelL1<'_> {
-        fn mint_vitality(&mut self) -> Option<VitalityAuthority> {
-            self.kernel.mint_vitality()
-        }
-        fn admit(
-            &mut self,
-            authority: VitalityAuthority,
-            entity: EntityId,
-        ) -> Option<(CallerContext, CapabilityHandle)> {
-            self.kernel.admit(authority, entity)
-        }
-        fn revoke_entity(&mut self, authority: VitalityAuthority, entity: EntityId) -> bool {
-            self.kernel.revoke_entity(authority, entity)
-        }
-        fn ipc_send(
-            &mut self,
-            caller: CallerContext,
-            message: IpcMessage,
-        ) -> Result<u64, RingError> {
-            self.kernel.ipc_send(caller, message)
-        }
-        fn ipc_recv(
-            &mut self,
-            caller: CallerContext,
-            capability: CapabilityHandle,
-        ) -> Result<Signal, RingError> {
-            self.kernel.ipc_recv(caller, capability)
-        }
-        fn alloc_stream(&mut self, caller: CallerContext) -> Option<SignalHandle> {
-            self.kernel.alloc_stream(caller)
-        }
-        fn grant_stream_read(
-            &mut self,
-            caller: CallerContext,
-            handle: SignalHandle,
-            receiver: EntityId,
-        ) -> Option<SignalHandle> {
-            self.kernel.grant_stream_read(caller, handle, receiver)
-        }
-        fn stream_write(
-            &mut self,
-            caller: CallerContext,
-            handle: SignalHandle,
-            data: &[u8],
-        ) -> Result<(), StreamError> {
-            self.kernel.stream_write(caller, handle, data)
-        }
-        fn stream_read(
-            &self,
-            caller: CallerContext,
-            handle: SignalHandle,
-        ) -> Result<&[u8], StreamError> {
-            self.kernel.stream_read(caller, handle)
-        }
-        fn release_stream(
-            &mut self,
-            caller: CallerContext,
-            handle: SignalHandle,
-        ) -> Result<(), StreamError> {
-            self.kernel.release_stream(caller, handle)
-        }
-        fn capability_slots_in_use(&self) -> usize {
-            self.kernel.capability_slots_in_use()
-        }
-        fn stream_slots_in_use(&self) -> usize {
-            self.kernel.stream_slots_in_use()
-        }
-        fn holder_slots_in_use(&self) -> usize {
-            self.kernel.holder_slots_in_use()
-        }
-        fn is_admitted(&self, entity: EntityId) -> bool {
-            self.kernel.is_admitted(entity)
-        }
-        fn pending_len(&self, entity: EntityId) -> usize {
-            self.kernel.pending_len(entity)
-        }
-    }
+    use aios_kernel::{CallerContext, Kernel, VitalityAuthority};
 
     fn armed() -> (Kernel, VitalityAuthority) {
         let mut kernel = Kernel::new();
@@ -380,7 +316,7 @@ mod tests {
     }
 
     fn admit_pair(
-        kernel: &mut KernelL1<'_>,
+        kernel: &mut Kernel,
         authority: VitalityAuthority,
         prana: &mut Prana,
         entity: EntityId,
@@ -391,8 +327,7 @@ mod tests {
 
     #[test]
     fn rung1_retry_restores_transient_fault() {
-        let (mut raw, authority) = armed();
-        let mut kernel = KernelL1 { kernel: &mut raw };
+        let (mut kernel, authority) = armed();
         let mut prana = Prana::new();
         let mut apana = Apana::new();
         let mut udana = Udana::new(2, 1);
@@ -419,8 +354,7 @@ mod tests {
     #[test]
     fn retry_budgets_are_finite_and_shift_safe() {
         for budget in [0u8, 1, 64, 65, 255] {
-            let (mut raw, authority) = armed();
-            let mut kernel = KernelL1 { kernel: &mut raw };
+            let (mut kernel, authority) = armed();
             let mut prana = Prana::new();
             let mut apana = Apana::new();
             let mut udana = Udana::new(budget, 0);
@@ -454,8 +388,7 @@ mod tests {
 
     #[test]
     fn rung3_does_not_report_degraded_when_fallback_admit_fails() {
-        let (mut raw, authority) = armed();
-        let mut kernel = KernelL1 { kernel: &mut raw };
+        let (mut kernel, authority) = armed();
         let mut prana = Prana::new();
         let mut apana = Apana::new();
         let mut udana = Udana::new(0, 0);
@@ -479,13 +412,30 @@ mod tests {
         assert!(!refusing.inner.is_admitted(ids::FALLBACK));
     }
 
-    struct RefuseFallback<'a, 'b> {
-        inner: &'a mut KernelL1<'b>,
+    struct RefuseFallback<'a> {
+        inner: &'a mut Kernel,
     }
 
-    impl VitalKernel for RefuseFallback<'_, '_> {
+    impl VitalKernel for RefuseFallback<'_> {
+        type Caller = CallerContext;
+        type Authority = VitalityAuthority;
+
+        fn caller_entity(caller: Self::Caller) -> EntityId {
+            caller.entity()
+        }
+        fn caller_is_live(&self, caller: Self::Caller) -> bool {
+            self.inner.caller_is_live(caller)
+        }
         fn mint_vitality(&mut self) -> Option<VitalityAuthority> {
             self.inner.mint_vitality()
+        }
+        fn check_capability(
+            &self,
+            caller: Self::Caller,
+            capability: CapabilityHandle,
+            needed: aios_contracts::Rights,
+        ) -> bool {
+            self.inner.check_capability(caller, capability, needed)
         }
         fn admit(
             &mut self,
@@ -565,9 +515,94 @@ mod tests {
     }
 
     #[test]
+    fn rung2_restart_revokes_and_readmits_without_leaks() {
+        let (mut kernel, authority) = armed();
+        let mut prana = Prana::new();
+        let mut apana = Apana::new();
+        let mut udana = Udana::new(1, 1);
+        let mut entity = VitalEntity::new(EntityId::SAMPLE);
+        let mut fallback = VitalEntity::new(ids::FALLBACK);
+        admit_pair(&mut kernel, authority, &mut prana, EntityId::SAMPLE);
+        entity.inject(FaultKind::Persistent);
+        let mut clock = 0;
+        assert_eq!(
+            udana.heal(crate::udana::HealRequest {
+                kernel: &mut kernel,
+                authority,
+                prana: &mut prana,
+                apana: &mut apana,
+                entity: &mut entity,
+                fallback: &mut fallback,
+                clock: &mut clock,
+            }),
+            LadderOutcome::Recovered(RecoveryRung::Restart)
+        );
+        assert!(entity.is_healthy());
+        assert_eq!(entity.generation(), 2);
+        assert!(kernel.is_admitted(EntityId::SAMPLE));
+        assert_eq!(kernel.holder_slots_in_use(), 1);
+    }
+
+    #[test]
+    fn rung3_quarantine_falls_back() {
+        let (mut kernel, authority) = armed();
+        let mut prana = Prana::new();
+        let mut apana = Apana::new();
+        let mut udana = Udana::new(1, 1);
+        let mut entity = VitalEntity::new(EntityId::SAMPLE);
+        let mut fallback = VitalEntity::new(ids::FALLBACK);
+        admit_pair(&mut kernel, authority, &mut prana, EntityId::SAMPLE);
+        entity.inject(FaultKind::Fatal);
+        let mut clock = 0;
+        assert_eq!(
+            udana.heal(crate::udana::HealRequest {
+                kernel: &mut kernel,
+                authority,
+                prana: &mut prana,
+                apana: &mut apana,
+                entity: &mut entity,
+                fallback: &mut fallback,
+                clock: &mut clock,
+            }),
+            LadderOutcome::Degraded
+        );
+        assert!(apana.is_quarantined(EntityId::SAMPLE));
+        assert!(!kernel.is_admitted(EntityId::SAMPLE));
+        assert!(prana.is_live(ids::FALLBACK));
+    }
+
+    #[test]
+    fn rung5_santa_when_slots_are_exhausted() {
+        let (mut kernel, authority) = armed();
+        let mut prana = Prana::new();
+        let mut apana = Apana::new();
+        let mut udana = Udana::new(1, 1);
+        udana.slots_mut().record(BootSlot::A, SlotHealth::Unhealthy);
+        udana.slots_mut().record(BootSlot::B, SlotHealth::Unhealthy);
+        let mut entity = VitalEntity::new(EntityId::SAMPLE);
+        let mut fallback = VitalEntity::new(ids::FALLBACK);
+        fallback.inject(FaultKind::Fatal);
+        admit_pair(&mut kernel, authority, &mut prana, EntityId::SAMPLE);
+        entity.inject(FaultKind::Systemic);
+        let mut clock = 0;
+        assert_eq!(
+            udana.heal(crate::udana::HealRequest {
+                kernel: &mut kernel,
+                authority,
+                prana: &mut prana,
+                apana: &mut apana,
+                entity: &mut entity,
+                fallback: &mut fallback,
+                clock: &mut clock,
+            }),
+            LadderOutcome::Santa
+        );
+        assert!(udana.in_santa());
+    }
+
+    #[test]
     fn rung4_uses_recorded_slot_health() {
-        let (mut raw, authority) = armed();
-        let mut kernel = KernelL1 { kernel: &mut raw };
+        let (mut kernel, authority) = armed();
         let mut prana = Prana::new();
         let mut apana = Apana::new();
         let mut udana = Udana::new(0, 0);

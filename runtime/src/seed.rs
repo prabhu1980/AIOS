@@ -201,10 +201,10 @@ impl<P: Platform> aios_pranamaya::engine::VitalConsole for ConsoleAdapter<'_, P>
 fn run_cycle2<P: Platform, K: SeedKernel>(
     platform: &mut P,
     kernel: &mut K,
-    authority: aios_contracts::VitalityAuthority,
-    core: aios_contracts::CallerContext,
+    authority: K::Authority,
+    core: K::Caller,
     core_cap: CapabilityHandle,
-    sample: aios_contracts::CallerContext,
+    sample: K::Caller,
     sample_cap: CapabilityHandle,
 ) -> bool {
     let mut console = ConsoleAdapter { platform };
@@ -288,26 +288,39 @@ mod tests {
     }
 
     impl VitalKernel for FakeKernel {
-        fn mint_vitality(&mut self) -> Option<aios_contracts::VitalityAuthority> {
+        type Caller = aios_kernel::CallerContext;
+        type Authority = aios_kernel::VitalityAuthority;
+
+        fn caller_entity(caller: Self::Caller) -> EntityId {
+            caller.entity()
+        }
+        fn caller_is_live(&self, caller: Self::Caller) -> bool {
+            self.admitter.caller_is_live(caller)
+        }
+        fn mint_vitality(&mut self) -> Option<Self::Authority> {
             self.admitter.mint_vitality()
         }
         fn admit(
             &mut self,
-            authority: aios_contracts::VitalityAuthority,
+            authority: Self::Authority,
             entity: EntityId,
-        ) -> Option<(aios_contracts::CallerContext, CapabilityHandle)> {
+        ) -> Option<(Self::Caller, CapabilityHandle)> {
             self.admitter.admit(authority, entity)
         }
-        fn revoke_entity(
-            &mut self,
-            authority: aios_contracts::VitalityAuthority,
-            entity: EntityId,
-        ) -> bool {
+        fn revoke_entity(&mut self, authority: Self::Authority, entity: EntityId) -> bool {
             self.admitter.revoke_entity(authority, entity)
+        }
+        fn check_capability(
+            &self,
+            caller: Self::Caller,
+            capability: CapabilityHandle,
+            needed: aios_contracts::Rights,
+        ) -> bool {
+            self.admitter.check_capability(caller, capability, needed)
         }
         fn ipc_send(
             &mut self,
-            _caller: aios_contracts::CallerContext,
+            _caller: Self::Caller,
             message: aios_contracts::IpcMessage,
         ) -> Result<u64, RingError> {
             if self.inner.qlen >= 8 {
@@ -319,12 +332,12 @@ mod tests {
         }
         fn ipc_recv(
             &mut self,
-            _caller: aios_contracts::CallerContext,
+            _caller: aios_kernel::CallerContext,
             _capability: CapabilityHandle,
         ) -> Result<Signal, RingError> {
             Err(RingError::Empty)
         }
-        fn alloc_stream(&mut self, _caller: aios_contracts::CallerContext) -> Option<SignalHandle> {
+        fn alloc_stream(&mut self, _caller: aios_kernel::CallerContext) -> Option<SignalHandle> {
             Some(SignalHandle::new(
                 CapabilityHandle::new(
                     9,
@@ -339,7 +352,7 @@ mod tests {
         }
         fn grant_stream_read(
             &mut self,
-            _caller: aios_contracts::CallerContext,
+            _caller: aios_kernel::CallerContext,
             handle: SignalHandle,
             _receiver: EntityId,
         ) -> Option<SignalHandle> {
@@ -347,7 +360,7 @@ mod tests {
         }
         fn stream_write(
             &mut self,
-            _caller: aios_contracts::CallerContext,
+            _caller: aios_kernel::CallerContext,
             _handle: SignalHandle,
             data: &[u8],
         ) -> Result<(), StreamError> {
@@ -357,14 +370,14 @@ mod tests {
         }
         fn stream_read(
             &self,
-            _caller: aios_contracts::CallerContext,
+            _caller: aios_kernel::CallerContext,
             _handle: SignalHandle,
         ) -> Result<&[u8], StreamError> {
             Ok(&self.inner.stream[..self.inner.stream_len])
         }
         fn release_stream(
             &mut self,
-            caller: aios_contracts::CallerContext,
+            caller: aios_kernel::CallerContext,
             handle: SignalHandle,
         ) -> Result<(), StreamError> {
             self.admitter.release_stream(caller, handle)

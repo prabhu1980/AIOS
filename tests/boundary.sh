@@ -43,7 +43,7 @@ forbid_crate contracts
 forbid_crate pranamaya
 forbid_crate runtime
 
-for module in core.rs capability.rs streams.rs caller.rs serial.rs time.rs; do
+for module in core.rs capability.rs streams.rs caller.rs serial.rs time.rs vitality.rs vital_api.rs; do
   if ! grep -q 'forbid(unsafe_code)' "kernel/src/$module"; then
     echo "kernel/src/$module must forbid unsafe" >&2
     exit 1

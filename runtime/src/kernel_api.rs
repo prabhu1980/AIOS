@@ -1,11 +1,10 @@
 //! Trusted runtime adapter from Prāṇamaya to the concrete Ānandamaya kernel.
 
 use aios_contracts::{
-    CallerContext, CapabilityHandle, EntityId, IpcMessage, RingError, Signal, SignalHandle,
-    StreamError, VitalityAuthority,
+    CapabilityHandle, EntityId, IpcMessage, Rights, RingError, Signal, SignalHandle, StreamError,
+    VitalKernel,
 };
-use aios_kernel::Kernel;
-use aios_pranamaya::VitalKernel;
+use aios_kernel::{CallerContext, Kernel, VitalityAuthority};
 
 /// Concrete L1 adapter. Lives in the trusted runtime integration layer.
 pub struct KernelAdapter<'a> {
@@ -20,41 +19,61 @@ impl<'a> KernelAdapter<'a> {
 }
 
 impl VitalKernel for KernelAdapter<'_> {
-    fn mint_vitality(&mut self) -> Option<VitalityAuthority> {
+    type Caller = CallerContext;
+    type Authority = VitalityAuthority;
+
+    fn caller_entity(caller: Self::Caller) -> EntityId {
+        caller.entity()
+    }
+
+    fn caller_is_live(&self, caller: Self::Caller) -> bool {
+        self.kernel.caller_is_live(caller)
+    }
+
+    fn mint_vitality(&mut self) -> Option<Self::Authority> {
         self.kernel.mint_vitality()
     }
 
     fn admit(
         &mut self,
-        authority: VitalityAuthority,
+        authority: Self::Authority,
         entity: EntityId,
-    ) -> Option<(CallerContext, CapabilityHandle)> {
+    ) -> Option<(Self::Caller, CapabilityHandle)> {
         self.kernel.admit(authority, entity)
     }
 
-    fn revoke_entity(&mut self, authority: VitalityAuthority, entity: EntityId) -> bool {
+    fn revoke_entity(&mut self, authority: Self::Authority, entity: EntityId) -> bool {
         self.kernel.revoke_entity(authority, entity)
     }
 
-    fn ipc_send(&mut self, caller: CallerContext, message: IpcMessage) -> Result<u64, RingError> {
+    fn check_capability(
+        &self,
+        caller: Self::Caller,
+        capability: CapabilityHandle,
+        needed: Rights,
+    ) -> bool {
+        self.kernel.check_capability(caller, capability, needed)
+    }
+
+    fn ipc_send(&mut self, caller: Self::Caller, message: IpcMessage) -> Result<u64, RingError> {
         self.kernel.ipc_send(caller, message)
     }
 
     fn ipc_recv(
         &mut self,
-        caller: CallerContext,
+        caller: Self::Caller,
         capability: CapabilityHandle,
     ) -> Result<Signal, RingError> {
         self.kernel.ipc_recv(caller, capability)
     }
 
-    fn alloc_stream(&mut self, caller: CallerContext) -> Option<SignalHandle> {
+    fn alloc_stream(&mut self, caller: Self::Caller) -> Option<SignalHandle> {
         self.kernel.alloc_stream(caller)
     }
 
     fn grant_stream_read(
         &mut self,
-        caller: CallerContext,
+        caller: Self::Caller,
         handle: SignalHandle,
         receiver: EntityId,
     ) -> Option<SignalHandle> {
@@ -63,7 +82,7 @@ impl VitalKernel for KernelAdapter<'_> {
 
     fn stream_write(
         &mut self,
-        caller: CallerContext,
+        caller: Self::Caller,
         handle: SignalHandle,
         data: &[u8],
     ) -> Result<(), StreamError> {
@@ -72,7 +91,7 @@ impl VitalKernel for KernelAdapter<'_> {
 
     fn stream_read(
         &self,
-        caller: CallerContext,
+        caller: Self::Caller,
         handle: SignalHandle,
     ) -> Result<&[u8], StreamError> {
         self.kernel.stream_read(caller, handle)
@@ -80,7 +99,7 @@ impl VitalKernel for KernelAdapter<'_> {
 
     fn release_stream(
         &mut self,
-        caller: CallerContext,
+        caller: Self::Caller,
         handle: SignalHandle,
     ) -> Result<(), StreamError> {
         self.kernel.release_stream(caller, handle)

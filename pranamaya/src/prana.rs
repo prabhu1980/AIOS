@@ -32,6 +32,8 @@ pub enum PranaError {
     ClockRegression,
     /// Entity is quarantined.
     Quarantined,
+    /// Quarantine or containment failed.
+    ContainmentFailed,
 }
 
 #[derive(Clone, Copy)]

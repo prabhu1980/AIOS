@@ -134,6 +134,12 @@ impl Samana {
         Ok(())
     }
 
+    /// Next work item without removing it.
+    pub fn peek(&mut self) -> Result<Work, SamanaError> {
+        let band = self.choose_band().ok_or(SamanaError::Empty)?;
+        self.queues[band as usize][0].ok_or(SamanaError::Empty)
+    }
+
     /// Dispatches the next work item.
     pub fn dispatch(&mut self) -> Result<Work, SamanaError> {
         let band = self.choose_band().ok_or(SamanaError::Empty)?;
