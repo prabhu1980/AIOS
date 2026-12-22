@@ -13,6 +13,10 @@ pub const RING_DEPTH: usize = 16;
 
 /// Durable user-record capacity.
 pub const USER_RECORD_CAP: usize = 128;
+/// Cycle 1 holder slots: core, sample, supervisor, console.
+const MAX_HOLDERS: usize = 4;
+/// Pending mailbox depth. Large enough to hold every queued cadence signal.
+const PENDING_DEPTH: usize = RING_DEPTH * 4;
 
 /// Ānandamaya kernel state.
 pub struct Kernel {
@@ -24,6 +28,8 @@ pub struct Kernel {
     vital: SignalRing<RING_DEPTH>,
     intelligence: SignalRing<RING_DEPTH>,
     background: SignalRing<RING_DEPTH>,
+    pending: [[Option<Signal>; PENDING_DEPTH]; MAX_HOLDERS],
+    pending_len: [usize; MAX_HOLDERS],
     user_record: [u8; USER_RECORD_CAP],
     user_record_len: usize,
     next_trace: u64,
@@ -39,6 +45,8 @@ impl Kernel {
             vital: SignalRing::new(),
             intelligence: SignalRing::new(),
             background: SignalRing::new(),
+            pending: [[None; PENDING_DEPTH]; MAX_HOLDERS],
+            pending_len: [0; MAX_HOLDERS],
             user_record: [0; USER_RECORD_CAP],
             user_record_len: 0,
             next_trace: 1,
@@ -62,15 +70,25 @@ impl Kernel {
         }
     }
 
+    fn ring_mut(&mut self, band: CadenceBand) -> &mut SignalRing<RING_DEPTH> {
+        match band {
+            CadenceBand::Reflex => &mut self.reflex,
+            CadenceBand::Vital => &mut self.vital,
+            CadenceBand::Intelligence => &mut self.intelligence,
+            CadenceBand::Background => &mut self.background,
+        }
+    }
+
     /// Posts a signal onto its cadence band. Never waits.
-    pub fn post(&self, signal: Signal) -> Result<(), RingError> {
-        self.ring(signal.band()).push(signal)
+    pub fn post(&mut self, signal: Signal) -> Result<(), RingError> {
+        let band = signal.band();
+        self.ring_mut(band).push(signal)
     }
 
     /// Drains the highest-priority non-empty band.
-    pub fn drain_one(&self) -> Option<Signal> {
+    pub fn drain_one(&mut self) -> Option<Signal> {
         for band in CadenceBand::DRAIN_ORDER {
-            if let Ok(signal) = self.ring(band).pop() {
+            if let Ok(signal) = self.ring_mut(band).pop() {
                 return Some(signal);
             }
         }
@@ -108,17 +126,56 @@ impl Kernel {
         if !self.caps.check(holder, capability, Rights::RECV) {
             return Err(RingError::Empty);
         }
-        loop {
-            match self.drain_one() {
-                Some(signal)
-                    if signal.destination == holder || signal.destination == EntityId::CORE =>
-                {
-                    return Ok(signal);
-                }
-                Some(_) => continue,
-                None => return Err(RingError::Empty),
+        if let Some(signal) = self.take_pending(holder) {
+            return Ok(signal);
+        }
+        while let Some(signal) = self.drain_one() {
+            if signal.destination == holder {
+                return Ok(signal);
+            }
+            if self.stash_pending(signal).is_err() {
+                return Err(RingError::Full);
             }
         }
+        Err(RingError::Empty)
+    }
+
+    fn holder_index(entity: EntityId) -> Option<usize> {
+        match entity.raw() {
+            0 => Some(0),
+            1 => Some(1),
+            2 => Some(2),
+            3 => Some(3),
+            _ => None,
+        }
+    }
+
+    fn take_pending(&mut self, holder: EntityId) -> Option<Signal> {
+        let index = Self::holder_index(holder)?;
+        if self.pending_len[index] == 0 {
+            return None;
+        }
+        let signal = self.pending[index][0];
+        let len = self.pending_len[index];
+        for slot in 1..len {
+            self.pending[index][slot - 1] = self.pending[index][slot];
+        }
+        self.pending[index][len - 1] = None;
+        self.pending_len[index] -= 1;
+        signal
+    }
+
+    fn stash_pending(&mut self, signal: Signal) -> Result<(), RingError> {
+        let Some(index) = Self::holder_index(signal.destination) else {
+            return Err(RingError::Full);
+        };
+        let len = self.pending_len[index];
+        if len >= PENDING_DEPTH {
+            return Err(RingError::Full);
+        }
+        self.pending[index][len] = Some(signal);
+        self.pending_len[index] += 1;
+        Ok(())
     }
 
     /// Allocates a capability-scoped stream for `owner`.
@@ -214,5 +271,46 @@ mod tests {
         let mut kernel = Kernel::new();
         assert!(kernel.persist_user_record(b"user-durable:cycle1"));
         assert_eq!(kernel.user_record(), b"user-durable:cycle1");
+    }
+
+    #[test]
+    fn recv_preserves_signals_for_other_entities() {
+        let mut kernel = Kernel::new();
+        let core_cap = kernel.grant_endpoint(EntityId::CORE).unwrap();
+        let sample_cap = kernel.grant_endpoint(EntityId::SAMPLE).unwrap();
+        kernel
+            .ipc_send(IpcMessage {
+                capability: core_cap,
+                from: EntityId::CORE,
+                to: EntityId::SAMPLE,
+                op: IpcOp::Ping,
+                flow: FlowMeta::new(CadenceBand::Vital, 1, EntityId::CORE),
+                stream: None,
+                word: 7,
+            })
+            .unwrap();
+        assert!(kernel.ipc_recv(EntityId::CORE, core_cap).is_err());
+        let ping = kernel.ipc_recv(EntityId::SAMPLE, sample_cap).unwrap();
+        assert_eq!(ping.word, 7);
+        assert_eq!(ping.destination, EntityId::SAMPLE);
+    }
+
+    #[test]
+    fn stream_handle_cannot_open_a_different_buffer() {
+        let mut kernel = Kernel::new();
+        let first = kernel.alloc_stream(EntityId::SAMPLE).unwrap();
+        let second = kernel.alloc_stream(EntityId::CORE).unwrap();
+        kernel
+            .stream_write(EntityId::SAMPLE, first, b"sample-bytes")
+            .unwrap();
+        kernel
+            .stream_write(EntityId::CORE, second, b"core-bytes")
+            .unwrap();
+        let forged = aios_contracts::SignalHandle::new(first.capability, second.slot);
+        assert!(kernel.stream_read(EntityId::SAMPLE, forged).is_err());
+        assert_eq!(
+            kernel.stream_read(EntityId::SAMPLE, first).unwrap(),
+            b"sample-bytes"
+        );
     }
 }

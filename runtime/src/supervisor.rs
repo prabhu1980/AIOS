@@ -33,10 +33,13 @@ impl Supervisor {
         if self.machine.apply(RecoveryEvent::Diagnosed).is_err() {
             return false;
         }
-        entity.restart();
         if self.machine.apply(RecoveryEvent::Recovered).is_err() {
             return false;
         }
+        if self.machine.state() != RecoveryState::Recover {
+            return false;
+        }
+        entity.restart();
         if self.machine.apply(RecoveryEvent::Recovered).is_err() {
             return false;
         }
@@ -69,5 +72,21 @@ mod tests {
         assert!(supervisor.heal(&mut entity));
         assert_eq!(supervisor.state(), RecoveryState::Healthy);
         assert!(entity.is_healthy());
+    }
+
+    #[test]
+    fn exhausted_budget_does_not_restart_again() {
+        let mut entity = SampleEntity::new();
+        let mut supervisor = Supervisor::new();
+        entity.inject_fault();
+        assert!(supervisor.heal(&mut entity));
+        entity.inject_fault();
+        assert!(supervisor.heal(&mut entity));
+        entity.inject_fault();
+        let generation = entity.generation();
+        assert!(!supervisor.heal(&mut entity));
+        assert_eq!(entity.generation(), generation);
+        assert!(!entity.is_healthy());
+        assert_eq!(supervisor.state(), RecoveryState::Rollback);
     }
 }

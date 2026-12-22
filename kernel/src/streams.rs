@@ -8,6 +8,8 @@ use crate::capability::CapabilityTable;
 pub struct StreamPool {
     buffers: [StreamBuffer; STREAM_SLOTS],
     owners: [EntityId; STREAM_SLOTS],
+    cap_slots: [u32; STREAM_SLOTS],
+    cap_generations: [u32; STREAM_SLOTS],
     live: [bool; STREAM_SLOTS],
 }
 
@@ -17,6 +19,8 @@ impl StreamPool {
         Self {
             buffers: [StreamBuffer::new(); STREAM_SLOTS],
             owners: [EntityId::CORE; STREAM_SLOTS],
+            cap_slots: [0; STREAM_SLOTS],
+            cap_generations: [0; STREAM_SLOTS],
             live: [false; STREAM_SLOTS],
         }
     }
@@ -33,6 +37,8 @@ impl StreamPool {
                 let capability = caps.grant(owner, rights)?;
                 self.live[slot] = true;
                 self.owners[slot] = owner;
+                self.cap_slots[slot] = capability.slot;
+                self.cap_generations[slot] = capability.generation;
                 self.buffers[slot] = StreamBuffer::new();
                 return Some(SignalHandle::new(capability, slot as u8));
             }
@@ -76,6 +82,12 @@ impl StreamPool {
             return Err(StreamError::Missing);
         }
         if !caps.check(holder, handle.capability, needed) {
+            return Err(StreamError::Denied);
+        }
+        if self.owners[slot] != holder
+            || self.cap_slots[slot] != handle.capability.slot
+            || self.cap_generations[slot] != handle.capability.generation
+        {
             return Err(StreamError::Denied);
         }
         Ok(())

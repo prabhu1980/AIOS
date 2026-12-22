@@ -1,7 +1,9 @@
 //! Lock-free single-producer single-consumer signal ring.
 //!
 //! Head and tail are atomic. The ring never takes a lock and never busy-waits.
-//! `unsafe` in this module only publishes initialized `Signal` slots.
+//! `push` and `pop` take `&mut self`, so the type system enforces exclusive
+//! producer and consumer access. `unsafe` in this module only publishes
+//! initialized `Signal` slots.
 
 use core::cell::UnsafeCell;
 use core::mem::MaybeUninit;
@@ -25,10 +27,6 @@ pub struct SignalRing<const N: usize> {
     head: AtomicUsize,
     tail: AtomicUsize,
 }
-
-// SAFETY: Signal is Copy and the ring is SPSC: one producer owns tail, one
-// consumer owns head. Atomic indices publish initialized slots.
-unsafe impl<const N: usize> Sync for SignalRing<N> {}
 
 impl<const N: usize> SignalRing<N> {
     /// Empty ring. `N` must be a power of two and at least 2.
@@ -70,7 +68,7 @@ impl<const N: usize> SignalRing<N> {
     }
 
     /// Pushes a signal. Returns `Full` instead of waiting.
-    pub fn push(&self, signal: Signal) -> Result<(), RingError> {
+    pub fn push(&mut self, signal: Signal) -> Result<(), RingError> {
         if N < 2 || !N.is_power_of_two() {
             return Err(RingError::Full);
         }
@@ -80,7 +78,8 @@ impl<const N: usize> SignalRing<N> {
             return Err(RingError::Full);
         }
         let index = tail & (N - 1);
-        // SAFETY: SPSC producer owns this slot until the release store of tail.
+        // SAFETY: `&mut self` gives exclusive producer access to this slot
+        // until the release store of tail.
         unsafe {
             (*self.slots[index].get()).write(signal);
         }
@@ -88,8 +87,8 @@ impl<const N: usize> SignalRing<N> {
         Ok(())
     }
 
-    /// Pops a signal. Returns `Empty` instead of waiting.
-    pub fn pop(&self) -> Result<Signal, RingError> {
+    /// Reads the next signal without removing it.
+    pub fn peek(&self) -> Result<Signal, RingError> {
         if N < 2 || !N.is_power_of_two() {
             return Err(RingError::Empty);
         }
@@ -99,8 +98,15 @@ impl<const N: usize> SignalRing<N> {
             return Err(RingError::Empty);
         }
         let index = head & (N - 1);
-        // SAFETY: SPSC consumer owns this slot after the acquire load of tail.
+        // SAFETY: the slot stays initialized until `pop` advances head.
         let signal = unsafe { (*self.slots[index].get()).assume_init() };
+        Ok(signal)
+    }
+
+    /// Pops a signal. Returns `Empty` instead of waiting.
+    pub fn pop(&mut self) -> Result<Signal, RingError> {
+        let signal = self.peek()?;
+        let head = self.head.load(Ordering::Relaxed);
         self.head.store(head.wrapping_add(1), Ordering::Release);
         Ok(signal)
     }
@@ -132,7 +138,7 @@ mod tests {
 
     #[test]
     fn push_pop_round_trip() {
-        let ring = SignalRing::<8>::new();
+        let mut ring = SignalRing::<8>::new();
         ring.push(ping(1)).unwrap();
         let got = ring.pop().unwrap();
         assert_eq!(got.word, 1);
@@ -141,7 +147,7 @@ mod tests {
 
     #[test]
     fn full_ring_reports_saturated_and_does_not_overwrite() {
-        let ring = SignalRing::<4>::new();
+        let mut ring = SignalRing::<4>::new();
         for i in 0..4 {
             ring.push(ping(i)).unwrap();
         }
@@ -152,7 +158,7 @@ mod tests {
 
     #[test]
     fn high_volume_round_trip() {
-        let ring = SignalRing::<16>::new();
+        let mut ring = SignalRing::<16>::new();
         for i in 0..10_000u64 {
             ring.push(ping(i)).unwrap();
             assert_eq!(ring.pop().unwrap().word, i);
