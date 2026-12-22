@@ -1,0 +1,7 @@
+[build]
+# Host tests compile contracts, kernel, and runtime.
+# UEFI images are built explicitly for each architecture.
+
+[alias]
+uefi-x86 = "build -p aios-boot --release --target x86_64-unknown-uefi"
+uefi-aa64 = "build -p aios-boot --release --target aarch64-unknown-uefi"

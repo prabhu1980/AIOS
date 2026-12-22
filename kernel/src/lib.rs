@@ -1,0 +1,18 @@
+//! Ānandamaya microkernel.
+//!
+//! Policy-free core: serial bring-up, exception containment, monotonic time,
+//! capability tables, cadence rings, stream buffers, and idle stillness.
+
+#![cfg_attr(not(test), no_std)]
+#![deny(unsafe_op_in_unsafe_fn)]
+
+pub mod arch;
+pub mod capability;
+pub mod core;
+pub mod serial;
+pub mod stillness;
+pub mod streams;
+pub mod time;
+
+pub use crate::core::Kernel;
+pub use stillness::{enter_stillness, idle_once};

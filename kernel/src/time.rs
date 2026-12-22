@@ -1,0 +1,18 @@
+//! Monotonic time from the architecture counter.
+
+/// Reads a monotonic tick count.
+pub fn ticks() -> u64 {
+    crate::arch::read_ticks()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ticks;
+
+    #[test]
+    fn ticks_are_monotonic_on_host() {
+        let first = ticks();
+        let second = ticks();
+        assert!(second >= first);
+    }
+}

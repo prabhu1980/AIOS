@@ -1,0 +1,20 @@
+[workspace]
+resolver = "2"
+members = [
+    "contracts",
+    "kernel",
+    "runtime",
+    "boot",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+authors = ["Purpledrops from heaven"]
+repository = "https://github.com/prabhu1980/AIOS"
+
+[profile.release]
+panic = "abort"
+lto = true
+codegen-units = 1

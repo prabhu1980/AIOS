@@ -1,0 +1,9 @@
+/target/
+**/*.img
+**/*.fd
+**/*.log
+/tests/out/
+.idea/
+.vscode/
+*.swp
+.env*

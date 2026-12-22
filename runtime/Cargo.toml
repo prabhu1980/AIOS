@@ -1,0 +1,15 @@
+[package]
+name = "aios-runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Cycle 1 seed runtime: sample entity, supervisor, storage, console"
+
+[lib]
+name = "aios_runtime"
+path = "src/lib.rs"
+
+[dependencies]
+aios-contracts = { path = "../contracts" }
+aios-kernel = { path = "../kernel" }

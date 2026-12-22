@@ -1,0 +1,105 @@
+# AIOS architecture
+
+AIOS is organized inside-out. Each outer layer may depend inward. The core never depends outward.
+
+## L1 · Ānandamaya — core
+
+Ānandamaya is the bliss sheath: near-nonexistent, ultra-minimal, policy-free.
+
+The Cycle 1 core provides only:
+
+- UEFI boot on an A/B slot stub
+- Serial console for bring-up
+- Exception and panic containment
+- Monotonic time
+- Hardware-facing address-space identity
+- Capability handles
+- Zero-copy capability IPC
+- Cadence signal rings
+- Stream buffers for bulk flow
+- True idle stillness
+
+The kernel contains no device policy, no UI, no model weights, and no application logic.
+
+### Stillness and waves
+
+The core is rhythmic. Work is not discovered by ad-hoc polling or lock contention.
+
+At rest, Ānandamaya drops to zero frequency:
+
+- `x86_64`: `HLT`
+- `AArch64`: `WFI`
+
+A wake source is an interrupt, a timer tick, or a signal posted to a cadence ring. After the Cycle 1 seed loop finishes, the core prints completion and enters this idle sleep.
+
+### Cadence bands
+
+IPC and I/O signaling use typed, lock-free **signal rings** in four cadence bands:
+
+| Band | Use |
+| --- | --- |
+| `Reflex` | Hardware interrupts, faults, immediate containment |
+| `Vital` | Health checks, supervision heartbeats, recovery |
+| `Intelligence` | High-throughput reasoning and context flow |
+| `Background` | Deferred, non-urgent work |
+
+The kernel drains bands in that order. A full ring raises backpressure instead of spinning.
+
+### The womb of intelligence — Garbha
+
+Ānandamaya stays free of LLM weights and worldly policy. Its I/O and memory primitives are still shaped for intelligence and its flow.
+
+Two paths stay separate:
+
+1. **Control signals.** Small `Signal` messages travel on cadence rings. Every signal carries `cadence_band`, `trace_id`, `source_entity`, and `backpressure`.
+2. **Bulk flow.** Sensory I/O, VirtIO buffers, and future tensor streams travel in capability-scoped `StreamBuffer` regions. A `SignalHandle` names the buffer. The bytes are not copied through the ring.
+
+Vijñānamaya can later observe this live flow without scraping unstructured logs.
+
+### Capability IPC
+
+An entity speaks only through handles it holds. A handle names a slot, a generation, and rights. The kernel checks the handle before it moves a signal or maps a stream. Zero-copy means the receiver is granted a view of the same `StreamBuffer`, not a duplicated payload.
+
+### Address spaces
+
+Each entity has an address-space identity. Cycle 1 records that identity and gates stream mapping by capability. HAL seams exist for `x86_64` QEMU `q35` + OVMF and `AArch64` QEMU `virt` + AAVMF / `cortex-a72`.
+
+### Boot
+
+The boot stub is a UEFI application. Slot A is the default Cycle 1 image at `EFI/BOOT/BOOTX64.EFI` or `EFI/BOOT/BOOTAA64.EFI`. Slot B is reserved at `EFI/AIOS/BOOTB.EFI` for later A/B rollback. The stub initializes serial output and enters the kernel.
+
+## L2 · Vijñānamaya — discernment
+
+Vijñānamaya reads introspection reports, flow metadata, and the audit ledger. Cycle 1 publishes the report shape and live sample data. Full diagnostics and disposable-QEMU self-coding arrive in Cycle 4.
+
+## L3 · Manomaya — mind and memory
+
+Manomaya holds four durable classes:
+
+- `os-immutable`
+- `user-durable`
+- `service-state`
+- `ephemeral-scratch`
+
+Cycle 1 writes one `user-durable` record through a storage abstraction. The stillness/focus governor hardens in Cycle 3.
+
+## L4 · Prāṇamaya — vitality
+
+Prāṇamaya supervises entities, schedules work, and heals faults on a deterministic ladder that works offline. Cycle 1 includes a thin supervisor: detect fault, restart within budget, verify health, roll back if the budget is spent. The 5-rung ladder hardens in Cycle 2.
+
+## L5 · Annamaya — outer world
+
+Annamaya is the human and device surface. Cycle 1 uses a serial text console only. Compositor, apps, and networks mature in Cycle 5.
+
+## Crate map
+
+| Crate | Layer | Responsibility |
+| --- | --- | --- |
+| `contracts` | All | Shared `no_std` types and state machines |
+| `boot` | L1 | UEFI entry and A/B stub |
+| `kernel` | L1 | HAL, stillness, capabilities, rings, streams |
+| `runtime` | L4/L5 seed | Sample entity, supervisor, storage, console text |
+
+## Unsafe policy
+
+`unsafe` lives in HAL seams: port I/O, MMIO, interrupt tables, and UEFI table walks. Each block carries a safety comment. Contracts and runtime stay safe Rust.
