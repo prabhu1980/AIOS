@@ -51,14 +51,19 @@ impl Apana {
         }
     }
 
-    /// True when `entity` is quarantined or admissions are frozen.
+    /// True when `entity` is recorded on the quarantine ledger.
     pub fn is_quarantined(&self, entity: EntityId) -> bool {
-        self.overflow || self.quarantined.contains(&Some(entity))
+        self.quarantined.contains(&Some(entity))
     }
 
     /// True after a full-ledger overflow froze admissions.
-    pub const fn admission_frozen(&self) -> bool {
+    pub const fn is_admission_frozen(&self) -> bool {
         self.overflow
+    }
+
+    /// Compatibility alias for the admission freeze latch.
+    pub const fn admission_frozen(&self) -> bool {
+        self.is_admission_frozen()
     }
 
     /// Number of quarantined entities.
@@ -215,10 +220,14 @@ mod tests {
             apana.quarantine(&mut kernel, authority, &mut prana, EntityId::SAMPLE),
             Err(super::ApanaError::QuarantineFull)
         );
-        assert!(apana.admission_frozen());
+        assert!(apana.is_admission_frozen());
         assert!(!kernel.is_admitted(EntityId::SAMPLE));
         assert!(!prana.is_admitted(EntityId::SAMPLE));
-        assert!(apana.is_quarantined(EntityId::SAMPLE));
+        assert!(!apana.is_quarantined(EntityId::SAMPLE));
+        kernel.admit(authority, EntityId::CORE).unwrap();
+        prana.admit(EntityId::CORE, DEFAULT_ENERGY).unwrap();
+        assert!(prana.is_live(EntityId::CORE));
+        assert!(!apana.is_quarantined(EntityId::CORE));
     }
 
     #[test]

@@ -11,7 +11,7 @@ use crate::clock::OjasClock;
 use crate::ids;
 use crate::kernel_api::VitalKernel;
 use crate::prana::{Prana, PranaError, DEFAULT_ENERGY, MAX_ADMITTED};
-use crate::samana::{Samana, Work};
+use crate::samana::{DispatchDecision, Samana, SamanaError, Work};
 use crate::udana::{FaultKind, Udana, VitalEntity};
 use crate::vyana::{circulate, DriverKind, IsolatedDriver};
 
@@ -164,21 +164,48 @@ impl<C: Copy, A: Copy> VitalEngine<C, A> {
         self.prana.refill_epoch();
     }
 
-    /// Runs one Udāna climb using the unified vital clock.
+    /// Runs Udāna for `entity`/`fallback` on the unified vital clock.
     pub fn request_recovery<K: VitalKernel<Caller = C, Authority = A>>(
         &mut self,
         kernel: &mut K,
+        entity: &mut VitalEntity,
+        fallback: &mut VitalEntity,
     ) -> LadderOutcome {
+        let entity_id = entity.id();
+        let fallback_id = fallback.id();
         let mut tick = self.prana.now();
-        self.udana.heal(crate::udana::HealRequest {
-            kernel,
-            authority: self.authority,
-            prana: &mut self.prana,
-            apana: &mut self.apana,
-            entity: &mut self.sample,
-            fallback: &mut self.fallback,
-            clock: &mut tick,
-        })
+        let mut outcome = LadderOutcome::Escalate(RecoveryRung::Retry);
+        for _ in 0..5 {
+            let report = self.udana.heal_report(crate::udana::HealRequest {
+                kernel,
+                authority: self.authority,
+                prana: &mut self.prana,
+                apana: &mut self.apana,
+                entity,
+                fallback,
+                clock: &mut tick,
+            });
+            if let Some((caller, cap)) = report.restarted {
+                self.forget(entity_id);
+                let _ = self.remember(entity_id, caller, cap);
+            }
+            if let Some((caller, cap)) = report.fallback {
+                let _ = self.remember(fallback_id, caller, cap);
+            }
+            if matches!(
+                report.outcome,
+                LadderOutcome::Degraded | LadderOutcome::Santa
+            ) || self.apana.is_quarantined(entity_id)
+            {
+                self.forget(entity_id);
+            }
+            outcome = report.outcome;
+            if !matches!(outcome, LadderOutcome::Escalate(_)) {
+                break;
+            }
+        }
+        let _ = self.prana.advance_clock(tick);
+        outcome
     }
 
     /// One living pulse: clock, liveness, scheduled dispatch with Ojas.
@@ -190,32 +217,43 @@ impl<C: Copy, A: Copy> VitalEngine<C, A> {
         let tick = clock.now();
         self.prana.advance_clock(tick)?;
         let expired = self.prana.probe();
+        let mut containment_failed = false;
         for entity in expired.iter().flatten() {
             if self
                 .apana
                 .quarantine(kernel, self.authority, &mut self.prana, *entity)
                 .is_err()
             {
-                return Err(PranaError::ContainmentFailed);
+                containment_failed = true;
             }
             self.forget(*entity);
         }
-        let dispatched = match self.samana.peek() {
-            Ok(work) => {
-                if self.apana.is_quarantined(work.entity)
-                    || !self.prana.is_admitted(work.entity)
-                    || !self.prana.is_live(work.entity)
+        if containment_failed {
+            return Err(PranaError::ContainmentFailed);
+        }
+        let dispatched = {
+            let apana = &self.apana;
+            let prana = &self.prana;
+            match self.samana.dispatch_where(|work| {
+                if apana.is_quarantined(work.entity)
+                    || !prana.is_admitted(work.entity)
+                    || !prana.is_live(work.entity)
+                    || work.cost.get() > prana.energy_budget(work.entity).unwrap_or(0)
                 {
-                    return Err(PranaError::Dead);
+                    DispatchDecision::Drop
+                } else if prana.energy_remaining(work.entity).unwrap_or(0) < work.cost.get() {
+                    DispatchDecision::Defer
+                } else {
+                    DispatchDecision::Run
                 }
-                if self.prana.energy_remaining(work.entity).unwrap_or(0) < work.cost.get() {
-                    return Err(PranaError::Starved);
+            }) {
+                Ok(work) => {
+                    self.prana.charge(work.entity, work.cost)?;
+                    Some(work)
                 }
-                let work = self.samana.dispatch().map_err(|_| PranaError::Unknown)?;
-                self.prana.charge(work.entity, work.cost)?;
-                Some(work)
+                Err(SamanaError::Deferred) => return Err(PranaError::Starved),
+                Err(_) => None,
             }
-            Err(_) => None,
         };
         self.ticks_run = self.ticks_run.saturating_add(1);
         Ok(SpandaReport {
@@ -551,56 +589,47 @@ fn prove_udana<
     clock: &mut T,
 ) -> bool {
     console.writeln("udana: fault injected");
-    let mut tick = engine.prana.now();
     let _ = clock;
 
     engine.sample.inject(FaultKind::Transient);
     engine.udana = Udana::new(2, 1);
-    if engine.udana.heal(crate::udana::HealRequest {
-        kernel,
-        authority: engine.authority,
-        prana: &mut engine.prana,
-        apana: &mut engine.apana,
-        entity: &mut engine.sample,
-        fallback: &mut engine.fallback,
-        clock: &mut tick,
-    }) != LadderOutcome::Recovered(RecoveryRung::Retry)
+    let mut sample = engine.sample;
+    let mut fallback = engine.fallback;
+    if engine.request_recovery(kernel, &mut sample, &mut fallback)
+        != LadderOutcome::Recovered(RecoveryRung::Retry)
     {
         return fail(console, "pranamaya failed: rung 1");
     }
+    engine.sample = sample;
+    engine.fallback = fallback;
     console.writeln("udana: rung 1 retry");
 
     engine.sample.inject(FaultKind::Persistent);
     engine.udana = Udana::new(1, 1);
-    if engine.udana.heal(crate::udana::HealRequest {
-        kernel,
-        authority: engine.authority,
-        prana: &mut engine.prana,
-        apana: &mut engine.apana,
-        entity: &mut engine.sample,
-        fallback: &mut engine.fallback,
-        clock: &mut tick,
-    }) != LadderOutcome::Recovered(RecoveryRung::Restart)
+    let mut sample = engine.sample;
+    let mut fallback = engine.fallback;
+    if engine.request_recovery(kernel, &mut sample, &mut fallback)
+        != LadderOutcome::Recovered(RecoveryRung::Restart)
     {
         return fail(console, "pranamaya failed: rung 2");
+    }
+    engine.sample = sample;
+    engine.fallback = fallback;
+    if engine.caller(EntityId::SAMPLE).is_none() {
+        return fail(console, "pranamaya failed: restart caller");
     }
     console.writeln("udana: rung 2 restart");
 
     engine.sample.inject(FaultKind::Fatal);
     engine.udana = Udana::new(1, 1);
     engine.fallback = VitalEntity::new(ids::FALLBACK);
-    if engine.udana.heal(crate::udana::HealRequest {
-        kernel,
-        authority: engine.authority,
-        prana: &mut engine.prana,
-        apana: &mut engine.apana,
-        entity: &mut engine.sample,
-        fallback: &mut engine.fallback,
-        clock: &mut tick,
-    }) != LadderOutcome::Degraded
-    {
+    let mut sample = engine.sample;
+    let mut fallback = engine.fallback;
+    if engine.request_recovery(kernel, &mut sample, &mut fallback) != LadderOutcome::Degraded {
         return fail(console, "pranamaya failed: rung 3");
     }
+    engine.sample = sample;
+    engine.fallback = fallback;
     engine.forget(EntityId::SAMPLE);
     console.writeln("udana: rung 3 quarantine fallback");
 
@@ -614,6 +643,7 @@ fn prove_udana<
     let mut udana = Udana::new(1, 1);
     udana.slots_mut().record(BootSlot::A, SlotHealth::Unhealthy);
     udana.slots_mut().record(BootSlot::B, SlotHealth::Healthy);
+    let mut tick = engine.prana.now();
     if udana.heal(crate::udana::HealRequest {
         kernel,
         authority: engine.authority,
@@ -626,6 +656,7 @@ fn prove_udana<
     {
         return fail(console, "pranamaya failed: rung 4");
     }
+    let _ = engine.prana.advance_clock(tick);
     console.writeln("udana: rung 4 ab rollback verdict");
 
     let mut clock_entity = VitalEntity::new(ids::CLOCK);
@@ -638,6 +669,7 @@ fn prove_udana<
     let mut udana = Udana::new(1, 1);
     udana.slots_mut().record(BootSlot::A, SlotHealth::Unhealthy);
     udana.slots_mut().record(BootSlot::B, SlotHealth::Unhealthy);
+    let mut tick = engine.prana.now();
     if udana.heal(crate::udana::HealRequest {
         kernel,
         authority: engine.authority,
@@ -651,6 +683,7 @@ fn prove_udana<
     {
         return fail(console, "pranamaya failed: rung 5");
     }
+    let _ = engine.prana.advance_clock(tick);
     console.writeln("udana: rung 5 santa");
     true
 }
@@ -696,6 +729,51 @@ mod tests {
         clock.advance();
         let _ = sample;
         let _ = sample_cap;
+    }
+
+    #[test]
+    fn spanda_tick_runs_the_same_lower_band_item_and_skips_unrunnable_heads() {
+        let mut kernel = Kernel::new();
+        let authority = kernel.mint_vitality().unwrap();
+        let (core, core_cap) = kernel.admit(authority, EntityId::CORE).unwrap();
+        let (sample, sample_cap) = kernel.admit(authority, EntityId::SAMPLE).unwrap();
+        let mut engine =
+            VitalEngine::<aios_kernel::CallerContext, aios_kernel::VitalityAuthority>::new(
+                authority,
+            );
+        engine.remember(EntityId::CORE, core, core_cap);
+        engine.remember(EntityId::SAMPLE, sample, sample_cap);
+        engine.prana.admit(EntityId::CORE, 8).unwrap();
+        engine.prana.admit(EntityId::SAMPLE, 8).unwrap();
+        let cost = core::num::NonZeroU32::new(1).unwrap();
+        engine
+            .submit_work(crate::samana::Work {
+                entity: EntityId(99),
+                band: aios_contracts::CadenceBand::Vital,
+                cost,
+            })
+            .unwrap();
+        engine
+            .submit_work(crate::samana::Work {
+                entity: EntityId::SAMPLE,
+                band: aios_contracts::CadenceBand::Vital,
+                cost,
+            })
+            .unwrap();
+        engine
+            .submit_work(crate::samana::Work {
+                entity: EntityId::CORE,
+                band: aios_contracts::CadenceBand::Intelligence,
+                cost,
+            })
+            .unwrap();
+        let clock = StepClock::new(1);
+        engine.record_heartbeat(EntityId::CORE, &clock).unwrap();
+        engine.record_heartbeat(EntityId::SAMPLE, &clock).unwrap();
+        let first = engine.spanda_tick(&mut kernel, &clock).unwrap();
+        assert_eq!(first.work.unwrap().entity, EntityId::SAMPLE);
+        let second = engine.spanda_tick(&mut kernel, &clock).unwrap();
+        assert_eq!(second.work.unwrap().entity, EntityId::CORE);
     }
 
     #[test]

@@ -104,6 +104,11 @@ impl Prana {
         self.find(entity).map(|record| record.energy_remaining)
     }
 
+    /// Epoch energy budget for `entity`.
+    pub fn energy_budget(&self, entity: EntityId) -> Option<u32> {
+        self.find(entity).map(|record| record.energy_budget)
+    }
+
     /// Admits `entity` with a bounded energy budget.
     pub fn admit(&mut self, entity: EntityId, energy_budget: u32) -> Result<(), PranaError> {
         if self.find(entity).is_some() {
