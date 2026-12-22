@@ -251,7 +251,9 @@ impl Udana {
                     return report;
                 }
                 apana.lift(entity.id());
-                if let Some(admitted) = kernel.admit(authority, entity.id()) {
+                if apana.is_admission_frozen() {
+                    self.resume = RecoveryRung::AbRollback;
+                } else if let Some(admitted) = kernel.admit(authority, entity.id()) {
                     if prana.admit(entity.id(), DEFAULT_ENERGY).is_ok() && entity.restart() {
                         self.resume = RecoveryRung::Retry;
                         report.outcome = LadderOutcome::Recovered(RecoveryRung::Restart);
@@ -261,7 +263,9 @@ impl Udana {
                     let _ = apana.release_both(kernel, authority, prana, entity.id());
                 }
             }
-            self.resume = RecoveryRung::QuarantineFallback;
+            if self.resume as u8 <= RecoveryRung::Restart as u8 {
+                self.resume = RecoveryRung::QuarantineFallback;
+            }
         }
 
         if self.resume as u8 <= RecoveryRung::QuarantineFallback as u8 {
@@ -274,6 +278,11 @@ impl Udana {
                 return report;
             }
             if fallback.is_healthy() && entity.fault() != Some(FaultKind::Systemic) {
+                if apana.is_admission_frozen() && !kernel.is_admitted(fallback.id()) {
+                    self.resume = RecoveryRung::AbRollback;
+                    report.outcome = self.escalate_or_santa(RecoveryRung::QuarantineFallback);
+                    return report;
+                }
                 if !kernel.is_admitted(fallback.id()) {
                     match kernel.admit(authority, fallback.id()) {
                         Some(admitted) => report.fallback = Some(admitted),
@@ -312,6 +321,7 @@ impl Udana {
             match self.slots.verdict() {
                 RollbackVerdict::Rollback(slot) => {
                     if self.slots.trigger_rollback(slot) {
+                        self.resume = RecoveryRung::Retry;
                         report.outcome = LadderOutcome::Rollback(slot);
                         return report;
                     }
@@ -718,6 +728,44 @@ mod tests {
         assert_ne!(fresh, original);
         assert!(kernel.caller_is_live(fresh));
         assert!(!kernel.caller_is_live(original));
+    }
+
+    #[test]
+    fn admission_freeze_refuses_restart_and_escalates_to_rollback() {
+        let (mut kernel, authority) = armed();
+        let mut prana = Prana::new();
+        let mut apana = Apana::new();
+        for id in 0..12u64 {
+            apana
+                .quarantine(&mut kernel, authority, &mut prana, EntityId(200 + id))
+                .unwrap();
+        }
+        kernel.admit(authority, EntityId::SAMPLE).unwrap();
+        prana.admit(EntityId::SAMPLE, DEFAULT_ENERGY).unwrap();
+        assert_eq!(
+            apana.quarantine(&mut kernel, authority, &mut prana, EntityId(300)),
+            Err(crate::apana::ApanaError::QuarantineFull)
+        );
+        assert!(apana.is_admission_frozen());
+        assert!(prana.is_admitted(EntityId::SAMPLE));
+        let mut udana = Udana::new(0, 1);
+        udana.slots_mut().record(BootSlot::A, SlotHealth::Unhealthy);
+        udana.slots_mut().record(BootSlot::B, SlotHealth::Healthy);
+        let mut entity = VitalEntity::new(EntityId::SAMPLE);
+        let mut fallback = VitalEntity::new(ids::FALLBACK);
+        entity.inject(FaultKind::Persistent);
+        let mut clock = 0;
+        let outcome = udana.heal(crate::udana::HealRequest {
+            kernel: &mut kernel,
+            authority,
+            prana: &mut prana,
+            apana: &mut apana,
+            entity: &mut entity,
+            fallback: &mut fallback,
+            clock: &mut clock,
+        });
+        assert_eq!(outcome, LadderOutcome::Rollback(BootSlot::B));
+        assert!(!kernel.is_admitted(ids::FALLBACK));
     }
 
     #[test]

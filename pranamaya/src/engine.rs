@@ -47,6 +47,7 @@ pub struct VitalEngine<C: Copy, A: Copy> {
     samana: Samana,
     udana: Udana,
     registry: [Option<Bound<C>>; MAX_ADMITTED],
+    pending_containment: [Option<EntityId>; MAX_ADMITTED],
     serial: IsolatedDriver,
     virtio: IsolatedDriver,
     sample: VitalEntity,
@@ -64,6 +65,7 @@ impl<C: Copy, A: Copy> VitalEngine<C, A> {
             samana: Samana::new(),
             udana: Udana::new(2, 1),
             registry: [None; MAX_ADMITTED],
+            pending_containment: [None; MAX_ADMITTED],
             serial: IsolatedDriver::new(DriverKind::Serial),
             virtio: IsolatedDriver::new(DriverKind::Virtio),
             sample: VitalEntity::new(EntityId::SAMPLE),
@@ -185,13 +187,6 @@ impl<C: Copy, A: Copy> VitalEngine<C, A> {
                 fallback,
                 clock: &mut tick,
             });
-            if let Some((caller, cap)) = report.restarted {
-                self.forget(entity_id);
-                let _ = self.remember(entity_id, caller, cap);
-            }
-            if let Some((caller, cap)) = report.fallback {
-                let _ = self.remember(fallback_id, caller, cap);
-            }
             if matches!(
                 report.outcome,
                 LadderOutcome::Degraded | LadderOutcome::Santa
@@ -199,13 +194,87 @@ impl<C: Copy, A: Copy> VitalEngine<C, A> {
             {
                 self.forget(entity_id);
             }
+            if let Some((caller, cap)) = report.restarted {
+                self.forget(entity_id);
+                if !self.remember(entity_id, caller, cap) {
+                    outcome = LadderOutcome::Escalate(RecoveryRung::Restart);
+                    break;
+                }
+            }
+            if report.outcome == LadderOutcome::Degraded {
+                if let Some((caller, cap)) = report.fallback {
+                    if !self.remember(fallback_id, caller, cap) {
+                        outcome = LadderOutcome::Escalate(RecoveryRung::QuarantineFallback);
+                        break;
+                    }
+                } else if !self.fallback_caller_live(kernel, fallback_id) {
+                    outcome = LadderOutcome::Escalate(RecoveryRung::QuarantineFallback);
+                    break;
+                }
+            } else if let Some((caller, cap)) = report.fallback {
+                if !self.remember(fallback_id, caller, cap) {
+                    outcome = LadderOutcome::Escalate(RecoveryRung::QuarantineFallback);
+                    break;
+                }
+            }
             outcome = report.outcome;
             if !matches!(outcome, LadderOutcome::Escalate(_)) {
                 break;
             }
         }
-        let _ = self.prana.advance_clock(tick);
+        let _ = tick;
         outcome
+    }
+
+    fn fallback_caller_live<K: VitalKernel<Caller = C, Authority = A>>(
+        &self,
+        kernel: &K,
+        fallback: EntityId,
+    ) -> bool {
+        self.caller(fallback)
+            .map(|(caller, _)| kernel.caller_is_live(caller))
+            .unwrap_or(false)
+    }
+
+    fn remember_pending_containment(&mut self, entity: EntityId) {
+        if self
+            .pending_containment
+            .iter()
+            .any(|slot| *slot == Some(entity))
+        {
+            return;
+        }
+        if let Some(slot) = self.pending_containment.iter().position(Option::is_none) {
+            self.pending_containment[slot] = Some(entity);
+        }
+    }
+
+    fn clear_pending_containment(&mut self, entity: EntityId) {
+        if let Some(index) = self
+            .pending_containment
+            .iter()
+            .position(|slot| *slot == Some(entity))
+        {
+            self.pending_containment[index] = None;
+        }
+    }
+
+    fn contain_expired<K: VitalKernel<Caller = C, Authority = A>>(
+        &mut self,
+        kernel: &mut K,
+        entity: EntityId,
+    ) -> bool {
+        if self
+            .apana
+            .quarantine(kernel, self.authority, &mut self.prana, entity)
+            .is_err()
+        {
+            self.remember_pending_containment(entity);
+            return false;
+        }
+        self.clear_pending_containment(entity);
+        self.forget(entity);
+        true
     }
 
     /// One living pulse: clock, liveness, scheduled dispatch with Ojas.
@@ -216,17 +285,18 @@ impl<C: Copy, A: Copy> VitalEngine<C, A> {
     ) -> Result<SpandaReport, PranaError> {
         let tick = clock.now();
         self.prana.advance_clock(tick)?;
-        let expired = self.prana.probe();
         let mut containment_failed = false;
-        for entity in expired.iter().flatten() {
-            if self
-                .apana
-                .quarantine(kernel, self.authority, &mut self.prana, *entity)
-                .is_err()
-            {
+        let pending = self.pending_containment;
+        for entity in pending.iter().flatten() {
+            if !self.contain_expired(kernel, *entity) {
                 containment_failed = true;
             }
-            self.forget(*entity);
+        }
+        let expired = self.prana.probe();
+        for entity in expired.iter().flatten() {
+            if !self.contain_expired(kernel, *entity) {
+                containment_failed = true;
+            }
         }
         if containment_failed {
             return Err(PranaError::ContainmentFailed);
@@ -656,7 +726,7 @@ fn prove_udana<
     {
         return fail(console, "pranamaya failed: rung 4");
     }
-    let _ = engine.prana.advance_clock(tick);
+    let _ = tick;
     console.writeln("udana: rung 4 ab rollback verdict");
 
     let mut clock_entity = VitalEntity::new(ids::CLOCK);
@@ -683,7 +753,7 @@ fn prove_udana<
     {
         return fail(console, "pranamaya failed: rung 5");
     }
-    let _ = engine.prana.advance_clock(tick);
+    let _ = tick;
     console.writeln("udana: rung 5 santa");
     true
 }
@@ -774,6 +844,48 @@ mod tests {
         assert_eq!(first.work.unwrap().entity, EntityId::SAMPLE);
         let second = engine.spanda_tick(&mut kernel, &clock).unwrap();
         assert_eq!(second.work.unwrap().entity, EntityId::CORE);
+    }
+
+    #[test]
+    fn continuous_supervision_keeps_one_monotonic_clock() {
+        let mut kernel = Kernel::new();
+        let authority = kernel.mint_vitality().unwrap();
+        let mut engine =
+            VitalEngine::<aios_kernel::CallerContext, aios_kernel::VitalityAuthority>::new(
+                authority,
+            );
+        let mut clock = StepClock::new(1);
+        engine.admit(&mut kernel, EntityId::SAMPLE, 8).unwrap();
+        engine
+            .submit_work(crate::samana::Work {
+                entity: EntityId::SAMPLE,
+                band: aios_contracts::CadenceBand::Vital,
+                cost: core::num::NonZeroU32::new(1).unwrap(),
+            })
+            .unwrap();
+        engine.record_heartbeat(EntityId::SAMPLE, &clock).unwrap();
+        let first = engine.spanda_tick(&mut kernel, &clock).unwrap();
+        assert_eq!(first.work.unwrap().entity, EntityId::SAMPLE);
+
+        engine.sample.inject(crate::udana::FaultKind::Transient);
+        engine.udana = crate::udana::Udana::new(2, 1);
+        let mut sample = engine.sample;
+        let mut fallback = engine.fallback;
+        assert_eq!(
+            engine.request_recovery(&mut kernel, &mut sample, &mut fallback),
+            aios_contracts::LadderOutcome::Recovered(aios_contracts::RecoveryRung::Retry)
+        );
+        engine.sample = sample;
+        engine.fallback = fallback;
+
+        clock.advance();
+        engine.record_heartbeat(EntityId::SAMPLE, &clock).unwrap();
+        let second = engine.spanda_tick(&mut kernel, &clock);
+        assert!(
+            !matches!(second, Err(crate::prana::PranaError::ClockRegression)),
+            "{second:?}"
+        );
+        assert!(second.is_ok(), "{second:?}");
     }
 
     #[test]
