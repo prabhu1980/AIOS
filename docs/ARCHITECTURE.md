@@ -90,7 +90,7 @@ Cycle 1 writes one `user-durable` record through the runtime storage abstraction
 
 ## L4 · Prāṇamaya — vitality
 
-Prāṇamaya lives outside L1. The `pranamaya` crate owns admission bounds, heartbeat probes, energy budgets, cadence scheduling, isolated drivers, quarantine, and the Udāna 5-rung ladder. It calls L1 only through sealed `CallerContext` tokens.
+Prāṇamaya lives outside L1. The `pranamaya` crate owns one living `VitalEngine::spanda_tick` pulse: Ojas energy, heartbeat liveness, cadence scheduling, isolated Nāḍī transports, quarantine, and the Udāna 5-rung ladder. It calls L1 only through sealed `CallerContext` and boot-minted `VitalityAuthority` tokens. The concrete kernel adapter lives in the trusted runtime layer.
 
 | Prāṇa | Invariant |
 | --- | --- |

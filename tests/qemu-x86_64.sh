@@ -21,7 +21,7 @@ fi
 cp "$VARS_SRC" "$FW/OVMF_VARS.fd"
 chmod u+w "$FW/OVMF_VARS.fd"
 
-cargo build -p aios-boot --release --target x86_64-unknown-uefi --offline
+cargo build -p aios-boot --release --target x86_64-unknown-uefi --offline --frozen
 make_esp "$IMG" "$ROOT/target/x86_64-unknown-uefi/release/aios-boot.efi" "BOOTX64.EFI"
 
 rm -f "$LOG"

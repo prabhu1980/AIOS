@@ -8,6 +8,7 @@
 #![forbid(unsafe_code)]
 
 pub mod console;
+pub mod kernel_api;
 pub mod platform;
 pub mod sample;
 pub mod seed;

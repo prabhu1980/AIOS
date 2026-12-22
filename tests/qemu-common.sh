@@ -17,6 +17,7 @@ require_markers() {
     "fault injected"
     "supervisor detected fault"
     "recovery restart"
+    "health verified"
     "AIOS status: sample entity healthy after bounded restart"
     "prana: admission bounded"
     "prana: heartbeat live"

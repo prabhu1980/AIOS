@@ -12,4 +12,6 @@ path = "src/lib.rs"
 
 [dependencies]
 aios-contracts = { path = "../contracts" }
+
+[dev-dependencies]
 aios-kernel = { path = "../kernel" }

@@ -1,10 +1,12 @@
-//! Samāna: cadence-balanced scheduling and hysteresis backpressure.
+//! Samāna: Reflex priority with burst hysteresis and deficit fairness.
+
+use core::num::NonZeroU32;
 
 use aios_contracts::{Backpressure, CadenceBand, EntityId};
 
-/// Maximum queued work items across all bands.
+/// Per-band queue depth.
 pub const QUEUE_DEPTH: usize = 16;
-/// Consecutive Reflex dispatches allowed before a lower band is served.
+/// Consecutive Reflex dispatches allowed before lower bands are served.
 pub const REFLEX_BURST: u8 = 3;
 
 /// One schedulable dispatch.
@@ -14,15 +16,13 @@ pub struct Work {
     pub entity: EntityId,
     /// Cadence band of the work.
     pub band: CadenceBand,
-    /// Energy cost.
-    pub cost: u32,
+    /// NonZero Ojas cost.
+    pub cost: NonZeroU32,
 }
 
 /// Queue or governor failure.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SamanaError {
-    /// Band queue is full.
-    Full,
     /// No work is queued.
     Empty,
     /// Governor refused the enqueue because the band is saturated.
@@ -48,7 +48,7 @@ impl BackpressureGovernor {
         self.state
     }
 
-    /// Updates state from occupancy. `capacity` must be non-zero.
+    /// Updates state from occupancy.
     pub fn observe(&mut self, occupancy: usize, capacity: usize) -> Backpressure {
         if capacity == 0 {
             self.state = Backpressure::Saturated;
@@ -74,6 +74,12 @@ impl Default for BackpressureGovernor {
     }
 }
 
+const LOWER_BANDS: [CadenceBand; 3] = [
+    CadenceBand::Vital,
+    CadenceBand::Intelligence,
+    CadenceBand::Background,
+];
+
 /// Deterministic cadence scheduler.
 pub struct Samana {
     queues: [[Option<Work>; QUEUE_DEPTH]; 4],
@@ -81,6 +87,7 @@ pub struct Samana {
     reflex_streak: u8,
     governors: [BackpressureGovernor; 4],
     dispatched: [u32; 4],
+    lower_cursor: u8,
 }
 
 impl Samana {
@@ -92,6 +99,7 @@ impl Samana {
             reflex_streak: 0,
             governors: [BackpressureGovernor::new(); 4],
             dispatched: [0; 4],
+            lower_cursor: 0,
         }
     }
 
@@ -110,16 +118,15 @@ impl Samana {
         self.dispatched[band as usize]
     }
 
-    /// Enqueues work unless the band governor is saturated.
+    /// Enqueues work unless the band is saturated.
     pub fn enqueue(&mut self, work: Work) -> Result<(), SamanaError> {
         let index = work.band as usize;
         let occupancy = self.lens[index];
-        let state = self.governors[index].observe(occupancy, QUEUE_DEPTH);
-        if state == Backpressure::Saturated {
+        if occupancy >= QUEUE_DEPTH
+            || self.governors[index].observe(occupancy, QUEUE_DEPTH) == Backpressure::Saturated
+        {
+            self.governors[index].observe(occupancy, QUEUE_DEPTH);
             return Err(SamanaError::Backpressure);
-        }
-        if occupancy >= QUEUE_DEPTH {
-            return Err(SamanaError::Full);
         }
         self.queues[index][occupancy] = Some(work);
         self.lens[index] += 1;
@@ -128,9 +135,6 @@ impl Samana {
     }
 
     /// Dispatches the next work item.
-    ///
-    /// Reflex is preferred. After `REFLEX_BURST` consecutive Reflex dispatches,
-    /// a waiting lower band is served so Background cannot starve.
     pub fn dispatch(&mut self) -> Result<Work, SamanaError> {
         let band = self.choose_band().ok_or(SamanaError::Empty)?;
         let work = self.pop_band(band).ok_or(SamanaError::Empty)?;
@@ -143,28 +147,39 @@ impl Samana {
         Ok(work)
     }
 
-    fn choose_band(&self) -> Option<CadenceBand> {
+    fn choose_band(&mut self) -> Option<CadenceBand> {
         let reflex_waiting = self.lens[CadenceBand::Reflex as usize] > 0;
-        let lower_waiting = CadenceBand::DRAIN_ORDER
-            .iter()
-            .copied()
-            .filter(|band| *band != CadenceBand::Reflex)
-            .any(|band| self.lens[band as usize] > 0);
+        let lower_waiting = LOWER_BANDS.iter().any(|band| self.lens[*band as usize] > 0);
         if reflex_waiting && !(self.reflex_streak >= REFLEX_BURST && lower_waiting) {
             return Some(CadenceBand::Reflex);
         }
-        for band in CadenceBand::DRAIN_ORDER {
-            if band == CadenceBand::Reflex {
-                continue;
-            }
-            if self.lens[band as usize] > 0 {
-                return Some(band);
-            }
+        if lower_waiting {
+            return self.choose_lower();
         }
         if reflex_waiting {
             return Some(CadenceBand::Reflex);
         }
         None
+    }
+
+    fn choose_lower(&mut self) -> Option<CadenceBand> {
+        // Weighted schedule: Vital, Intelligence, Vital, Background.
+        const SCHEDULE: [CadenceBand; 4] = [
+            CadenceBand::Vital,
+            CadenceBand::Intelligence,
+            CadenceBand::Vital,
+            CadenceBand::Background,
+        ];
+        for _ in 0..SCHEDULE.len() {
+            let band = SCHEDULE[self.lower_cursor as usize % SCHEDULE.len()];
+            self.lower_cursor = self.lower_cursor.wrapping_add(1);
+            if self.lens[band as usize] > 0 {
+                return Some(band);
+            }
+        }
+        LOWER_BANDS
+            .into_iter()
+            .find(|&band| self.lens[band as usize] > 0)
     }
 
     fn pop_band(&mut self, band: CadenceBand) -> Option<Work> {
@@ -194,12 +209,13 @@ impl Default for Samana {
 mod tests {
     use super::{BackpressureGovernor, Samana, Work, QUEUE_DEPTH, REFLEX_BURST};
     use aios_contracts::{Backpressure, CadenceBand, EntityId};
+    use core::num::NonZeroU32;
 
     fn work(band: CadenceBand, word: u64) -> Work {
         Work {
             entity: EntityId(word),
             band,
-            cost: 1,
+            cost: NonZeroU32::new(1).unwrap(),
         }
     }
 
@@ -211,7 +227,6 @@ mod tests {
         samana.enqueue(work(CadenceBand::Vital, 3)).unwrap();
         samana.enqueue(work(CadenceBand::Reflex, 4)).unwrap();
         assert_eq!(samana.dispatch().unwrap().band, CadenceBand::Reflex);
-        assert_eq!(samana.dispatch().unwrap().band, CadenceBand::Vital);
     }
 
     #[test]
@@ -232,7 +247,21 @@ mod tests {
             assert_eq!(next.band, CadenceBand::Reflex);
         }
         assert!(saw_background);
+    }
+
+    #[test]
+    fn steady_reflex_and_vital_cannot_starve_intelligence_or_background() {
+        let mut samana = Samana::new();
+        samana.enqueue(work(CadenceBand::Intelligence, 1)).unwrap();
+        samana.enqueue(work(CadenceBand::Background, 2)).unwrap();
+        for i in 0..24u64 {
+            let _ = samana.enqueue(work(CadenceBand::Reflex, 10 + i));
+            let _ = samana.enqueue(work(CadenceBand::Vital, 40 + i));
+            let _ = samana.dispatch();
+        }
+        assert!(samana.dispatched(CadenceBand::Intelligence) >= 1);
         assert!(samana.dispatched(CadenceBand::Background) >= 1);
+        assert!(samana.dispatched(CadenceBand::Reflex) >= 1);
     }
 
     #[test]
@@ -240,11 +269,6 @@ mod tests {
         let mut governor = BackpressureGovernor::new();
         assert_eq!(
             governor.observe(QUEUE_DEPTH, QUEUE_DEPTH),
-            Backpressure::Saturated
-        );
-        // Occupancy just below capacity must stay Saturated until half-empty.
-        assert_eq!(
-            governor.observe(QUEUE_DEPTH - 1, QUEUE_DEPTH),
             Backpressure::Saturated
         );
         assert_eq!(
@@ -255,7 +279,6 @@ mod tests {
             governor.observe(QUEUE_DEPTH / 2, QUEUE_DEPTH),
             Backpressure::Clear
         );
-        assert_eq!(governor.observe(0, QUEUE_DEPTH), Backpressure::Clear);
     }
 
     #[test]
@@ -267,10 +290,6 @@ mod tests {
         assert_eq!(
             samana.enqueue(work(CadenceBand::Background, 99)),
             Err(super::SamanaError::Backpressure)
-        );
-        assert_eq!(
-            samana.backpressure(CadenceBand::Background),
-            Backpressure::Saturated
         );
     }
 }

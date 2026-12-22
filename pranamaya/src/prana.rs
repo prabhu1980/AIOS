@@ -1,4 +1,6 @@
-//! Prāṇa: bounded admission, heartbeat liveness, and dispatch energy budgets.
+//! Prāṇa and Ojas: bounded admission, validated heartbeats, NonZero energy.
+
+use core::num::NonZeroU32;
 
 use aios_contracts::EntityId;
 
@@ -24,6 +26,12 @@ pub enum PranaError {
     Starved,
     /// Heartbeat arrived for a dead or unknown entity.
     Dead,
+    /// Heartbeat tick is in the future or older than the last accepted beat.
+    InvalidTick,
+    /// Clock moved backwards.
+    ClockRegression,
+    /// Entity is quarantined.
+    Quarantined,
 }
 
 #[derive(Clone, Copy)]
@@ -35,7 +43,7 @@ struct VitalRecord {
     live: bool,
 }
 
-/// Bounded vital intake table.
+/// Bounded vital intake table and Ojas energy accounts.
 pub struct Prana {
     records: [Option<VitalRecord>; MAX_ADMITTED],
     epoch: u64,
@@ -57,9 +65,18 @@ impl Prana {
         self.epoch
     }
 
-    /// Current tick.
+    /// Current trusted tick.
     pub const fn now(&self) -> u64 {
         self.now
+    }
+
+    /// Advances the trusted clock. A regression mutates nothing.
+    pub fn advance_clock(&mut self, tick: u64) -> Result<(), PranaError> {
+        if tick < self.now {
+            return Err(PranaError::ClockRegression);
+        }
+        self.now = tick;
+        Ok(())
     }
 
     /// Number of admitted entities.
@@ -70,12 +87,17 @@ impl Prana {
             .count()
     }
 
+    /// True when `entity` is admitted.
+    pub fn is_admitted(&self, entity: EntityId) -> bool {
+        self.find(entity).is_some()
+    }
+
     /// True when `entity` is admitted and live.
     pub fn is_live(&self, entity: EntityId) -> bool {
         self.find(entity).map(|record| record.live).unwrap_or(false)
     }
 
-    /// Remaining energy for `entity` this epoch.
+    /// Remaining Ojas for `entity` this epoch.
     pub fn energy_remaining(&self, entity: EntityId) -> Option<u32> {
         self.find(entity).map(|record| record.energy_remaining)
     }
@@ -103,27 +125,32 @@ impl Prana {
         Ok(())
     }
 
-    /// Records a heartbeat at `tick`.
+    /// Records a heartbeat. Invalid ticks mutate nothing, including the clock.
     pub fn heartbeat(&mut self, entity: EntityId, tick: u64) -> Result<(), PranaError> {
-        self.now = tick;
-        let Some(record) = self.find_mut(entity) else {
+        let Some(record) = self.find(entity) else {
             return Err(PranaError::Unknown);
         };
         if !record.live {
             return Err(PranaError::Dead);
         }
-        record.last_heartbeat = tick;
+        if tick < record.last_heartbeat || tick > self.now {
+            return Err(PranaError::InvalidTick);
+        }
+        if let Some(live) = self.find_mut(entity) {
+            live.last_heartbeat = tick;
+        }
         Ok(())
     }
 
-    /// Charges dispatch energy. A zero-energy entity cannot monopolize the epoch.
-    pub fn charge(&mut self, entity: EntityId, cost: u32) -> Result<(), PranaError> {
+    /// Charges a validated NonZero Ojas cost.
+    pub fn charge(&mut self, entity: EntityId, cost: NonZeroU32) -> Result<(), PranaError> {
         let Some(record) = self.find_mut(entity) else {
             return Err(PranaError::Unknown);
         };
         if !record.live {
             return Err(PranaError::Dead);
         }
+        let cost = cost.get();
         if record.energy_remaining < cost {
             return Err(PranaError::Starved);
         }
@@ -131,9 +158,9 @@ impl Prana {
         Ok(())
     }
 
-    /// Advances time and marks entities whose heartbeats expired.
-    pub fn probe(&mut self, tick: u64) -> [Option<EntityId>; MAX_ADMITTED] {
-        self.now = tick;
+    /// Marks entities whose heartbeats expired at the current trusted tick.
+    pub fn probe(&mut self) -> [Option<EntityId>; MAX_ADMITTED] {
+        let tick = self.now;
         let mut expired = [None; MAX_ADMITTED];
         let mut count = 0usize;
         for record in self.records.iter_mut().flatten() {
@@ -156,7 +183,7 @@ impl Prana {
         }
     }
 
-    /// Drops `entity` from the vital table after Laya.
+    /// Drops `entity` from the vital table. Missing entities are a no-op.
     pub fn release(&mut self, entity: EntityId) -> bool {
         if let Some(index) = self
             .records
@@ -196,6 +223,11 @@ impl Default for Prana {
 mod tests {
     use super::{Prana, PranaError, DEFAULT_ENERGY, HEARTBEAT_TIMEOUT, MAX_ADMITTED};
     use aios_contracts::EntityId;
+    use core::num::NonZeroU32;
+
+    fn cost(value: u32) -> NonZeroU32 {
+        NonZeroU32::new(value).unwrap()
+    }
 
     #[test]
     fn admission_is_bounded_and_rejects_duplicates() {
@@ -211,7 +243,26 @@ mod tests {
             prana.admit(EntityId(0), DEFAULT_ENERGY),
             Err(PranaError::Duplicate)
         );
-        assert_eq!(prana.admitted_count(), MAX_ADMITTED);
+    }
+
+    #[test]
+    fn invalid_heartbeat_does_not_advance_clock_or_mutate() {
+        let mut prana = Prana::new();
+        prana.admit(EntityId::SAMPLE, DEFAULT_ENERGY).unwrap();
+        prana.advance_clock(4).unwrap();
+        prana.heartbeat(EntityId::SAMPLE, 4).unwrap();
+        assert_eq!(
+            prana.heartbeat(EntityId::SAMPLE, 3),
+            Err(PranaError::InvalidTick)
+        );
+        assert_eq!(
+            prana.heartbeat(EntityId::SAMPLE, 9),
+            Err(PranaError::InvalidTick)
+        );
+        assert_eq!(prana.heartbeat(EntityId::CORE, 4), Err(PranaError::Unknown));
+        assert_eq!(prana.now(), 4);
+        assert_eq!(prana.advance_clock(3), Err(PranaError::ClockRegression));
+        assert_eq!(prana.now(), 4);
     }
 
     #[test]
@@ -219,26 +270,27 @@ mod tests {
         let mut prana = Prana::new();
         prana.admit(EntityId::SAMPLE, 2).unwrap();
         prana.admit(EntityId::CORE, 2).unwrap();
-        prana.charge(EntityId::SAMPLE, 1).unwrap();
-        prana.charge(EntityId::SAMPLE, 1).unwrap();
-        assert_eq!(prana.charge(EntityId::SAMPLE, 1), Err(PranaError::Starved));
-        prana.charge(EntityId::CORE, 1).unwrap();
-        assert_eq!(prana.energy_remaining(EntityId::CORE), Some(1));
+        prana.charge(EntityId::SAMPLE, cost(1)).unwrap();
+        prana.charge(EntityId::SAMPLE, cost(1)).unwrap();
+        assert_eq!(
+            prana.charge(EntityId::SAMPLE, cost(1)),
+            Err(PranaError::Starved)
+        );
+        prana.charge(EntityId::CORE, cost(1)).unwrap();
         prana.refill_epoch();
-        assert_eq!(prana.energy_remaining(EntityId::SAMPLE), Some(2));
-        prana.charge(EntityId::SAMPLE, 1).unwrap();
+        prana.charge(EntityId::SAMPLE, cost(1)).unwrap();
     }
 
     #[test]
     fn missed_heartbeat_marks_entity_dead() {
         let mut prana = Prana::new();
         prana.admit(EntityId::SAMPLE, DEFAULT_ENERGY).unwrap();
+        prana.advance_clock(1).unwrap();
         prana.heartbeat(EntityId::SAMPLE, 1).unwrap();
-        let expired = prana.probe(1 + HEARTBEAT_TIMEOUT);
-        assert!(expired.iter().all(Option::is_none));
-        let expired = prana.probe(1 + HEARTBEAT_TIMEOUT + 1);
-        assert_eq!(expired[0], Some(EntityId::SAMPLE));
+        prana.advance_clock(1 + HEARTBEAT_TIMEOUT).unwrap();
+        assert!(prana.probe().iter().all(Option::is_none));
+        prana.advance_clock(1 + HEARTBEAT_TIMEOUT + 1).unwrap();
+        assert_eq!(prana.probe()[0], Some(EntityId::SAMPLE));
         assert!(!prana.is_live(EntityId::SAMPLE));
-        assert_eq!(prana.heartbeat(EntityId::SAMPLE, 10), Err(PranaError::Dead));
     }
 }

@@ -17,6 +17,6 @@ pub mod stillness;
 pub mod streams;
 pub mod time;
 
-pub use crate::caller::CallerContext;
 pub use crate::core::Kernel;
+pub use aios_contracts::{CallerContext, VitalityAuthority};
 pub use stillness::{enter_stillness, idle_once};

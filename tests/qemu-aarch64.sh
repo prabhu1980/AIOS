@@ -23,7 +23,7 @@ if [[ -f "$VARS_SRC" ]]; then
   chmod u+w "$FW/AAVMF_VARS.fd"
 fi
 
-cargo build -p aios-boot --release --target aarch64-unknown-uefi --offline
+cargo build -p aios-boot --release --target aarch64-unknown-uefi --offline --frozen
 make_esp "$IMG" "$ROOT/target/aarch64-unknown-uefi/release/aios-boot.efi" "BOOTAA64.EFI"
 
 rm -f "$LOG"

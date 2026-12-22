@@ -117,12 +117,32 @@ mod uefi_boot {
     static mut KERNEL: Kernel = Kernel::new();
     static mut STORE: aios_runtime::storage::MemoryStore =
         aios_runtime::storage::MemoryStore::new();
+    static BOOT_ENTERED: core::sync::atomic::AtomicBool =
+        core::sync::atomic::AtomicBool::new(false);
+
+    fn boot_statics() -> (
+        &'static mut Kernel,
+        &'static mut aios_runtime::storage::MemoryStore,
+    ) {
+        // SAFETY: `efi_main` is the unique UEFI entry and sets `BOOT_ENTERED`
+        // before this call. Boot is single-threaded. These statics live for the
+        // image lifetime and are not aliased after the references are created.
+        unsafe {
+            (
+                &mut *core::ptr::addr_of_mut!(KERNEL),
+                &mut *core::ptr::addr_of_mut!(STORE),
+            )
+        }
+    }
 
     #[no_mangle]
     pub extern "efiapi" fn efi_main(
         _image: *mut core::ffi::c_void,
         table: *mut core::ffi::c_void,
     ) -> usize {
+        if BOOT_ENTERED.swap(true, core::sync::atomic::Ordering::SeqCst) {
+            fail_boot();
+        }
         arch::init();
         if disable_watchdog(table.cast::<SystemTable>()).is_err() {
             fail_boot();
@@ -130,15 +150,9 @@ mod uefi_boot {
         serial::writeln("boot slot A");
         serial::writeln("boot slot contract: A active, B reserved");
         let mut platform = KernelPlatform;
-        // SAFETY: boot is single-threaded and this is the only mutable borrow of
-        // the static kernel and seed store for the life of the image.
-        let seed_ok = unsafe {
-            run_seed_loop(
-                &mut platform,
-                &mut *core::ptr::addr_of_mut!(KERNEL),
-                &mut *core::ptr::addr_of_mut!(STORE),
-            )
-        };
+        let (kernel, store) = boot_statics();
+        let mut adapter = aios_runtime::kernel_api::KernelAdapter::new(kernel);
+        let seed_ok = run_seed_loop(&mut platform, &mut adapter, store);
         if disable_watchdog(table.cast::<SystemTable>()).is_err() {
             fail_boot();
         }

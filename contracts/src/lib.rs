@@ -10,6 +10,7 @@
 
 pub mod boot_slot;
 pub mod cadence;
+pub mod caller;
 pub mod capability;
 pub mod entity;
 pub mod fixed;
@@ -21,9 +22,11 @@ pub mod ring;
 pub mod signal;
 pub mod stream;
 pub mod udana;
+pub mod vitality;
 
-pub use boot_slot::{BootSlot, BootSlotContract, RollbackVerdict, SlotHealth};
+pub use boot_slot::{BootSlot, SlotHealth};
 pub use cadence::CadenceBand;
+pub use caller::CallerContext;
 pub use capability::{CapabilityHandle, Rights};
 pub use entity::EntityId;
 pub use flow::{Backpressure, FlowMeta};
@@ -34,3 +37,4 @@ pub use ring::{RingError, SignalRing};
 pub use signal::{Signal, SignalKind};
 pub use stream::{SignalHandle, StreamBuffer, StreamError, STREAM_CAPACITY, STREAM_SLOTS};
 pub use udana::{LadderOutcome, RecoveryRung};
+pub use vitality::VitalityAuthority;
