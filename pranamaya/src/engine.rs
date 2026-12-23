@@ -49,6 +49,9 @@ pub struct SpandaReport {
     pub work: Option<Work>,
 }
 
+/// Ekādaśa housekeeping cadence: every 11th pulse checks whether Apāna can reopen flow.
+pub const CYCLE_CADENCE: u32 = 11;
+
 /// Stateful vital engine.
 pub struct VitalEngine<C: Copy, A: Copy> {
     authority: A,
@@ -62,6 +65,7 @@ pub struct VitalEngine<C: Copy, A: Copy> {
     virtio: IsolatedDriver,
     sample: VitalEntity,
     fallback: VitalEntity,
+    recovery_entity: Option<EntityId>,
     recovery_ready_at: u64,
     ticks_run: u32,
 }
@@ -81,6 +85,7 @@ impl<C: Copy, A: Copy> VitalEngine<C, A> {
             virtio: IsolatedDriver::new(DriverKind::Virtio),
             sample: VitalEntity::new(EntityId::SAMPLE),
             fallback: VitalEntity::new(ids::FALLBACK),
+            recovery_entity: None,
             recovery_ready_at: 0,
             ticks_run: 0,
         }
@@ -187,6 +192,12 @@ impl<C: Copy, A: Copy> VitalEngine<C, A> {
     ) -> LadderOutcome {
         let entity_id = entity.id();
         let fallback_id = fallback.id();
+        if self.recovery_entity == Some(entity_id)
+            && !entity.is_healthy()
+            && !self.recovery_ready(self.prana.now())
+        {
+            return LadderOutcome::Escalate(RecoveryRung::Retry);
+        }
         let mut tick = self.prana.now();
         let mut outcome = LadderOutcome::Escalate(RecoveryRung::Retry);
         for _ in 0..5 {
@@ -250,6 +261,11 @@ impl<C: Copy, A: Copy> VitalEngine<C, A> {
             }
         }
         self.recovery_ready_at = tick;
+        self.recovery_entity = if matches!(outcome, LadderOutcome::Recovered(_)) {
+            None
+        } else {
+            Some(entity_id)
+        };
         outcome
     }
 
@@ -421,6 +437,9 @@ impl<C: Copy, A: Copy> VitalEngine<C, A> {
             }
         };
         self.ticks_run = self.ticks_run.saturating_add(1);
+        if self.ticks_run % CYCLE_CADENCE == 0 && self.apana.is_admission_frozen() {
+            let _ = self.apana.unfreeze_if_space();
+        }
         Ok(SpandaReport {
             tick,
             dispatched: dispatched.map(|work| work.band),
@@ -577,7 +596,7 @@ fn prove_ojas<Out: VitalConsole, C: Copy, A: Copy>(
     if engine.prana.admit(EntityId(50), 2).is_err() {
         return fail(console, "pranamaya failed: ojas admit");
     }
-    let cost = NonZeroU32::new(1).unwrap();
+    let cost = NonZeroU32::MIN;
     if engine.prana.charge(EntityId(50), cost).is_err()
         || engine.prana.charge(EntityId(50), cost).is_err()
     {
@@ -603,7 +622,7 @@ fn prove_samana<
     kernel: &mut K,
     clock: &mut T,
 ) -> bool {
-    let cost = NonZeroU32::new(1).unwrap();
+    let cost = NonZeroU32::MIN;
     for i in 0..8u64 {
         if engine
             .submit_work(Work {
@@ -1231,5 +1250,39 @@ mod tests {
         assert!(engine.recovery_ready_at() >= 1);
         assert!(!engine.recovery_ready(0));
         assert!(engine.recovery_ready(engine.recovery_ready_at()));
+    }
+
+    #[test]
+    fn ekadasa_cycle_unfreezes_apana_on_eleventh_pulse() {
+        let mut kernel = Kernel::new();
+        let authority = kernel.mint_vitality().unwrap();
+        let mut engine = VitalEngine::new(authority);
+        for id in 0..12u64 {
+            engine
+                .apana
+                .quarantine(
+                    &mut kernel,
+                    authority,
+                    &mut engine.prana,
+                    EntityId(600 + id),
+                )
+                .unwrap();
+        }
+        assert!(engine
+            .apana
+            .quarantine(&mut kernel, authority, &mut engine.prana, EntityId(999))
+            .is_err());
+        assert!(engine.apana.is_admission_frozen());
+        assert!(engine.apana.lift(EntityId(600)));
+        let mut clock = StepClock::new(1);
+        for _ in 0..(super::CYCLE_CADENCE - 1) {
+            clock.advance();
+            engine.spanda_tick(&mut kernel, &clock).unwrap();
+            assert!(engine.apana.is_admission_frozen());
+        }
+        clock.advance();
+        engine.spanda_tick(&mut kernel, &clock).unwrap();
+        assert!(!engine.apana.is_admission_frozen());
+        assert!(engine.apana.is_quarantined(EntityId(999)));
     }
 }

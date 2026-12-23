@@ -39,6 +39,8 @@ pub enum ApanaError {
 /// Quarantine ledger. Dissolution always goes through L1 `revoke_entity`.
 pub struct Apana {
     quarantined: [Option<EntityId>; MAX_ADMITTED],
+    overflow_ring: [Option<EntityId>; MAX_ADMITTED],
+    overflow_head: usize,
     overflow: bool,
     overflow_count: u32,
 }
@@ -48,14 +50,16 @@ impl Apana {
     pub const fn new() -> Self {
         Self {
             quarantined: [None; MAX_ADMITTED],
+            overflow_ring: [None; MAX_ADMITTED],
+            overflow_head: 0,
             overflow: false,
             overflow_count: 0,
         }
     }
 
-    /// True when `entity` is recorded on the quarantine ledger.
+    /// True when `entity` is recorded on the quarantine ledger or overflow tombstones.
     pub fn is_quarantined(&self, entity: EntityId) -> bool {
-        self.quarantined.contains(&Some(entity))
+        self.quarantined.contains(&Some(entity)) || self.overflow_ring.contains(&Some(entity))
     }
 
     /// True after a full-ledger overflow froze admissions.
@@ -114,8 +118,9 @@ impl Apana {
         Ok(())
     }
 
-    /// Quarantines `entity`. A full ledger fails closed and freezes admissions
-    /// until capacity is reclaimed and `unfreeze_if_space()` clears the latch.
+    /// Quarantines `entity`. A full ledger fails closed, records a tombstone
+    /// for the overflowed entity, and freezes admissions until capacity is
+    /// reclaimed and `unfreeze_if_space()` clears the latch.
     pub fn quarantine<K: VitalKernel>(
         &mut self,
         kernel: &mut K,
@@ -133,21 +138,33 @@ impl Apana {
         }
         self.overflow = true;
         self.overflow_count = self.overflow_count.saturating_add(1);
+        if !self.overflow_ring.contains(&Some(entity)) {
+            self.overflow_ring[self.overflow_head] = Some(entity);
+            self.overflow_head = (self.overflow_head + 1) % MAX_ADMITTED;
+        }
         Err(ApanaError::QuarantineFull)
     }
 
-    /// Clears a quarantine mark so a later fresh admission can proceed.
+    /// Clears a quarantine mark (or overflow tombstone) so a fresh admission can proceed.
     pub fn lift(&mut self, entity: EntityId) -> bool {
+        let mut removed = false;
         if let Some(index) = self
             .quarantined
             .iter()
             .position(|entry| *entry == Some(entity))
         {
             self.quarantined[index] = None;
-            true
-        } else {
-            false
+            removed = true;
         }
+        if let Some(index) = self
+            .overflow_ring
+            .iter()
+            .position(|entry| *entry == Some(entity))
+        {
+            self.overflow_ring[index] = None;
+            removed = true;
+        }
+        removed
     }
 }
 
@@ -242,7 +259,8 @@ mod tests {
         assert!(apana.is_admission_frozen());
         assert!(!kernel.is_admitted(EntityId::SAMPLE));
         assert!(!prana.is_admitted(EntityId::SAMPLE));
-        assert!(!apana.is_quarantined(EntityId::SAMPLE));
+        // Overflow tombstone keeps the faulted entity quarantined even after unfreeze.
+        assert!(apana.is_quarantined(EntityId::SAMPLE));
         kernel.admit(authority, EntityId::CORE).unwrap();
         prana.admit(EntityId::CORE, DEFAULT_ENERGY).unwrap();
         assert!(prana.is_live(EntityId::CORE));
@@ -286,9 +304,13 @@ mod tests {
         // Cannot unfreeze while still full.
         assert!(!apana.unfreeze_if_space());
         assert!(apana.is_admission_frozen());
-        // Once one slot is reclaimed, unfreezing reopens admission cleanly.
+        // Once one slot is reclaimed, unfreezing reopens admission cleanly,
+        // while the overflowed entity remains quarantined via its tombstone.
         assert!(apana.lift(EntityId(500)));
         assert!(apana.unfreeze_if_space());
         assert!(!apana.is_admission_frozen());
+        assert!(apana.is_quarantined(EntityId(900)));
+        assert!(apana.lift(EntityId(900)));
+        assert!(!apana.is_quarantined(EntityId(900)));
     }
 }
