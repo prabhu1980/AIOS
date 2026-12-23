@@ -36,6 +36,8 @@ pub enum PranaError {
     Quarantined,
     /// Quarantine or containment failed.
     ContainmentFailed,
+    /// Entity is temporarily shuttered by Kūrma after a glitch/storm burst.
+    Shuttered,
 }
 
 #[derive(Clone, Copy)]

@@ -18,8 +18,10 @@ pub mod prana;
 pub mod samana;
 pub mod slots;
 pub mod udana;
+pub mod upaprana;
 pub mod vyana;
 
 pub use clock::OjasClock;
 pub use engine::{run_vital_loop, VitalEngine};
 pub use kernel_api::VitalKernel;
+pub use upaprana::Upaprana;

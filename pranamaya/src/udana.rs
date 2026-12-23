@@ -154,6 +154,8 @@ pub struct Udana {
     last_rung: RecoveryRung,
     slots: BootSlotLedger,
     resume: RecoveryRung,
+    recovery_entity: Option<EntityId>,
+    recovery_ready_at: u64,
 }
 
 impl Udana {
@@ -166,6 +168,8 @@ impl Udana {
             last_rung: RecoveryRung::Retry,
             slots: BootSlotLedger::new(),
             resume: RecoveryRung::Retry,
+            recovery_entity: None,
+            recovery_ready_at: 0,
         }
     }
 
@@ -189,6 +193,31 @@ impl Udana {
         &mut self.slots
     }
 
+    /// Earliest trusted tick at which the next backoff-gated recovery retry may proceed (Kāla).
+    pub const fn recovery_ready_at(&self) -> u64 {
+        self.recovery_ready_at
+    }
+
+    /// True once `tick` has reached the retained recovery backoff deadline.
+    pub const fn recovery_ready(&self, tick: u64) -> bool {
+        tick >= self.recovery_ready_at
+    }
+
+    /// True when `entity` is currently gated by Kāla backoff and must wait until `now >= recovery_ready_at`.
+    pub fn is_backoff_gated(&self, entity: EntityId, now: u64) -> bool {
+        self.recovery_entity == Some(entity) && !self.recovery_ready(now)
+    }
+
+    /// Records the Kāla backoff deadline after a recovery attempt.
+    pub fn record_backoff(&mut self, entity: EntityId, outcome: LadderOutcome, ready_at: u64) {
+        self.recovery_ready_at = ready_at;
+        self.recovery_entity = if matches!(outcome, LadderOutcome::Recovered(_)) {
+            None
+        } else {
+            Some(entity)
+        };
+    }
+
     /// Begins a fresh recovery cycle after `Śānta` stillness, preserving the
     /// boot-slot ledger (the *bīja* remembered across cycles).
     pub fn reset_cycle(&mut self, retry_budget: u8, restart_budget: u8) {
@@ -197,6 +226,8 @@ impl Udana {
         self.santa = false;
         self.last_rung = RecoveryRung::Retry;
         self.resume = RecoveryRung::Retry;
+        self.recovery_entity = None;
+        self.recovery_ready_at = 0;
     }
 
     /// Climbs the ladder until health is restored or Śānta is entered.

@@ -5,6 +5,9 @@ use aios_contracts::EntityId;
 use crate::kernel_api::VitalKernel;
 use crate::prana::{Prana, MAX_ADMITTED};
 
+/// Ekādaśa clearance cadence: every 11th pulse checks whether Apāna can reopen flow.
+pub const CYCLE_CADENCE: u32 = 11;
+
 /// Snapshot of L1 occupancy used to prove zero leaks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SlotSnapshot {
@@ -82,6 +85,15 @@ impl Apana {
         if self.overflow && !self.is_full() {
             self.overflow = false;
             true
+        } else {
+            false
+        }
+    }
+
+    /// Observes the vital pulse counter and reopens admissions on every 11th beat if space freed.
+    pub fn note_pulse(&mut self, pulse: u32) -> bool {
+        if self.overflow && pulse % CYCLE_CADENCE == 0 {
+            self.unfreeze_if_space()
         } else {
             false
         }
