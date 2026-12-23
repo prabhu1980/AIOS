@@ -129,6 +129,7 @@ impl StreamBuffer {
         let mut next_len = self.len;
         let result = f(&mut self.bytes, &mut next_len);
         if next_len > STREAM_CAPACITY {
+            self.bytes[self.len..].fill(0);
             return Err(StreamError::OutOfRange);
         }
         self.len = next_len;

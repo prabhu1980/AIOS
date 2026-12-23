@@ -52,10 +52,19 @@ fn serial_init() {
     SERIAL_READY.store(true, Ordering::Relaxed);
 }
 
+const UART_TX_SPIN_LIMIT: u32 = 100_000;
+
 fn write_byte(byte: u8) {
     // SAFETY: PL011 registers at 0x0900_0000 are the QEMU virt UART.
     unsafe {
-        while read32(UART_FR) & (1 << 5) != 0 {}
+        let mut remaining = UART_TX_SPIN_LIMIT;
+        while read32(UART_FR) & (1 << 5) != 0 {
+            if remaining == 0 {
+                return;
+            }
+            remaining -= 1;
+            core::hint::spin_loop();
+        }
         write32(UART_DR, byte as u32);
     }
 }

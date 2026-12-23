@@ -3,7 +3,8 @@
 #![forbid(unsafe_code)]
 
 use aios_contracts::{
-    EntityId, Rights, SignalHandle, StreamBuffer, StreamError, STREAM_CAPACITY, STREAM_SLOTS,
+    CapabilityHandle, EntityId, Rights, SignalHandle, StreamBuffer, StreamError, STREAM_CAPACITY,
+    STREAM_SLOTS,
 };
 
 use crate::capability::CapabilityTable;
@@ -97,6 +98,19 @@ impl StreamPool {
     ) -> Option<SignalHandle> {
         self.check(caps, owner, handle, Rights::WRITE).ok()?;
         let slot = handle.slot as usize;
+        // Idempotent: reuse an existing live read grant for this receiver instead
+        // of consuming extra grant and capability slots.
+        if let Some(existing) = self.grants[slot].iter().find(|grant| {
+            grant.live
+                && grant.holder == receiver
+                && grant.rights == Rights::READ.union(Rights::MAP)
+        }) {
+            return Some(SignalHandle::new(
+                CapabilityHandle::new(existing.cap_slot, existing.cap_generation, existing.rights),
+                handle.slot,
+                self.buffers[slot].generation(),
+            ));
+        }
         let free = self.grants[slot].iter().position(|grant| !grant.live)?;
         let rights = Rights::READ.union(Rights::MAP);
         let capability = caps.grant(receiver, rights)?;

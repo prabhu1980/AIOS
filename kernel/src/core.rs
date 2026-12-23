@@ -1030,4 +1030,19 @@ mod tests {
         );
         assert_eq!(kernel.stream_read(reader, read_h).unwrap(), b"asasnga");
     }
+
+    #[test]
+    fn grant_stream_read_is_idempotent_and_saves_slots() {
+        let (mut kernel, authority) = armed();
+        let (owner, _) = kernel.admit(authority, SAMPLE).unwrap();
+        let (reader, _) = kernel.admit(authority, CORE).unwrap();
+        let owned = kernel.alloc_stream(owner).unwrap();
+        kernel.stream_write(owner, owned, b"shared").unwrap();
+        let first = kernel.grant_stream_read(owner, owned, CORE).unwrap();
+        let caps_after_first = kernel.capability_slots_in_use();
+        let second = kernel.grant_stream_read(owner, owned, CORE).unwrap();
+        assert_eq!(first, second);
+        assert_eq!(kernel.capability_slots_in_use(), caps_after_first);
+        assert_eq!(kernel.stream_read(reader, second).unwrap(), b"shared");
+    }
 }

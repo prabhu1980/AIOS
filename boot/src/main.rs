@@ -114,9 +114,25 @@ mod uefi_boot {
         arch::halt();
     }
 
-    static mut KERNEL: Kernel = Kernel::new();
-    static mut STORE: aios_runtime::storage::MemoryStore =
-        aios_runtime::storage::MemoryStore::new();
+    struct BootCell<T>(core::cell::UnsafeCell<T>);
+
+    // SAFETY: `BOOT_ENTERED` ensures `efi_main` claims exclusive single-core
+    // access once during UEFI boot before any reference is created.
+    unsafe impl<T> Sync for BootCell<T> {}
+
+    impl<T> BootCell<T> {
+        const fn new(value: T) -> Self {
+            Self(core::cell::UnsafeCell::new(value))
+        }
+
+        fn as_mut_ptr(&self) -> *mut T {
+            self.0.get()
+        }
+    }
+
+    static KERNEL: BootCell<Kernel> = BootCell::new(Kernel::new());
+    static STORE: BootCell<aios_runtime::storage::MemoryStore> =
+        BootCell::new(aios_runtime::storage::MemoryStore::new());
     static BOOT_ENTERED: core::sync::atomic::AtomicBool =
         core::sync::atomic::AtomicBool::new(false);
 
@@ -127,12 +143,7 @@ mod uefi_boot {
         // SAFETY: `efi_main` is the unique UEFI entry and sets `BOOT_ENTERED`
         // before this call. Boot is single-threaded. These statics live for the
         // image lifetime and are not aliased after the references are created.
-        unsafe {
-            (
-                &mut *core::ptr::addr_of_mut!(KERNEL),
-                &mut *core::ptr::addr_of_mut!(STORE),
-            )
-        }
+        unsafe { (&mut *KERNEL.as_mut_ptr(), &mut *STORE.as_mut_ptr()) }
     }
 
     #[no_mangle]
