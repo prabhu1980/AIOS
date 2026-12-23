@@ -189,6 +189,16 @@ impl Udana {
         &mut self.slots
     }
 
+    /// Begins a fresh recovery cycle after `Śānta` stillness, preserving the
+    /// boot-slot ledger (the *bīja* remembered across cycles).
+    pub fn reset_cycle(&mut self, retry_budget: u8, restart_budget: u8) {
+        self.retry_budget = retry_budget;
+        self.restart_budget = restart_budget;
+        self.santa = false;
+        self.last_rung = RecoveryRung::Retry;
+        self.resume = RecoveryRung::Retry;
+    }
+
     /// Climbs the ladder until health is restored or Śānta is entered.
     pub fn heal<K: VitalKernel>(&mut self, req: HealRequest<'_, K>) -> LadderOutcome {
         self.heal_report(req).outcome
@@ -250,17 +260,19 @@ impl Udana {
                     report.outcome = self.escalate_or_santa(RecoveryRung::Restart);
                     return report;
                 }
-                apana.lift(entity.id());
                 if apana.is_admission_frozen() {
                     self.resume = RecoveryRung::AbRollback;
-                } else if let Some(admitted) = kernel.admit(authority, entity.id()) {
-                    if prana.admit(entity.id(), DEFAULT_ENERGY).is_ok() && entity.restart() {
-                        self.resume = RecoveryRung::Retry;
-                        report.outcome = LadderOutcome::Recovered(RecoveryRung::Restart);
-                        report.restarted = Some(admitted);
-                        return report;
+                } else {
+                    apana.lift(entity.id());
+                    if let Some(admitted) = kernel.admit(authority, entity.id()) {
+                        if prana.admit(entity.id(), DEFAULT_ENERGY).is_ok() && entity.restart() {
+                            self.resume = RecoveryRung::Retry;
+                            report.outcome = LadderOutcome::Recovered(RecoveryRung::Restart);
+                            report.restarted = Some(admitted);
+                            return report;
+                        }
+                        let _ = apana.release_both(kernel, authority, prana, entity.id());
                     }
-                    let _ = apana.release_both(kernel, authority, prana, entity.id());
                 }
             }
             if self.resume as u8 <= RecoveryRung::Restart as u8 {

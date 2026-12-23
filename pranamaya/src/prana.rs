@@ -10,6 +10,8 @@ pub const MAX_ADMITTED: usize = 12;
 pub const DEFAULT_ENERGY: u32 = 8;
 /// Guaranteed minimum energy so no admitted entity starves.
 pub const MIN_ENERGY: u32 = 1;
+/// Hard ceiling on per-epoch energy (Kalā) so no single entity can monopolize the womb.
+pub const MAX_ENERGY: u32 = 64;
 /// Heartbeat timeout in deterministic ticks.
 pub const HEARTBEAT_TIMEOUT: u64 = 4;
 
@@ -117,11 +119,7 @@ impl Prana {
         let Some(slot) = self.records.iter().position(Option::is_none) else {
             return Err(PranaError::Full);
         };
-        let budget = if energy_budget < MIN_ENERGY {
-            MIN_ENERGY
-        } else {
-            energy_budget
-        };
+        let budget = energy_budget.clamp(MIN_ENERGY, MAX_ENERGY);
         self.records[slot] = Some(VitalRecord {
             id: entity,
             energy_budget: budget,
@@ -163,6 +161,16 @@ impl Prana {
         }
         record.energy_remaining -= cost;
         Ok(())
+    }
+
+    /// Refunds energy when a guarded L1 action is rejected, preserving Ojas conservation.
+    pub fn refund(&mut self, entity: EntityId, cost: NonZeroU32) {
+        if let Some(record) = self.find_mut(entity) {
+            record.energy_remaining = record
+                .energy_remaining
+                .saturating_add(cost.get())
+                .min(record.energy_budget);
+        }
     }
 
     /// Marks entities whose heartbeats expired at the current trusted tick.
@@ -299,5 +307,25 @@ mod tests {
         prana.advance_clock(1 + HEARTBEAT_TIMEOUT + 1).unwrap();
         assert_eq!(prana.probe()[0], Some(EntityId::SAMPLE));
         assert!(!prana.is_live(EntityId::SAMPLE));
+    }
+
+    #[test]
+    fn energy_budget_clamped_to_max_and_refund_conserves() {
+        let mut prana = Prana::new();
+        prana.admit(EntityId::SAMPLE, u32::MAX).unwrap();
+        assert_eq!(
+            prana.energy_budget(EntityId::SAMPLE),
+            Some(super::MAX_ENERGY)
+        );
+        prana.charge(EntityId::SAMPLE, cost(4)).unwrap();
+        assert_eq!(
+            prana.energy_remaining(EntityId::SAMPLE),
+            Some(super::MAX_ENERGY - 4)
+        );
+        prana.refund(EntityId::SAMPLE, cost(10));
+        assert_eq!(
+            prana.energy_remaining(EntityId::SAMPLE),
+            Some(super::MAX_ENERGY)
+        );
     }
 }

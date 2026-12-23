@@ -40,6 +40,7 @@ pub enum ApanaError {
 pub struct Apana {
     quarantined: [Option<EntityId>; MAX_ADMITTED],
     overflow: bool,
+    overflow_count: u32,
 }
 
 impl Apana {
@@ -48,6 +49,7 @@ impl Apana {
         Self {
             quarantined: [None; MAX_ADMITTED],
             overflow: false,
+            overflow_count: 0,
         }
     }
 
@@ -64,6 +66,21 @@ impl Apana {
     /// Compatibility alias for the admission freeze latch.
     pub const fn admission_frozen(&self) -> bool {
         self.is_admission_frozen()
+    }
+
+    /// Number of quarantine containment events that overflowed the fixed ledger.
+    pub const fn overflow_count(&self) -> u32 {
+        self.overflow_count
+    }
+
+    /// Clears the overflow freeze once space has been reclaimed (Tirobhāva without permanent stasis).
+    pub fn unfreeze_if_space(&mut self) -> bool {
+        if self.overflow && !self.is_full() {
+            self.overflow = false;
+            true
+        } else {
+            false
+        }
     }
 
     /// Number of quarantined entities.
@@ -97,7 +114,8 @@ impl Apana {
         Ok(())
     }
 
-    /// Quarantines `entity`. A full ledger fails closed and freezes admissions.
+    /// Quarantines `entity`. A full ledger fails closed and freezes admissions
+    /// until capacity is reclaimed and `unfreeze_if_space()` clears the latch.
     pub fn quarantine<K: VitalKernel>(
         &mut self,
         kernel: &mut K,
@@ -114,6 +132,7 @@ impl Apana {
             return Ok(());
         }
         self.overflow = true;
+        self.overflow_count = self.overflow_count.saturating_add(1);
         Err(ApanaError::QuarantineFull)
     }
 
@@ -247,5 +266,29 @@ mod tests {
             assert_eq!(SlotSnapshot::capture(&kernel), baseline);
             assert!(apana.lift(EntityId::SAMPLE));
         }
+    }
+
+    #[test]
+    fn overflow_tracks_count_and_unfreezes_once_space_returns() {
+        let (mut kernel, authority) = armed();
+        let mut prana = Prana::new();
+        let mut apana = Apana::new();
+        for id in 0..12u64 {
+            apana
+                .quarantine(&mut kernel, authority, &mut prana, EntityId(500 + id))
+                .unwrap();
+        }
+        assert!(apana
+            .quarantine(&mut kernel, authority, &mut prana, EntityId(900))
+            .is_err());
+        assert_eq!(apana.overflow_count(), 1);
+        assert!(apana.is_admission_frozen());
+        // Cannot unfreeze while still full.
+        assert!(!apana.unfreeze_if_space());
+        assert!(apana.is_admission_frozen());
+        // Once one slot is reclaimed, unfreezing reopens admission cleanly.
+        assert!(apana.lift(EntityId(500)));
+        assert!(apana.unfreeze_if_space());
+        assert!(!apana.is_admission_frozen());
     }
 }

@@ -60,6 +60,19 @@ impl VitalKernel for Kernel {
         Kernel::ipc_recv(self, caller, capability)
     }
 
+    fn pending_mask(&self, entity: EntityId) -> u8 {
+        Kernel::pending_mask(self, entity)
+    }
+
+    fn ipc_recv_band(
+        &mut self,
+        caller: Self::Caller,
+        capability: CapabilityHandle,
+        band: aios_contracts::CadenceBand,
+    ) -> Result<Signal, RingError> {
+        Kernel::ipc_recv_band(self, caller, capability, band)
+    }
+
     fn alloc_stream(&mut self, caller: Self::Caller) -> Option<SignalHandle> {
         Kernel::alloc_stream(self, caller)
     }

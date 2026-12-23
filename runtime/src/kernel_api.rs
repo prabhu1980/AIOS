@@ -67,6 +67,19 @@ impl VitalKernel for KernelAdapter<'_> {
         self.kernel.ipc_recv(caller, capability)
     }
 
+    fn pending_mask(&self, entity: EntityId) -> u8 {
+        self.kernel.pending_mask(entity)
+    }
+
+    fn ipc_recv_band(
+        &mut self,
+        caller: Self::Caller,
+        capability: CapabilityHandle,
+        band: aios_contracts::CadenceBand,
+    ) -> Result<Signal, RingError> {
+        self.kernel.ipc_recv_band(caller, capability, band)
+    }
+
     fn alloc_stream(&mut self, caller: Self::Caller) -> Option<SignalHandle> {
         self.kernel.alloc_stream(caller)
     }

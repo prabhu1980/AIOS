@@ -1,6 +1,7 @@
 //! Generic L1 surface. Caller and authority tokens are associated types so
 //! outer crates cannot construct or forge them.
 
+use crate::cadence::CadenceBand;
 use crate::capability::{CapabilityHandle, Rights};
 use crate::entity::EntityId;
 use crate::ipc::IpcMessage;
@@ -44,6 +45,25 @@ pub trait VitalKernel {
         caller: Self::Caller,
         capability: CapabilityHandle,
     ) -> Result<Signal, RingError>;
+    /// Bitmask of non-empty cadence bands waiting for `entity` (bit `band as u8`).
+    /// Zero indicates complete stillness.
+    fn pending_mask(&self, entity: EntityId) -> u8 {
+        if self.pending_len(entity) > 0 {
+            1
+        } else {
+            0
+        }
+    }
+    /// Receives one signal from an explicit cadence band so outer flow layers
+    /// can conduct fairness directly over L1 without duplicate queues.
+    fn ipc_recv_band(
+        &mut self,
+        caller: Self::Caller,
+        capability: CapabilityHandle,
+        _band: CadenceBand,
+    ) -> Result<Signal, RingError> {
+        self.ipc_recv(caller, capability)
+    }
     /// Allocates a stream owned by the caller.
     fn alloc_stream(&mut self, caller: Self::Caller) -> Option<SignalHandle>;
     /// Grants a receiver read authority.

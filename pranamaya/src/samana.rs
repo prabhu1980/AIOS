@@ -249,6 +249,44 @@ impl Samana {
             .find(|&band| self.lens[band as usize] > 0 && !skipped[band as usize])
     }
 
+    /// Chooses the next band from an L1 `pending_mask` without mutating scheduler state.
+    /// Zero duplicate queues: Samāna conducts fairness directly over Ānandamaya's rings.
+    pub fn peek_band_from_mask(&self, mask: u8) -> Option<CadenceBand> {
+        if mask == 0 {
+            return None;
+        }
+        let reflex_waiting = mask & 1 != 0;
+        let lower_waiting = mask & 0b1110 != 0;
+        if reflex_waiting && !(self.reflex_streak >= REFLEX_BURST && lower_waiting) {
+            return Some(CadenceBand::Reflex);
+        }
+        if lower_waiting {
+            const SCHEDULE: [CadenceBand; 4] = [
+                CadenceBand::Vital,
+                CadenceBand::Intelligence,
+                CadenceBand::Vital,
+                CadenceBand::Background,
+            ];
+            let mut cursor = self.lower_cursor;
+            for _ in 0..SCHEDULE.len() {
+                let band = SCHEDULE[cursor as usize % SCHEDULE.len()];
+                cursor = cursor.wrapping_add(1);
+                if mask & (1 << (band as u8)) != 0 {
+                    return Some(band);
+                }
+            }
+            return LOWER_BANDS
+                .into_iter()
+                .find(|&band| mask & (1 << (band as u8)) != 0);
+        }
+        Some(CadenceBand::Reflex)
+    }
+
+    /// Commits a band choice after L1 `ipc_recv_band` succeeds.
+    pub fn note_band_dispatch(&mut self, band: CadenceBand) {
+        self.note_dispatch(band);
+    }
+
     fn note_dispatch(&mut self, band: CadenceBand) {
         if band == CadenceBand::Reflex {
             self.reflex_streak = self.reflex_streak.saturating_add(1);

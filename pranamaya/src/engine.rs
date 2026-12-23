@@ -3,7 +3,8 @@
 use core::num::NonZeroU32;
 
 use aios_contracts::{
-    BootSlot, CadenceBand, CapabilityHandle, EntityId, LadderOutcome, RecoveryRung, SlotHealth,
+    BootSlot, CadenceBand, CapabilityHandle, EntityId, IpcMessage, LadderOutcome, RecoveryRung,
+    RingError, Signal, SlotHealth,
 };
 
 use crate::apana::{Apana, SlotSnapshot};
@@ -14,6 +15,15 @@ use crate::prana::{Prana, PranaError, DEFAULT_ENERGY, MAX_ADMITTED};
 use crate::samana::{DispatchDecision, Samana, SamanaError, Work};
 use crate::udana::{FaultKind, Udana, VitalEntity};
 use crate::vyana::{circulate, DriverKind, IsolatedDriver};
+
+/// Failure on a guarded Prāṇa-over-Ānandamaya flow call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FlowError {
+    /// Rejected by Prāṇamaya (`Ojas`, liveness, quarantine, or missing binding).
+    Vital(PranaError),
+    /// Rejected or empty on Ānandamaya's ring.
+    Ring(RingError),
+}
 
 /// Serial console used by the vital loop.
 pub trait VitalConsole {
@@ -52,6 +62,7 @@ pub struct VitalEngine<C: Copy, A: Copy> {
     virtio: IsolatedDriver,
     sample: VitalEntity,
     fallback: VitalEntity,
+    recovery_ready_at: u64,
     ticks_run: u32,
 }
 
@@ -70,6 +81,7 @@ impl<C: Copy, A: Copy> VitalEngine<C, A> {
             virtio: IsolatedDriver::new(DriverKind::Virtio),
             sample: VitalEntity::new(EntityId::SAMPLE),
             fallback: VitalEntity::new(ids::FALLBACK),
+            recovery_ready_at: 0,
             ticks_run: 0,
         }
     }
@@ -237,8 +249,71 @@ impl<C: Copy, A: Copy> VitalEngine<C, A> {
                 break;
             }
         }
-        let _ = tick;
+        self.recovery_ready_at = tick;
         outcome
+    }
+
+    /// Earliest trusted tick at which the next backoff-gated recovery retry may proceed (Kāla).
+    pub const fn recovery_ready_at(&self) -> u64 {
+        self.recovery_ready_at
+    }
+
+    /// True once `tick` has reached the retained recovery backoff deadline.
+    pub const fn recovery_ready(&self, tick: u64) -> bool {
+        tick >= self.recovery_ready_at
+    }
+
+    /// Sends IPC through Prāṇamaya's `Ojas` gate so runaway flow never floods Ānandamaya.
+    /// Energy is refunded atomically if L1 refuses the signal.
+    pub fn spanda_send<K: VitalKernel<Caller = C, Authority = A>>(
+        &mut self,
+        kernel: &mut K,
+        message: IpcMessage,
+        cost: NonZeroU32,
+    ) -> Result<u64, FlowError> {
+        let sender = message.from;
+        if self.apana.is_quarantined(sender) {
+            return Err(FlowError::Vital(PranaError::Quarantined));
+        }
+        let (caller, _) = self
+            .caller(sender)
+            .ok_or(FlowError::Vital(PranaError::Unknown))?;
+        self.prana.charge(sender, cost).map_err(FlowError::Vital)?;
+        match kernel.ipc_send(caller, message) {
+            Ok(trace) => Ok(trace),
+            Err(err) => {
+                self.prana.refund(sender, cost);
+                Err(FlowError::Ring(err))
+            }
+        }
+    }
+
+    /// Receives one signal from L1 using Samāna's burst-fairness policy directly over
+    /// `pending_mask` + `ipc_recv_band` (zero duplicate queues).
+    pub fn spanda_recv<K: VitalKernel<Caller = C, Authority = A>>(
+        &mut self,
+        kernel: &mut K,
+        entity: EntityId,
+    ) -> Result<Signal, FlowError> {
+        if self.apana.is_quarantined(entity) {
+            return Err(FlowError::Vital(PranaError::Quarantined));
+        }
+        if !self.prana.is_live(entity) {
+            return Err(FlowError::Vital(PranaError::Dead));
+        }
+        let (caller, cap) = self
+            .caller(entity)
+            .ok_or(FlowError::Vital(PranaError::Unknown))?;
+        let mask = kernel.pending_mask(entity);
+        let band = self
+            .samana
+            .peek_band_from_mask(mask)
+            .ok_or(FlowError::Ring(RingError::Empty))?;
+        let signal = kernel
+            .ipc_recv_band(caller, cap, band)
+            .map_err(FlowError::Ring)?;
+        self.samana.note_band_dispatch(band);
+        Ok(signal)
     }
 
     fn fallback_caller_live<K: VitalKernel<Caller = C, Authority = A>>(
@@ -747,6 +822,7 @@ fn prove_udana<
         return fail(console, "pranamaya failed: rung 4");
     }
     let _ = tick;
+    engine.forget(ids::SERIAL);
     console.writeln("udana: rung 4 ab rollback verdict");
 
     let mut clock_entity = VitalEntity::new(ids::CLOCK);
@@ -774,6 +850,7 @@ fn prove_udana<
         return fail(console, "pranamaya failed: rung 5");
     }
     let _ = tick;
+    engine.forget(ids::CLOCK);
     console.writeln("udana: rung 5 santa");
     true
 }
@@ -1037,5 +1114,122 @@ mod tests {
         );
         assert!(log.text.contains("udana: rung 5 santa"));
         assert!(log.text.contains("pranamaya: health verified"));
+    }
+
+    #[test]
+    fn spanda_send_shields_l1_and_refunds_on_full() {
+        let mut kernel = Kernel::new();
+        let authority = kernel.mint_vitality().unwrap();
+        let mut engine = VitalEngine::new(authority);
+        let (_, cap_a) = engine.admit(&mut kernel, EntityId::CORE, 2).unwrap();
+        let _ = engine.admit(&mut kernel, EntityId::SAMPLE, 2).unwrap();
+        let cost = core::num::NonZeroU32::new(1).unwrap();
+        let msg = |word| aios_contracts::IpcMessage {
+            capability: cap_a,
+            from: EntityId::CORE,
+            to: EntityId::SAMPLE,
+            op: aios_contracts::IpcOp::Ping,
+            flow: aios_contracts::FlowMeta::new(
+                aios_contracts::CadenceBand::Vital,
+                word,
+                EntityId::CORE,
+            ),
+            stream: None,
+            word,
+        };
+        assert!(engine.spanda_send(&mut kernel, msg(1), cost).is_ok());
+        assert!(engine.spanda_send(&mut kernel, msg(2), cost).is_ok());
+        // Ojas depleted: Śakti stops the 3rd send before touching Ānandamaya.
+        assert_eq!(
+            engine.spanda_send(&mut kernel, msg(3), cost),
+            Err(super::FlowError::Vital(crate::prana::PranaError::Starved))
+        );
+        assert_eq!(kernel.pending_len(EntityId::SAMPLE), 2);
+        // Send to an unadmitted destination refunds Ojas cleanly.
+        engine.refill_ojas();
+        let mut bad = msg(4);
+        bad.to = EntityId(999);
+        assert_eq!(
+            engine.spanda_send(&mut kernel, bad, cost),
+            Err(super::FlowError::Ring(aios_contracts::RingError::Invalid))
+        );
+        assert_eq!(engine.prana.energy_remaining(EntityId::CORE), Some(2));
+    }
+
+    #[test]
+    fn spanda_recv_drives_samana_fairness_directly_over_l1() {
+        let mut kernel = Kernel::new();
+        let authority = kernel.mint_vitality().unwrap();
+        let mut engine = VitalEngine::new(authority);
+        let (_, cap_a) = engine.admit(&mut kernel, EntityId::CORE, 64).unwrap();
+        let _ = engine.admit(&mut kernel, EntityId::SAMPLE, 64).unwrap();
+        let cost = core::num::NonZeroU32::new(1).unwrap();
+        // Queue one Background message on real L1.
+        engine
+            .spanda_send(
+                &mut kernel,
+                aios_contracts::IpcMessage {
+                    capability: cap_a,
+                    from: EntityId::CORE,
+                    to: EntityId::SAMPLE,
+                    op: aios_contracts::IpcOp::Ping,
+                    flow: aios_contracts::FlowMeta::new(
+                        aios_contracts::CadenceBand::Background,
+                        777,
+                        EntityId::CORE,
+                    ),
+                    stream: None,
+                    word: 777,
+                },
+                cost,
+            )
+            .unwrap();
+        let mut saw_bg = None;
+        for step in 0..12u64 {
+            engine
+                .spanda_send(
+                    &mut kernel,
+                    aios_contracts::IpcMessage {
+                        capability: cap_a,
+                        from: EntityId::CORE,
+                        to: EntityId::SAMPLE,
+                        op: aios_contracts::IpcOp::HealthCheck,
+                        flow: aios_contracts::FlowMeta::new(
+                            aios_contracts::CadenceBand::Reflex,
+                            step,
+                            EntityId::CORE,
+                        ),
+                        stream: None,
+                        word: step,
+                    },
+                    cost,
+                )
+                .unwrap();
+            let sig = engine.spanda_recv(&mut kernel, EntityId::SAMPLE).unwrap();
+            if sig.band() == aios_contracts::CadenceBand::Background && sig.word == 777 {
+                saw_bg = Some(step);
+                break;
+            }
+        }
+        assert_eq!(saw_bg, Some(crate::samana::REFLEX_BURST as u64));
+    }
+
+    #[test]
+    fn request_recovery_retains_kala_backoff_deadline() {
+        let mut kernel = Kernel::new();
+        let authority = kernel.mint_vitality().unwrap();
+        let mut engine = VitalEngine::new(authority);
+        engine.admit(&mut kernel, EntityId::SAMPLE, 8).unwrap();
+        let mut sample = crate::udana::VitalEntity::new(EntityId::SAMPLE);
+        let mut fallback = crate::udana::VitalEntity::new(crate::ids::FALLBACK);
+        sample.inject(crate::udana::FaultKind::Transient);
+        let outcome = engine.request_recovery(&mut kernel, &mut sample, &mut fallback);
+        assert_eq!(
+            outcome,
+            aios_contracts::LadderOutcome::Recovered(aios_contracts::RecoveryRung::Retry)
+        );
+        assert!(engine.recovery_ready_at() >= 1);
+        assert!(!engine.recovery_ready(0));
+        assert!(engine.recovery_ready(engine.recovery_ready_at()));
     }
 }
