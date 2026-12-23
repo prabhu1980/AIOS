@@ -10,7 +10,7 @@ const VACANT: EntityId = EntityId(u64::MAX);
 #[derive(Clone, Copy)]
 struct Slot {
     live: bool,
-    generation: u32,
+    generation: u64,
     owner: EntityId,
     rights: Rights,
 }
@@ -33,10 +33,10 @@ impl CapabilityTable {
         }
     }
 
-    /// Grants a handle to `owner`.
+    /// Grants a handle to `owner`. Skips permanently retired slots (`generation == 0`).
     pub fn grant(&mut self, owner: EntityId, rights: Rights) -> Option<CapabilityHandle> {
         for (index, slot) in self.slots.iter_mut().enumerate() {
-            if !slot.live {
+            if !slot.live && slot.generation != 0 {
                 slot.live = true;
                 slot.owner = owner;
                 slot.rights = rights;
@@ -57,6 +57,7 @@ impl CapabilityTable {
             return false;
         };
         slot.live
+            && slot.generation != 0
             && slot.owner == holder
             && slot.generation == handle.generation
             && slot.rights.contains(needed)
@@ -68,7 +69,11 @@ impl CapabilityTable {
         let Some(slot) = self.slots.get_mut(handle.slot as usize) else {
             return false;
         };
-        if !slot.live || slot.owner != holder || slot.generation != handle.generation {
+        if !slot.live
+            || slot.generation == 0
+            || slot.owner != holder
+            || slot.generation != handle.generation
+        {
             return false;
         }
         Self::reclaim(slot);
@@ -85,7 +90,7 @@ impl CapabilityTable {
         &mut self,
         owner: EntityId,
         keep_slot: u32,
-        keep_generation: u32,
+        keep_generation: u64,
     ) {
         for (index, slot) in self.slots.iter_mut().enumerate() {
             if slot.live
@@ -98,11 +103,11 @@ impl CapabilityTable {
     }
 
     /// Revokes a live slot by index, used when a stream grant is torn down.
-    pub fn revoke_slot(&mut self, slot_index: u32, generation: u32) {
+    pub fn revoke_slot(&mut self, slot_index: u32, generation: u64) {
         let Some(slot) = self.slots.get_mut(slot_index as usize) else {
             return;
         };
-        if slot.live && slot.generation == generation {
+        if slot.live && slot.generation != 0 && slot.generation == generation {
             Self::reclaim(slot);
         }
     }
@@ -111,7 +116,11 @@ impl CapabilityTable {
         slot.live = false;
         slot.owner = VACANT;
         slot.rights = Rights::NONE;
-        slot.generation = slot.generation.saturating_add(1);
+        slot.generation = if slot.generation == 0 || slot.generation == u64::MAX {
+            0
+        } else {
+            slot.generation + 1
+        };
     }
 }
 

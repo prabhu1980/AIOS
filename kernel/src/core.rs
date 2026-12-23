@@ -11,26 +11,24 @@ use aios_contracts::{
     SignalHandle, SignalRing, StreamError,
 };
 
-/// Ring depth for each cadence band.
+/// Per-holder ring depth for each cadence band.
+/// Each admitted entity rests in its own quiet set of rings so no noisy flow
+/// can disturb another entity or spill across cadence bands.
 pub const RING_DEPTH: usize = 16;
 
 /// Holder slots. Identities are opaque `EntityId` values admitted at runtime.
 pub const MAX_HOLDERS: usize = 12;
-/// Pending mailbox depth. Large enough to hold every queued cadence signal.
-const PENDING_DEPTH: usize = RING_DEPTH * 4;
+
+/// Number of cadence bands per holder mailbox.
+const BAND_COUNT: usize = 4;
 
 /// Ānandamaya kernel state.
 pub struct Kernel {
     caps: CapabilityTable,
     streams: StreamPool,
-    reflex: SignalRing<RING_DEPTH>,
-    vital: SignalRing<RING_DEPTH>,
-    intelligence: SignalRing<RING_DEPTH>,
-    background: SignalRing<RING_DEPTH>,
     holders: [Option<EntityId>; MAX_HOLDERS],
-    pending: [[Option<Signal>; PENDING_DEPTH]; MAX_HOLDERS],
-    pending_len: [usize; MAX_HOLDERS],
-    inflight: [usize; MAX_HOLDERS],
+    mailboxes: [[SignalRing<RING_DEPTH>; BAND_COUNT]; MAX_HOLDERS],
+    nonempty: [u8; MAX_HOLDERS],
     seals: [u64; MAX_HOLDERS],
     next_seal: u64,
     next_trace: u64,
@@ -44,14 +42,9 @@ impl Kernel {
         Self {
             caps: CapabilityTable::new(),
             streams: StreamPool::new(),
-            reflex: SignalRing::new(),
-            vital: SignalRing::new(),
-            intelligence: SignalRing::new(),
-            background: SignalRing::new(),
             holders: [None; MAX_HOLDERS],
-            pending: [[None; PENDING_DEPTH]; MAX_HOLDERS],
-            pending_len: [0; MAX_HOLDERS],
-            inflight: [0; MAX_HOLDERS],
+            mailboxes: [const { [const { SignalRing::new() }; BAND_COUNT] }; MAX_HOLDERS],
+            nonempty: [0; MAX_HOLDERS],
             seals: [0; MAX_HOLDERS],
             next_seal: 1,
             next_trace: 1,
@@ -77,13 +70,18 @@ impl Kernel {
     ///
     /// Privileged path: the caller must present the boot-minted `VitalityAuthority`.
     /// Re-admission of a live entity reclaims that entity's previous slots
-    /// after the new endpoint grant succeeds.
+    /// after the new endpoint grant succeeds. Fails closed if the monotonic
+    /// seal space is exhausted.
     pub fn admit(
         &mut self,
         authority: VitalityAuthority,
         entity: EntityId,
     ) -> Option<(CallerContext, CapabilityHandle)> {
         if !self.authorize_vitality(authority) {
+            return None;
+        }
+        let seal = self.next_seal;
+        if seal == u64::MAX {
             return None;
         }
         let existing = self.holder_index(entity);
@@ -94,10 +92,11 @@ impl Kernel {
         let endpoint = self.grant_endpoint(entity)?;
         if existing.is_some() {
             self.reclaim_entity_resources(entity, Some(endpoint));
+        } else {
+            self.reset_mailbox(index);
         }
         self.holders[index] = Some(entity);
-        let seal = self.next_seal;
-        self.next_seal = self.next_seal.saturating_add(1);
+        self.next_seal = seal + 1;
         self.seals[index] = seal;
         Some((CallerContext::mint(entity, seal), endpoint))
     }
@@ -113,9 +112,7 @@ impl Kernel {
         self.reclaim_entity_resources(entity, None);
         self.holders[index] = None;
         self.seals[index] = 0;
-        self.pending_len[index] = 0;
-        self.inflight[index] = 0;
-        self.pending[index] = [None; PENDING_DEPTH];
+        self.reset_mailbox(index);
         true
     }
 
@@ -178,11 +175,12 @@ impl Kernel {
         self.holder_index(entity).is_some()
     }
 
-    /// Pending mailbox occupancy for an admitted entity.
+    /// Pending mailbox occupancy for an admitted entity across all four bands.
     pub fn pending_len(&self, entity: EntityId) -> usize {
-        self.holder_index(entity)
-            .map(|index| self.pending_len[index])
-            .unwrap_or(0)
+        let Some(index) = self.holder_index(entity) else {
+            return 0;
+        };
+        self.mailboxes[index].iter().map(SignalRing::len).sum()
     }
 
     /// True when `caller` still matches the live seal.
@@ -207,38 +205,10 @@ impl Kernel {
         id
     }
 
-    /// Ring for a band.
-    pub fn ring(&self, band: CadenceBand) -> &SignalRing<RING_DEPTH> {
-        match band {
-            CadenceBand::Reflex => &self.reflex,
-            CadenceBand::Vital => &self.vital,
-            CadenceBand::Intelligence => &self.intelligence,
-            CadenceBand::Background => &self.background,
-        }
-    }
-
-    fn ring_mut(&mut self, band: CadenceBand) -> &mut SignalRing<RING_DEPTH> {
-        match band {
-            CadenceBand::Reflex => &mut self.reflex,
-            CadenceBand::Vital => &mut self.vital,
-            CadenceBand::Intelligence => &mut self.intelligence,
-            CadenceBand::Background => &mut self.background,
-        }
-    }
-
-    /// Posts a signal onto its cadence band. Privileged kernel path.
-    pub(crate) fn post(&mut self, signal: Signal) -> Result<(), RingError> {
-        let band = signal.band();
-        self.ring_mut(band).push(signal)
-    }
-
-    fn peek_drain(&self) -> Option<(CadenceBand, Signal)> {
-        for band in CadenceBand::DRAIN_ORDER {
-            if let Ok(signal) = self.ring(band).peek() {
-                return Some((band, signal));
-            }
-        }
-        None
+    /// Ring for a band inside `entity`'s isolated mailbox.
+    pub fn ring_for(&self, entity: EntityId, band: CadenceBand) -> Option<&SignalRing<RING_DEPTH>> {
+        let index = self.holder_index(entity)?;
+        Some(&self.mailboxes[index][band as usize])
     }
 
     /// Grants a send/receive endpoint capability. Privileged kernel path.
@@ -246,13 +216,7 @@ impl Kernel {
         self.caps.grant(owner, Rights::SEND.union(Rights::RECV))
     }
 
-    fn queued_for(&self, dest: EntityId) -> usize {
-        self.holder_index(dest)
-            .map(|index| self.pending_len[index] + self.inflight[index])
-            .unwrap_or(PENDING_DEPTH)
-    }
-
-    /// Sends typed IPC after checking the sealed caller and capability.
+    /// Sends typed IPC directly into the destination's isolated band ring in O(1).
     pub fn ipc_send(
         &mut self,
         caller: CallerContext,
@@ -265,26 +229,59 @@ impl Kernel {
         if !self.caps.check(holder, message.capability, Rights::SEND) {
             return Err(RingError::Denied);
         }
-        if self.holder_index(message.to).is_none() {
-            return Err(RingError::Invalid);
-        }
-        if self.queued_for(message.to) >= PENDING_DEPTH {
+        let dest_index = self.holder_index(message.to).ok_or(RingError::Invalid)?;
+        let band_index = message.flow.cadence_band as usize;
+        let backpressure = self.mailboxes[dest_index][band_index].backpressure();
+        if self.mailboxes[dest_index][band_index].len() >= RING_DEPTH {
             return Err(RingError::Full);
         }
         let trace = self.alloc_trace();
         let mut flow = FlowMeta::new(message.flow.cadence_band, trace, holder);
-        flow.backpressure = self.ring(message.flow.cadence_band).backpressure();
+        flow.backpressure = backpressure;
         let mut outbound = message;
         outbound.from = holder;
         outbound.flow = flow;
-        self.post(outbound.to_signal())?;
-        if let Some(index) = self.holder_index(message.to) {
-            self.inflight[index] = self.inflight[index].saturating_add(1);
-        }
+        self.mailboxes[dest_index][band_index].push(outbound.to_signal())?;
+        self.nonempty[dest_index] |= 1 << band_index;
         Ok(trace)
     }
 
-    /// Receives the next signal for the sealed caller.
+    /// Bitmask of non-empty cadence bands waiting for `entity` (bit `band as u8`).
+    /// Zero means complete stillness for that entity.
+    pub fn pending_mask(&self, entity: EntityId) -> u8 {
+        self.holder_index(entity)
+            .map(|index| self.nonempty[index])
+            .unwrap_or(0)
+    }
+
+    /// Receives the next signal from one explicit cadence band in the caller's
+    /// isolated mailbox in O(1). Policy-free mechanism so outer flow layers
+    /// (`Prāṇamaya`) can drive fairness directly over L1 without duplicate queues.
+    pub fn ipc_recv_band(
+        &mut self,
+        caller: CallerContext,
+        capability: CapabilityHandle,
+        band: CadenceBand,
+    ) -> Result<Signal, RingError> {
+        let holder = self.authorize(caller)?;
+        if !self.caps.check(holder, capability, Rights::RECV) {
+            return Err(RingError::Denied);
+        }
+        let index = self.holder_index(holder).ok_or(RingError::Denied)?;
+        let band_idx = band as usize;
+        if self.nonempty[index] & (1 << band_idx) == 0 {
+            return Err(RingError::Empty);
+        }
+        let signal = self.mailboxes[index][band_idx].pop()?;
+        if self.mailboxes[index][band_idx].is_empty() {
+            self.nonempty[index] &= !(1 << band_idx);
+        }
+        Ok(signal)
+    }
+
+    /// Receives the next signal from the caller's own isolated mailbox in O(1)
+    /// using the stateless structural order `Reflex > Vital > Intelligence > Background`.
+    /// Fairness/burst policy belongs in outer flow layers via `pending_mask` + `ipc_recv_band`.
     pub fn ipc_recv(
         &mut self,
         caller: CallerContext,
@@ -294,74 +291,28 @@ impl Kernel {
         if !self.caps.check(holder, capability, Rights::RECV) {
             return Err(RingError::Denied);
         }
-        loop {
-            let Some((band, signal)) = self.peek_drain() else {
-                break;
-            };
-            if !self.mailbox_has_space(signal.destination) {
-                return Err(RingError::Full);
-            }
-            let moved = self.ring_mut(band).pop()?;
-            self.note_left_ring(moved.destination);
-            self.stash_pending(moved)?;
+        let index = self.holder_index(holder).ok_or(RingError::Denied)?;
+        let mask = self.nonempty[index];
+        if mask == 0 {
+            return Err(RingError::Empty);
         }
-        self.take_pending(holder).ok_or(RingError::Empty)
+        let band_idx = mask.trailing_zeros() as usize;
+        let signal = self.mailboxes[index][band_idx].pop()?;
+        if self.mailboxes[index][band_idx].is_empty() {
+            self.nonempty[index] &= !(1 << band_idx);
+        }
+        Ok(signal)
+    }
+
+    fn reset_mailbox(&mut self, index: usize) {
+        self.mailboxes[index] = [const { SignalRing::new() }; BAND_COUNT];
+        self.nonempty[index] = 0;
     }
 
     fn holder_index(&self, entity: EntityId) -> Option<usize> {
         self.holders
             .iter()
             .position(|holder| *holder == Some(entity))
-    }
-
-    fn note_left_ring(&mut self, dest: EntityId) {
-        if let Some(index) = self.holder_index(dest) {
-            self.inflight[index] = self.inflight[index].saturating_sub(1);
-        }
-    }
-
-    fn mailbox_has_space(&self, dest: EntityId) -> bool {
-        self.holder_index(dest)
-            .map(|index| self.pending_len[index] < PENDING_DEPTH)
-            .unwrap_or(false)
-    }
-
-    fn take_pending(&mut self, holder: EntityId) -> Option<Signal> {
-        let index = self.holder_index(holder)?;
-        if self.pending_len[index] == 0 {
-            return None;
-        }
-        let mut best = 0usize;
-        let mut best_band = CadenceBand::Background;
-        for slot in 0..self.pending_len[index] {
-            if let Some(signal) = self.pending[index][slot] {
-                if slot == 0 || signal.band() < best_band {
-                    best = slot;
-                    best_band = signal.band();
-                }
-            }
-        }
-        let signal = self.pending[index][best];
-        let len = self.pending_len[index];
-        for slot in (best + 1)..len {
-            self.pending[index][slot - 1] = self.pending[index][slot];
-        }
-        self.pending[index][len - 1] = None;
-        self.pending_len[index] -= 1;
-        signal
-    }
-
-    fn stash_pending(&mut self, signal: Signal) -> Result<(), RingError> {
-        let Some(index) = self.holder_index(signal.destination) else {
-            return Err(RingError::Invalid);
-        };
-        let len = self.pending_len[index];
-        if len >= PENDING_DEPTH {
-            return Err(RingError::Full);
-        }
-        self.pending[index][len] = Some(signal);
-        self.pending_len[index] += 1;
-        Ok(())
     }
 
     /// Allocates a capability-scoped stream for the sealed caller.
@@ -394,6 +345,18 @@ impl Kernel {
         self.streams.write(&self.caps, holder, handle, data)
     }
 
+    /// Writes a stream directly in-place through a checked handle (zero memcpy).
+    /// Boundary-less SAS/SPL ownership transfer: no intermediate copy, no page remap.
+    pub fn stream_with_mut<R>(
+        &mut self,
+        caller: CallerContext,
+        handle: SignalHandle,
+        f: impl FnOnce(&mut [u8; aios_contracts::STREAM_CAPACITY], &mut usize) -> R,
+    ) -> Result<R, StreamError> {
+        let holder = self.authorize(caller).map_err(|_| StreamError::Denied)?;
+        self.streams.with_mut(&self.caps, holder, handle, f)
+    }
+
     /// Reads a stream through a checked handle.
     pub fn stream_read(
         &self,
@@ -417,47 +380,39 @@ impl Kernel {
             self.caps.revoke_owned_by(entity);
         }
         self.drop_signals_for(entity);
-        if let Some(index) = self.holder_index(entity) {
-            self.pending[index] = [None; PENDING_DEPTH];
-            self.pending_len[index] = 0;
-            self.inflight[index] = 0;
-        }
     }
 
     fn drop_signals_for(&mut self, entity: EntityId) {
-        for band in CadenceBand::DRAIN_ORDER {
-            let mut kept = [None; RING_DEPTH];
-            let mut kept_len = 0usize;
-            while let Ok(signal) = self.ring_mut(band).pop() {
-                if signal.destination != entity && signal.flow.source_entity != entity {
-                    kept[kept_len] = Some(signal);
-                    kept_len += 1;
-                } else {
-                    self.note_left_ring(signal.destination);
-                }
-            }
-            for signal in kept.iter().take(kept_len).flatten() {
-                let _ = self.ring_mut(band).push(*signal);
-            }
+        let own_index = self.holder_index(entity);
+        if let Some(index) = own_index {
+            self.reset_mailbox(index);
         }
-        self.drop_pending_from(entity);
-    }
-
-    fn drop_pending_from(&mut self, entity: EntityId) {
         for index in 0..MAX_HOLDERS {
-            let mut kept = [None; PENDING_DEPTH];
-            let mut kept_len = 0usize;
-            for slot in 0..self.pending_len[index] {
-                if let Some(signal) = self.pending[index][slot] {
+            if self.holders[index].is_none()
+                || Some(index) == own_index
+                || self.nonempty[index] == 0
+            {
+                continue;
+            }
+            for band in 0..BAND_COUNT {
+                if self.nonempty[index] & (1 << band) == 0 {
+                    continue;
+                }
+                let mut kept = [None; RING_DEPTH];
+                let mut kept_len = 0usize;
+                while let Ok(signal) = self.mailboxes[index][band].pop() {
                     if signal.destination != entity && signal.flow.source_entity != entity {
                         kept[kept_len] = Some(signal);
                         kept_len += 1;
                     }
                 }
+                for signal in kept.iter().take(kept_len).flatten() {
+                    let _ = self.mailboxes[index][band].push(*signal);
+                }
+                if kept_len == 0 {
+                    self.nonempty[index] &= !(1 << band);
+                }
             }
-            self.pending[index] = [None; PENDING_DEPTH];
-            self.pending[index][..kept_len].copy_from_slice(&kept[..kept_len]);
-            self.pending_len[index] = kept_len;
         }
     }
 }
@@ -470,7 +425,7 @@ impl Default for Kernel {
 
 #[cfg(test)]
 mod tests {
-    use super::{Kernel, PENDING_DEPTH};
+    use super::{Kernel, RING_DEPTH};
     use aios_contracts::{CadenceBand, EntityId, FlowMeta, IpcMessage, IpcOp, Signal, SignalKind};
 
     const CORE: EntityId = EntityId(10);
@@ -649,7 +604,7 @@ mod tests {
         let (mut kernel, authority) = armed();
         let (core, core_cap) = kernel.admit(authority, CORE).unwrap();
         let (sample, sample_cap) = kernel.admit(authority, SAMPLE).unwrap();
-        for word in 0..PENDING_DEPTH as u64 {
+        for word in 0..RING_DEPTH as u64 {
             kernel
                 .ipc_send(
                     core,
@@ -664,8 +619,6 @@ mod tests {
                     },
                 )
                 .unwrap();
-            // Move accepted signals into SAMPLE's mailbox by receiving as CORE.
-            assert!(kernel.ipc_recv(core, core_cap).is_err());
         }
         assert_eq!(
             kernel.ipc_send(
@@ -675,14 +628,33 @@ mod tests {
                     from: CORE,
                     to: SAMPLE,
                     op: IpcOp::Ping,
-                    flow: FlowMeta::new(CadenceBand::Vital, 99, CORE),
+                    flow: FlowMeta::new(CadenceBand::Background, 99, CORE),
                     stream: None,
                     word: 99,
                 },
             ),
             Err(aios_contracts::RingError::Full)
         );
+        // Distinct cadence band remains unblocked inside the same receiver.
+        kernel
+            .ipc_send(
+                core,
+                IpcMessage {
+                    capability: core_cap,
+                    from: CORE,
+                    to: SAMPLE,
+                    op: IpcOp::HealthCheck,
+                    flow: FlowMeta::new(CadenceBand::Vital, 77, CORE),
+                    stream: None,
+                    word: 77,
+                },
+            )
+            .unwrap();
+        let vital = kernel.ipc_recv(sample, sample_cap).unwrap();
+        assert_eq!(vital.band(), CadenceBand::Vital);
+        assert_eq!(vital.word, 77);
         let first = kernel.ipc_recv(sample, sample_cap).unwrap();
+        assert_eq!(first.band(), CadenceBand::Background);
         assert_eq!(first.word, 0);
     }
 
@@ -932,5 +904,130 @@ mod tests {
         kernel.stream_write(sample, second, b"two").unwrap();
         assert!(kernel.stream_read(sample, first).is_err());
         assert_eq!(kernel.stream_read(sample, second).unwrap(), b"two");
+    }
+
+    #[test]
+    fn isolated_mailboxes_prevent_cross_entity_dos() {
+        let (mut kernel, authority) = armed();
+        let (core, core_cap) = kernel.admit(authority, CORE).unwrap();
+        let _ = kernel.admit(authority, SAMPLE).unwrap();
+        let (sup, sup_cap) = kernel.admit(authority, SUPERVISOR).unwrap();
+        let (audit, audit_cap) = kernel.admit(authority, AUDIT).unwrap();
+
+        for word in 0..RING_DEPTH as u64 {
+            kernel
+                .ipc_send(
+                    core,
+                    IpcMessage {
+                        capability: core_cap,
+                        from: CORE,
+                        to: SAMPLE,
+                        op: IpcOp::HealthCheck,
+                        flow: FlowMeta::new(CadenceBand::Reflex, word, CORE),
+                        stream: None,
+                        word,
+                    },
+                )
+                .unwrap();
+        }
+        // Unrelated pair stays completely unaffected.
+        kernel
+            .ipc_send(
+                sup,
+                IpcMessage {
+                    capability: sup_cap,
+                    from: SUPERVISOR,
+                    to: AUDIT,
+                    op: IpcOp::HealthCheck,
+                    flow: FlowMeta::new(CadenceBand::Reflex, 55, SUPERVISOR),
+                    stream: None,
+                    word: 55,
+                },
+            )
+            .unwrap();
+        let received = kernel.ipc_recv(audit, audit_cap).unwrap();
+        assert_eq!(received.word, 55);
+    }
+
+    #[test]
+    fn outer_flow_drives_fairness_over_policy_free_rings() {
+        let (mut kernel, authority) = armed();
+        let (core, core_cap) = kernel.admit(authority, CORE).unwrap();
+        let (sample, sample_cap) = kernel.admit(authority, SAMPLE).unwrap();
+        kernel
+            .ipc_send(
+                core,
+                IpcMessage {
+                    capability: core_cap,
+                    from: CORE,
+                    to: SAMPLE,
+                    op: IpcOp::Ping,
+                    flow: FlowMeta::new(CadenceBand::Background, 777, CORE),
+                    stream: None,
+                    word: 777,
+                },
+            )
+            .unwrap();
+        // Simulated outer flow-layer burst rule (e.g. Prāṇamaya / Samāna):
+        let mut reflex_streak = 0u8;
+        let mut delivered_at = None;
+        for step in 0..16u64 {
+            kernel
+                .ipc_send(
+                    core,
+                    IpcMessage {
+                        capability: core_cap,
+                        from: CORE,
+                        to: SAMPLE,
+                        op: IpcOp::HealthCheck,
+                        flow: FlowMeta::new(CadenceBand::Reflex, step, CORE),
+                        stream: None,
+                        word: step,
+                    },
+                )
+                .unwrap();
+            let mask = kernel.pending_mask(SAMPLE);
+            let chosen = if reflex_streak >= 3 && (mask & (1 << CadenceBand::Background as u8)) != 0
+            {
+                reflex_streak = 0;
+                CadenceBand::Background
+            } else {
+                reflex_streak += 1;
+                CadenceBand::Reflex
+            };
+            let got = kernel.ipc_recv_band(sample, sample_cap, chosen).unwrap();
+            if got.band() == CadenceBand::Background && got.word == 777 {
+                delivered_at = Some(step);
+                break;
+            }
+        }
+        assert_eq!(delivered_at, Some(3));
+    }
+
+    #[test]
+    fn stream_with_mut_enforces_owner_and_bounds() {
+        let (mut kernel, authority) = armed();
+        let (owner, _) = kernel.admit(authority, SAMPLE).unwrap();
+        let (reader, _) = kernel.admit(authority, CORE).unwrap();
+        let owned = kernel.alloc_stream(owner).unwrap();
+        kernel
+            .stream_with_mut(owner, owned, |buf, len| {
+                buf[..7].copy_from_slice(b"asasnga");
+                *len = 7;
+            })
+            .unwrap();
+        let read_h = kernel.grant_stream_read(owner, owned, CORE).unwrap();
+        assert_eq!(kernel.stream_read(reader, read_h).unwrap(), b"asasnga");
+        // Reader cannot mutate in-place.
+        assert!(kernel
+            .stream_with_mut(reader, read_h, |_, len| *len = 0)
+            .is_err());
+        // Oversized published length is rejected without corrupting prior len.
+        assert_eq!(
+            kernel.stream_with_mut(owner, owned, |_, len| *len =
+                aios_contracts::STREAM_CAPACITY + 1),
+            Err(aios_contracts::StreamError::OutOfRange)
+        );
+        assert_eq!(kernel.stream_read(reader, read_h).unwrap(), b"asasnga");
     }
 }

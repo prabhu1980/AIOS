@@ -32,6 +32,12 @@ impl Rights {
     pub const fn bits(self) -> u8 {
         self.0
     }
+
+    /// Reconstructs known right bits only.
+    pub const fn from_bits(bits: u8) -> Self {
+        let known = Self::SEND.0 | Self::RECV.0 | Self::READ.0 | Self::WRITE.0 | Self::MAP.0;
+        Self(bits & known)
+    }
 }
 
 /// Unforgeable-in-practice handle: slot, generation, and rights.
@@ -39,15 +45,15 @@ impl Rights {
 pub struct CapabilityHandle {
     /// Slot in the holder capability table.
     pub slot: u32,
-    /// Generation that must match the live slot.
-    pub generation: u32,
+    /// Generation that must match the live slot. Zero is reserved for retired slots.
+    pub generation: u64,
     /// Rights granted to the holder.
     pub rights: Rights,
 }
 
 impl CapabilityHandle {
     /// Builds a handle.
-    pub const fn new(slot: u32, generation: u32, rights: Rights) -> Self {
+    pub const fn new(slot: u32, generation: u64, rights: Rights) -> Self {
         Self {
             slot,
             generation,

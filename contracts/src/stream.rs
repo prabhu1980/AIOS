@@ -15,12 +15,13 @@ pub struct SignalHandle {
     /// Slot in the stream table.
     pub slot: u8,
     /// Stream-slot generation. Stale handles from a reclaimed slot fail this check.
-    pub generation: u32,
+    /// Zero is reserved for permanently retired slots.
+    pub generation: u64,
 }
 
 impl SignalHandle {
     /// Builds a stream handle.
-    pub const fn new(capability: CapabilityHandle, slot: u8, generation: u32) -> Self {
+    pub const fn new(capability: CapabilityHandle, slot: u8, generation: u64) -> Self {
         Self {
             capability,
             slot,
@@ -45,7 +46,7 @@ pub enum StreamError {
 pub struct StreamBuffer {
     bytes: [u8; STREAM_CAPACITY],
     len: usize,
-    generation: u32,
+    generation: u64,
 }
 
 impl StreamBuffer {
@@ -55,7 +56,7 @@ impl StreamBuffer {
     }
 
     /// Empty buffer at `generation`.
-    pub const fn with_generation(generation: u32) -> Self {
+    pub const fn with_generation(generation: u64) -> Self {
         Self {
             bytes: [0; STREAM_CAPACITY],
             len: 0,
@@ -64,14 +65,24 @@ impl StreamBuffer {
     }
 
     /// Clears the payload and advances the generation so stale handles fail.
+    /// Retires the slot permanently (generation = 0) if the counter is exhausted.
     pub fn reclaim(&mut self) {
         self.bytes = [0; STREAM_CAPACITY];
         self.len = 0;
-        self.generation = self.generation.saturating_add(1);
+        self.generation = if self.generation == 0 || self.generation == u64::MAX {
+            0
+        } else {
+            self.generation + 1
+        };
+    }
+
+    /// True when the slot generation counter is exhausted and the slot may not be reused.
+    pub const fn is_retired(&self) -> bool {
+        self.generation == 0
     }
 
     /// Live generation used by capability handles.
-    pub const fn generation(&self) -> u32 {
+    pub const fn generation(&self) -> u64 {
         self.generation
     }
 
@@ -90,7 +101,7 @@ impl StreamBuffer {
         if !handle.capability.allows(Rights::WRITE) {
             return Err(StreamError::Denied);
         }
-        if handle.generation != self.generation {
+        if self.generation == 0 || handle.generation != self.generation {
             return Err(StreamError::Missing);
         }
         if data.len() > STREAM_CAPACITY {
@@ -101,12 +112,35 @@ impl StreamBuffer {
         Ok(())
     }
 
+    /// Grants direct mutable access to the buffer so a boundary-less producer
+    /// can build payload bytes in-place with zero intermediate copy.
+    /// Clamps validation so published length never exceeds `STREAM_CAPACITY`.
+    pub fn with_mut<R>(
+        &mut self,
+        handle: SignalHandle,
+        f: impl FnOnce(&mut [u8; STREAM_CAPACITY], &mut usize) -> R,
+    ) -> Result<R, StreamError> {
+        if !handle.capability.allows(Rights::WRITE) {
+            return Err(StreamError::Denied);
+        }
+        if self.generation == 0 || handle.generation != self.generation {
+            return Err(StreamError::Missing);
+        }
+        let mut next_len = self.len;
+        let result = f(&mut self.bytes, &mut next_len);
+        if next_len > STREAM_CAPACITY {
+            return Err(StreamError::OutOfRange);
+        }
+        self.len = next_len;
+        Ok(result)
+    }
+
     /// Reads the published bytes when the handle allows `READ` or `MAP`.
     pub fn read(&self, handle: SignalHandle) -> Result<&[u8], StreamError> {
         if !(handle.capability.allows(Rights::READ) || handle.capability.allows(Rights::MAP)) {
             return Err(StreamError::Denied);
         }
-        if handle.generation != self.generation {
+        if self.generation == 0 || handle.generation != self.generation {
             return Err(StreamError::Missing);
         }
         Ok(&self.bytes[..self.len])
@@ -160,5 +194,26 @@ mod tests {
         let next = SignalHandle::new(handle.capability, handle.slot, buffer.generation());
         buffer.write(next, b"fresh").unwrap();
         assert_eq!(buffer.read(next).unwrap(), b"fresh");
+    }
+
+    #[test]
+    fn retired_stream_slot_cannot_alias_after_max_generation() {
+        let mut buffer = StreamBuffer::with_generation(u64::MAX);
+        let stale = SignalHandle::new(
+            CapabilityHandle::new(0, 1, Rights::WRITE.union(Rights::READ).union(Rights::MAP)),
+            0,
+            u64::MAX,
+        );
+        buffer.write(stale, b"final").unwrap();
+        buffer.reclaim();
+        assert!(buffer.is_retired());
+        assert_eq!(buffer.generation(), 0);
+        assert_eq!(buffer.write(stale, b"again"), Err(StreamError::Missing));
+        let zero_handle = SignalHandle::new(stale.capability, 0, 0);
+        assert_eq!(
+            buffer.write(zero_handle, b"forged"),
+            Err(StreamError::Missing)
+        );
+        assert_eq!(buffer.read(zero_handle), Err(StreamError::Missing));
     }
 }

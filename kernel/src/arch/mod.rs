@@ -43,6 +43,23 @@ pub fn read_ticks() -> u64 {
     }
 }
 
+/// True when hardware interrupts are armed to wake `HLT` / `WFI` into alert stillness.
+/// Returns `false` on host (no hardware interrupt controller) or when IRQs are masked.
+pub fn wake_armed() -> bool {
+    #[cfg(all(target_arch = "x86_64", target_os = "uefi"))]
+    {
+        x86_64::wake_armed()
+    }
+    #[cfg(all(target_arch = "aarch64", target_os = "uefi"))]
+    {
+        aarch64::wake_armed()
+    }
+    #[cfg(not(target_os = "uefi"))]
+    {
+        false
+    }
+}
+
 /// Contained halt after a panic.
 pub fn halt() -> ! {
     #[cfg(all(target_arch = "x86_64", target_os = "uefi"))]

@@ -157,6 +157,11 @@ mod uefi_boot {
             fail_boot();
         }
         if seed_ok {
+            if arch::wake_armed() {
+                serial::writeln("stillness: irq wake armed");
+            } else {
+                serial::writeln("stillness: irq masked");
+            }
             serial::writeln("AIOS_CYCLE2_COMPLETE");
         }
         enter_stillness();

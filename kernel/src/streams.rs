@@ -2,7 +2,9 @@
 
 #![forbid(unsafe_code)]
 
-use aios_contracts::{EntityId, Rights, SignalHandle, StreamBuffer, StreamError, STREAM_SLOTS};
+use aios_contracts::{
+    EntityId, Rights, SignalHandle, StreamBuffer, StreamError, STREAM_CAPACITY, STREAM_SLOTS,
+};
 
 use crate::capability::CapabilityTable;
 
@@ -14,7 +16,7 @@ struct Grant {
     live: bool,
     holder: EntityId,
     cap_slot: u32,
-    cap_generation: u32,
+    cap_generation: u64,
     rights: Rights,
 }
 
@@ -49,13 +51,14 @@ impl StreamPool {
     }
 
     /// Allocates a stream and grants a handle to `owner`.
+    /// Skips permanently retired slots whose generation counter is exhausted.
     pub fn allocate(
         &mut self,
         caps: &mut CapabilityTable,
         owner: EntityId,
     ) -> Option<SignalHandle> {
         for slot in 0..STREAM_SLOTS {
-            if !self.live[slot] {
+            if !self.live[slot] && !self.buffers[slot].is_retired() {
                 let rights = Rights::READ.union(Rights::WRITE).union(Rights::MAP);
                 let capability = caps.grant(owner, rights)?;
                 self.live[slot] = true;
@@ -123,6 +126,18 @@ impl StreamPool {
         self.buffers[handle.slot as usize].write(handle, data)
     }
 
+    /// Writes bytes directly in-place through a checked handle (zero memcpy).
+    pub fn with_mut<R>(
+        &mut self,
+        caps: &CapabilityTable,
+        holder: EntityId,
+        handle: SignalHandle,
+        f: impl FnOnce(&mut [u8; STREAM_CAPACITY], &mut usize) -> R,
+    ) -> Result<R, StreamError> {
+        self.check(caps, holder, handle, Rights::WRITE)?;
+        self.buffers[handle.slot as usize].with_mut(handle, f)
+    }
+
     /// Reads bytes through a checked handle. The caller receives a view, not a copy
     /// of a ring payload.
     pub fn read(
@@ -170,7 +185,7 @@ impl StreamPool {
     }
 
     /// Drops every grant bound to a revoked capability slot.
-    pub fn drop_capability(&mut self, caps: &mut CapabilityTable, slot: u32, generation: u32) {
+    pub fn drop_capability(&mut self, caps: &mut CapabilityTable, slot: u32, generation: u64) {
         for stream in 0..STREAM_SLOTS {
             if !self.live[stream] {
                 continue;

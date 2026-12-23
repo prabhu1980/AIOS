@@ -21,13 +21,14 @@ pub fn serial_write(text: &str) {
     }
 }
 
-/// Reads the timestamp counter.
+/// Reads a serialized monotonic timestamp counter (`LFENCE; RDTSC`).
 pub fn read_ticks() -> u64 {
     let lo: u32;
     let hi: u32;
-    // SAFETY: RDTSC is available in QEMU long mode and has no memory effect.
+    // SAFETY: LFENCE + RDTSC are available in x86_64 long mode and have no memory side effect.
     unsafe {
         asm!(
+            "lfence",
             "rdtsc",
             out("eax") lo,
             out("edx") hi,
@@ -35,6 +36,21 @@ pub fn read_ticks() -> u64 {
         );
     }
     ((hi as u64) << 32) | (lo as u64)
+}
+
+/// True when maskable hardware interrupts (`RFLAGS.IF`) can wake `HLT`.
+pub fn wake_armed() -> bool {
+    let rflags: u64;
+    // SAFETY: Reading RFLAGS onto the stack and popping into a register has no side effect.
+    unsafe {
+        asm!(
+            "pushfq",
+            "pop {}",
+            out(reg) rflags,
+            options(nomem, preserves_flags)
+        );
+    }
+    rflags & (1 << 9) != 0
 }
 
 fn serial_init() {
@@ -51,16 +67,30 @@ fn serial_init() {
     SERIAL_READY.store(true, Ordering::Relaxed);
 }
 
+const UART_TX_SPIN_LIMIT: u32 = 100_000;
+
 fn write_byte(byte: u8) {
     // SAFETY: COM1 line-status and data ports belong to the kernel console.
     unsafe {
-        while inb(COM1 + 5) & 0x20 == 0 {}
+        let mut remaining = UART_TX_SPIN_LIMIT;
+        while inb(COM1 + 5) & 0x20 == 0 {
+            if remaining == 0 {
+                return;
+            }
+            remaining -= 1;
+            core::hint::spin_loop();
+        }
         outb(COM1, byte);
     }
 }
 
 /// Contained halt used by the panic path after boot services.
+/// Masks interrupts first so stray events cannot re-enter panicked state.
 pub fn halt() -> ! {
+    // SAFETY: CLI prevents re-entry into corrupted state before final HLT stillness.
+    unsafe {
+        asm!("cli", options(nomem, nostack));
+    }
     loop {
         // SAFETY: HLT is the x86_64 stillness instruction.
         unsafe {
