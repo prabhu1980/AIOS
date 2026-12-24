@@ -9,6 +9,7 @@
 
 pub mod console;
 pub mod continuity;
+pub mod device_registry;
 pub mod handoff;
 pub mod kernel_api;
 pub mod manas_loop;

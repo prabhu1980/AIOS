@@ -85,7 +85,7 @@ class Probe:
     def start(self):
         deadline = time.monotonic() + (60 if self.args.arch == "aarch64" else 40)
         protected = set()
-        contexts = False
+        contexts = port = False
         proof = False
         exited = handoff = armed = grounded = calibrated = False
         while time.monotonic() < deadline:
@@ -130,7 +130,11 @@ class Probe:
                 check(grounded and match and int(match[1]) >= 11 and int(match[2]) > 0,
                       f"invalid calibration: {line}")
                 calibrated = True
+            elif line.startswith("PORT "):
+                check(contexts and not port and line == "PORT serial backend=emulated generation=1 rx=16 tx=768 dma=off", line)
+                port = True
             elif line.startswith("AIOS_37_READY"):
+                check(port, "missing scoped serial endpoint")
                 match = READY.fullmatch(line)
                 check(calibrated and match, f"invalid readiness or missing calibration: {line}")
                 build, boot, tick, mode = match.groups()

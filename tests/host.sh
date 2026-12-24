@@ -14,10 +14,11 @@ report="$(mktemp)"
 trap 'rm -f "$report"' EXIT
 unit contracts -p aios-contracts --lib
 unit L1 -p aios-kernel --lib
-unit L2 -p aios-vijnanamaya --lib -- pramana:: viveka:: pratibha:: bija:: niscaya:: execution::
+unit L2 -p aios-vijnanamaya --lib -- pramana:: viveka:: pratibha:: bija:: niscaya:: execution:: console_grant::
 unit L3 -p aios-manomaya --lib -- --skip full_l1_l2_l3_union
+unit L4 -p aios-pranamaya --lib
 unit pairs -p aios-runtime --test layer_pairs
-echo "=== L1 + L2 + L3 and full regression ==="
+echo "=== L1 + L2 + L3 + L4 and full regression ==="
 cargo test --workspace --exclude aios-boot --offline --frozen
 echo "=== All 3.5R regressions must run in the normal suite ==="
 if git grep -En '#\[ignore([^a-z_]|$)' -- '*/src/*.rs' '*/tests/*.rs'; then

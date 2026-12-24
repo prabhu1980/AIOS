@@ -20,6 +20,8 @@ def deps(crate):
 kernel = deps('kernel')
 vijnanamaya = deps('vijnanamaya')
 manomaya = deps('manomaya')
+if deps('pranamaya') != {'aios-contracts'}:
+    sys.exit('L4 may only depend on contracts')
 contracts = deps('contracts')
 if kernel != {'aios-contracts'}:
     print(f'kernel production deps must be only aios-contracts, got {kernel}', file=sys.stderr)
@@ -46,6 +48,7 @@ forbid_crate() {
 forbid_crate contracts
 forbid_crate vijnanamaya
 forbid_crate manomaya
+forbid_crate pranamaya
 forbid_crate runtime
 
 for module in core.rs capability.rs streams.rs caller.rs serial.rs time.rs vitality.rs vital_api.rs watchdog.rs samples.rs frames.rs; do

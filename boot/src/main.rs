@@ -408,6 +408,11 @@ mod uefi_boot {
             kala.sample() - start_tick,
             time::ticks().wrapping_sub(start_counter)
         );
+        let Ok(mut device) = service.bind_console() else {
+            serial::writeln("baremetal failed: serial grant");
+            fail_boot()
+        };
+        serial::writeln("PORT serial backend=emulated generation=1 rx=16 tx=768 dma=off");
         let mut observed = kala.sample();
         if service.bind_timer(observed).is_err() {
             fail_boot()
@@ -425,7 +430,7 @@ mod uefi_boot {
                 continue;
             }
             observed = now;
-            if let Err(reason) = service.pulse(kernel, now, serial::try_read_byte, &mut console) {
+            if let Err(reason) = service.pulse_console(kernel, now, &mut device) {
                 let _ = writeln!(console, "baremetal failed: foreground {:?}", reason);
                 fail_boot();
             }

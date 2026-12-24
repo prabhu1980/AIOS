@@ -47,6 +47,7 @@ pub enum Error {
     Correlation,
     Recovery,
     Output,
+    Device,
 }
 
 impl From<core::fmt::Error> for Error {
@@ -584,6 +585,36 @@ impl Service {
             _ => return Err(Error::Recovery),
         }
         Ok(())
+    }
+
+    pub fn bind_console(&mut self) -> Result<crate::device_registry::Console, Error> {
+        let (client, _) = self.b.caller(CLIENT).ok_or(Error::Admission)?;
+        crate::device_registry::Console::start(&mut self.b, client).map_err(|_| Error::Device)
+    }
+
+    /// A single bounded grant in each direction. The transport has no
+    /// entitlement to poll another endpoint or retain a page between calls.
+    pub fn pulse_console(
+        &mut self,
+        k: &mut Kernel,
+        now: u64,
+        port: &mut crate::device_registry::Console,
+    ) -> Result<(), Error> {
+        if now <= self.tick {
+            return Err(Error::Time);
+        }
+        let mut input = [0; aios_vijnanamaya::console_grant::RX_MAX];
+        let len = port
+            .read(&self.b, k, now, &mut input)
+            .map_err(|_| Error::Device)?;
+        let mut data = input[..len].iter().copied();
+        let mut out = crate::device_registry::ResponseBuffer::new();
+        self.pulse(k, now, || data.next(), &mut out)?;
+        if data.next().is_some() {
+            return Err(Error::Transport);
+        }
+        port.write(&self.b, k, now, out.bytes())
+            .map_err(|_| Error::Output)
     }
 
     /// Begin at the post-handoff boundary. Only IRQ-backed service may use

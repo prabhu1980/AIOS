@@ -5,6 +5,7 @@ members = [
     "kernel",
     "vijnanamaya",
     "manomaya",
+    "pranamaya",
     "runtime",
     "boot",
 ]

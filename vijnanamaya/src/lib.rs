@@ -14,6 +14,7 @@
 
 pub mod bija;
 pub mod buddhi;
+pub mod console_grant;
 pub mod execution;
 pub mod ids;
 pub mod kala;
