@@ -57,85 +57,8 @@ impl From<core::fmt::Error> for Error {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Command {
-    Request(u8, u32),
-    Stop,
-    Cancel,
-    Resume,
-    Status,
-    Reject,
-    #[cfg(any(test, feature = "diagnostics"))]
-    Stall(bool),
-}
-
-#[derive(Default)]
-struct Console {
-    data: [u8; 9],
-    len: usize,
-    discard: bool,
-    after_stop: bool,
-    started: u64,
-    generation: u32,
-}
-
-impl Console {
-    fn push(&mut self, byte: u8, now: u64, generation: u32) -> Option<Command> {
-        if byte == b'!' {
-            self.len = 0;
-            self.discard = false;
-            self.after_stop = true;
-            return Some(Command::Stop);
-        }
-        if self.after_stop {
-            self.after_stop = !matches!(byte, b'\n' | b'\r');
-            return None;
-        }
-        if self.len == 0 {
-            self.started = now;
-            self.generation = generation;
-        } else if now.saturating_sub(self.started) > aios_manomaya::MAX_SMRTI_AGE_TICKS
-            || self.generation != generation
-        {
-            self.discard = true;
-        }
-        if byte != b'\n' && byte != b'\r' {
-            if self.len == self.data.len() {
-                self.discard = true;
-            } else {
-                self.data[self.len] = byte;
-                self.len += 1;
-            }
-            return None;
-        }
-        let frame = &self.data[..self.len];
-        self.len = 0;
-        if core::mem::take(&mut self.discard) {
-            return Some(Command::Reject);
-        }
-        Some(match frame {
-            b"" => return None,
-            b"?" => Command::Status,
-            b"C" => Command::Cancel,
-            b"R" => Command::Resume,
-            #[cfg(any(test, feature = "diagnostics"))]
-            b"F" | b"X" => Command::Stall(frame == b"X"),
-            [lane, digits @ ..]
-                if (matches!(lane, b'Q' | b'P' | b'B')
-                    || cfg!(any(test, feature = "diagnostics"))
-                        && matches!(lane, b'F' | b'X' | b'T'))
-                    && digits.len() == 8
-                    && digits.iter().all(u8::is_ascii_hexdigit) =>
-            {
-                let n = digits
-                    .iter()
-                    .fold(0, |n, b| (n << 4) | (*b as char).to_digit(16).unwrap_or(0));
-                Command::Request(*lane, n)
-            }
-            _ => Command::Reject,
-        })
-    }
-}
+mod framing;
+use framing::{Command, Console};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Health {
