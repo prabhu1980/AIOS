@@ -11,6 +11,7 @@
 pub mod boot_slot;
 pub mod cadence;
 pub mod capability;
+pub mod device;
 pub mod entity;
 pub mod fixed;
 pub mod flow;

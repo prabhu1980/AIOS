@@ -414,6 +414,38 @@ impl SmrtiStore {
         cleared
     }
 
+    /// Explicit effects are scoped to one target incarnation. Lifecycle cleanup
+    /// below is intentionally broader and runs only on full retirement.
+    pub(crate) fn purge_scoped(
+        &mut self,
+        entity: EntityId,
+        generation: u64,
+        include_service: bool,
+    ) -> usize {
+        fn clear<const N: usize>(
+            table: &mut [Option<Slot<N>>],
+            entity: EntityId,
+            generation: u64,
+        ) -> usize {
+            let mut count = 0;
+            for entry in table {
+                if let Some(slot) = entry {
+                    if slot.meta.entity == entity && slot.meta.generation == generation {
+                        slot.scrub();
+                        *entry = None;
+                        count += 1;
+                    }
+                }
+            }
+            count
+        }
+        let mut count = clear(&mut self.scratch, entity, generation);
+        if include_service {
+            count += clear(&mut self.service_state, entity, generation);
+        }
+        count
+    }
+
     /// Zero-scrubs all `ephemeral-scratch` and `service-state` owned by `entity`
     /// (called on `Vairāgya` quarantine / entity exit). Leaves `user-durable` intact.
     pub fn purge_entity(&mut self, entity: EntityId) {

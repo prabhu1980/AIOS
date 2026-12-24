@@ -106,9 +106,11 @@ pub const fn build_request(
     risk_override: Option<RiskLevel>,
     cost: u32,
 ) -> DiscernmentRequest {
+    // An override may raise the risk, never downgrade the operation.
+    let baseline = default_risk(effector);
     let risk = match risk_override {
-        Some(r) => r,
-        None => default_risk(effector),
+        Some(r) if (r as u8) > baseline as u8 => r,
+        _ => baseline,
     };
     DiscernmentRequest {
         entity,

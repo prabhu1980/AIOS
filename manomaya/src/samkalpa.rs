@@ -67,8 +67,10 @@ impl IntentProposal {
 }
 
 /// Sealed token proving L2 `Vijñānamaya` approved (or read-only constrained) an intent.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Deliberately non-Clone. Only a token bound by ManasEngine can issue an effect.
+#[derive(Debug, PartialEq, Eq)]
 pub struct ApprovedIntent {
+    pub(crate) grant: Option<crate::approval::Grant>,
     proposal: IntentProposal,
     verdict: DiscernmentVerdict,
     evidence: Option<crate::Percept>,
@@ -93,6 +95,11 @@ impl ApprovedIntent {
             })
     }
 
+    /// Live scope when this is an executable decision, absent for deliberation only.
+    pub fn scope(&self) -> Option<&crate::EffectScope> {
+        self.grant.as_ref().map(|g| &g.scope)
+    }
+
     /// Approved proposal payload.
     pub const fn proposal(&self) -> &IntentProposal {
         &self.proposal
@@ -110,7 +117,7 @@ impl ApprovedIntent {
 }
 
 /// Outcome of submitting an [`IntentProposal`] to L2 [`DiscernmentGate`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum SamkalpaOutcome {
     /// Sealed token minted; effector may proceed via L2/L4.
     Cleared(ApprovedIntent),
@@ -124,7 +131,7 @@ pub enum SamkalpaOutcome {
 /// before even asking L2; epistemic coherence is enforced via [`coherent_source`];
 /// only `Approve` or `Constrain` can mint [`ApprovedIntent`].
 pub fn submit_to_gate<G: DiscernmentGate>(gate: &G, proposal: IntentProposal) -> SamkalpaOutcome {
-    if matches!(proposal.vritti, Vritti::Viparyaya | Vritti::Nidra) {
+    if proposal.cost == 0 || matches!(proposal.vritti, Vritti::Viparyaya | Vritti::Nidra) {
         return SamkalpaOutcome::Vetoed;
     }
     let request = proposal.as_request();
@@ -143,6 +150,7 @@ pub fn submit_to_gate<G: DiscernmentGate>(gate: &G, proposal: IntentProposal) ->
     match verdict {
         DiscernmentVerdict::Approve | DiscernmentVerdict::Constrain => {
             SamkalpaOutcome::Cleared(ApprovedIntent {
+                grant: None,
                 evidence: None,
                 proposal: IntentProposal {
                     source: request.source,

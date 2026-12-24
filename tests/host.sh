@@ -14,7 +14,7 @@ report="$(mktemp)"
 trap 'rm -f "$report"' EXIT
 unit contracts -p aios-contracts --lib
 unit L1 -p aios-kernel --lib
-unit L2 -p aios-vijnanamaya --lib -- pramana:: viveka:: pratibha:: bija:: niscaya::
+unit L2 -p aios-vijnanamaya --lib -- pramana:: viveka:: pratibha:: bija:: niscaya:: execution::
 unit L3 -p aios-manomaya --lib -- --skip full_l1_l2_l3_union
 unit pairs -p aios-runtime --test layer_pairs
 echo "=== L1 + L2 + L3 and full regression ==="

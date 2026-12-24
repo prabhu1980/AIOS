@@ -6,6 +6,9 @@ license.workspace = true
 authors.workspace = true
 description = "Vijñānamaya L2 intuition & discernment sheath (Buddhi) over pure Ojas energy"
 
+[features]
+simulation = []
+
 [lib]
 name = "aios_vijnanamaya"
 path = "src/lib.rs"

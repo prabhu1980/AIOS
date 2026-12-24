@@ -2,6 +2,7 @@
 
 use core::num::NonZeroU32;
 
+use aios_contracts::device::{Backend, DeviceError, DeviceKind, EndpointRef};
 use aios_contracts::{
     BootSlot, CadenceBand, CapabilityHandle, DiscernmentGate, DiscernmentRequest,
     DiscernmentVerdict, EntityId, EpistemicSource, IpcMessage, IpcOp, LadderOutcome, RecoveryRung,
@@ -14,7 +15,9 @@ use crate::kernel_api::VitalKernel;
 use crate::niscaya::{DiscernedEntity, FaultKind, Niscaya};
 use crate::pramana::{Pramana, PramanaError, DEFAULT_ENERGY, HEARTBEAT_TIMEOUT, MAX_ADMITTED};
 use crate::pratibha::{BodhaAlert, IrritantKind, Pratibha, TransitionTag, VishrantiCue};
-use crate::pratyaksha::{circulate, DriverKind, IsolatedDriver};
+use crate::pratyaksha::circulate;
+#[cfg(any(test, feature = "simulation"))]
+use crate::pratyaksha::{DriverKind, IsolatedDriver};
 use crate::vairagya::{SlotSnapshot, Vairagya};
 use crate::viveka::{DispatchDecision, Rotation, Viveka, VivekaError, Work};
 
@@ -71,6 +74,16 @@ pub struct SpandaReport {
 /// Ekādaśa housekeeping cadence re-exported from [`crate::vairagya`].
 pub use crate::vairagya::CYCLE_CADENCE;
 
+fn endpoint_slot(kind: DeviceKind) -> (usize, EntityId) {
+    match kind {
+        DeviceKind::Serial => (0, ids::SERIAL),
+        DeviceKind::Block => (1, ids::BLOCK),
+        DeviceKind::Clock => (2, ids::CLOCK),
+        DeviceKind::Entropy => (3, ids::ENTROPY),
+        DeviceKind::Virtio => (4, ids::VIRTIO),
+    }
+}
+
 /// Stateful vital engine.
 pub struct BuddhiEngine<C: Copy, A: Copy> {
     authority: A,
@@ -81,8 +94,9 @@ pub struct BuddhiEngine<C: Copy, A: Copy> {
     pratibha: Pratibha,
     registry: [Option<Bound<C>>; MAX_ADMITTED],
     pending_containment: [Option<EntityId>; MAX_ADMITTED],
-    serial: IsolatedDriver,
-    virtio: IsolatedDriver,
+    // L2 keeps references and retirement epochs only. The runtime owns ports.
+    endpoints: [Option<EndpointRef>; 5],
+    retired: [u64; 5],
     sample: DiscernedEntity,
     fallback: DiscernedEntity,
     ticks_run: u32,
@@ -100,12 +114,47 @@ impl<C: Copy, A: Copy> BuddhiEngine<C, A> {
             pratibha: Pratibha::new(),
             registry: [None; MAX_ADMITTED],
             pending_containment: [None; MAX_ADMITTED],
-            serial: IsolatedDriver::new(DriverKind::Serial),
-            virtio: IsolatedDriver::new(DriverKind::Virtio),
+            endpoints: [None; 5],
+            retired: [0; 5],
             sample: DiscernedEntity::new(EntityId::SAMPLE),
             fallback: DiscernedEntity::new(ids::FALLBACK),
             ticks_run: 0,
         }
+    }
+
+    /// Mirror the runtime's endpoint identity without taking ownership of I/O.
+    pub fn bind_endpoint(&mut self, endpoint: EndpointRef) -> Result<(), DeviceError> {
+        let (slot, id) = endpoint_slot(endpoint.kind);
+        if endpoint.id != id {
+            return Err(DeviceError::Invalid);
+        }
+        if endpoint.backend == Backend::Simulation && !cfg!(any(test, feature = "simulation")) {
+            return Err(DeviceError::Unavailable);
+        }
+        if endpoint.generation <= self.retired[slot]
+            || self.endpoints[slot]
+                .is_some_and(|old| old != endpoint && old.generation >= endpoint.generation)
+        {
+            return Err(DeviceError::Stale);
+        }
+        self.endpoints[slot] = Some(endpoint);
+        Ok(())
+    }
+
+    /// Snapshot only. The issuing port must still revalidate the current live grant.
+    pub fn endpoint(&self, kind: DeviceKind) -> Option<EndpointRef> {
+        self.endpoints[endpoint_slot(kind).0]
+    }
+
+    /// Retire only the named incarnation, ignoring delayed removal of a replaced port.
+    pub fn unbind_endpoint(&mut self, endpoint: EndpointRef) -> bool {
+        let slot = endpoint_slot(endpoint.kind).0;
+        if self.endpoints[slot] != Some(endpoint) {
+            return false;
+        }
+        self.endpoints[slot] = None;
+        self.retired[slot] = endpoint.generation;
+        true
     }
 
     /// Read-only view of the five Pratibhās.
@@ -781,6 +830,15 @@ impl<C: Copy, A: Copy> BuddhiEngine<C, A> {
     }
 
     fn forget(&mut self, entity: EntityId) {
+        if let Some(endpoint) = self
+            .endpoints
+            .iter()
+            .flatten()
+            .find(|e| e.id == entity)
+            .copied()
+        {
+            self.unbind_endpoint(endpoint);
+        }
         self.viveka.purge(entity);
         self.pratibha.forget_entity(entity);
         self.niscaya.clear_backoff(entity);
@@ -1078,10 +1136,41 @@ fn prove_pratyaksha<
     engine: &mut BuddhiEngine<C, A>,
     kernel: &mut K,
 ) -> bool {
-    if engine.serial.serial_write(b"serial-ok").is_err()
-        || engine.virtio.virtio_submit(b"virtio-ok").is_err()
+    #[cfg(any(test, feature = "simulation"))]
     {
-        return fail(console, "vijnanamaya failed: driver io");
+        use aios_contracts::device::{submit_authorized, DeviceOp, DevicePortV1, DeviceRequest};
+        for kind in [DriverKind::Serial, DriverKind::Virtio] {
+            let mut port = IsolatedDriver::new(kind);
+            let endpoint = port.endpoint();
+            let request = DeviceRequest {
+                endpoint,
+                subject: EntityId::CORE,
+                subject_generation: 1,
+                intent_id: 1,
+                request_id: endpoint.id.0,
+                attempt: 1,
+                operation: DeviceOp::Write,
+                len: 9,
+                cost: 1,
+                deadline: 2,
+            };
+            let mut bytes = *b"driver-ok";
+            if engine.bind_endpoint(endpoint).is_err()
+                || submit_authorized(&mut port, &request, &mut bytes, 1, b"driver-ok").is_err()
+            {
+                return fail(console, "vijnanamaya failed: driver io");
+            }
+            port.quarantine();
+            let late = DeviceRequest {
+                request_id: request.request_id + 10,
+                ..request
+            };
+            if submit_authorized(&mut port, &late, &mut bytes, 1, b"driver-ok").is_ok()
+                || !engine.unbind_endpoint(endpoint)
+            {
+                return fail(console, "vijnanamaya failed: quarantined driver served");
+            }
+        }
     }
     if engine.admit(kernel, ids::VIRTIO, DEFAULT_ENERGY).is_err()
         || engine
@@ -1120,10 +1209,6 @@ fn prove_pratyaksha<
         .is_err()
     {
         return fail(console, "vijnanamaya failed: destructive readmit");
-    }
-    engine.virtio.quarantine();
-    if engine.virtio.virtio_submit(b"late").is_ok() {
-        return fail(console, "vijnanamaya failed: quarantined driver served");
     }
     true
 }
@@ -1364,7 +1449,65 @@ mod tests {
     }
 
     #[test]
+    fn device_refs_preserve_reserved_identity_and_retire_by_generation() {
+        use aios_contracts::device::{Backend, DeviceError, DeviceKind, EndpointRef};
+        let mut b = BuddhiEngine::<(), ()>::new(());
+        for (i, kind) in [
+            DeviceKind::Serial,
+            DeviceKind::Block,
+            DeviceKind::Clock,
+            DeviceKind::Entropy,
+            DeviceKind::Virtio,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let ep = EndpointRef {
+                kind,
+                id: EntityId(5 + i as u64),
+                generation: 1,
+                backend: Backend::Emulated,
+            };
+            assert_eq!(b.endpoint(kind), None);
+            assert_eq!(
+                b.bind_endpoint(EndpointRef {
+                    id: EntityId::CORE,
+                    ..ep
+                }),
+                Err(DeviceError::Invalid)
+            );
+            assert_eq!(
+                b.bind_endpoint(EndpointRef {
+                    generation: 0,
+                    ..ep
+                }),
+                Err(DeviceError::Stale)
+            );
+            b.bind_endpoint(ep).unwrap();
+            b.bind_endpoint(ep).unwrap();
+            assert_eq!(
+                b.bind_endpoint(EndpointRef {
+                    backend: Backend::Physical,
+                    ..ep
+                }),
+                Err(DeviceError::Stale)
+            );
+            let new = EndpointRef {
+                generation: 2,
+                backend: Backend::Physical,
+                ..ep
+            };
+            b.bind_endpoint(new).unwrap();
+            assert!(!b.unbind_endpoint(ep));
+            assert_eq!(b.endpoint(kind), Some(new));
+            assert!(b.unbind_endpoint(new));
+            assert_eq!(b.bind_endpoint(new), Err(DeviceError::Stale));
+            assert_eq!(b.bind_endpoint(ep), Err(DeviceError::Stale));
+            assert_eq!(b.endpoint(kind), None);
+        }
+    }
 
+    #[test]
     fn regression_35r_eight_credits_allow_progress_after_epoch_renewal() {
         use crate::pramana::PramanaError;
         use crate::pratibha::VISHRANTI_STRETCH_CADENCE;

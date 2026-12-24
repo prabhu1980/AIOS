@@ -5,12 +5,13 @@
 use core::num::NonZeroU32;
 
 use aios_contracts::{
-    CadenceBand, CapabilityHandle, EffectorKind, EntityId, EpistemicSource, FlowMeta, IpcMessage,
-    IpcOp, RiskLevel, SensoryChannel, SensoryEvent, Signal, SignalKind, Vritti,
+    CadenceBand, CapabilityHandle, DiscernmentGate, DiscernmentVerdict, EffectorKind, EntityId,
+    EpistemicSource, FlowMeta, IpcMessage, IpcOp, Rights, RiskLevel, SensoryChannel, SensoryEvent,
+    Signal, SignalKind, Vritti,
 };
 use aios_manomaya::{
-    ApprovedIntent, EffectError, EffectOutcome, InMemoryJournal, IntentProposal, KarmendriyaPort,
-    ManasEngine, MemoryError, SamkalpaOutcome, SmrtiStore,
+    ApprovedIntent, EffectError, EffectOutcome, EffectScope, InMemoryJournal, IntentProposal,
+    KarmendriyaPort, ManasEngine, MemoryError, SamkalpaOutcome, SmrtiStore,
 };
 use aios_vijnanamaya::kala::StepClock;
 use aios_vijnanamaya::viveka::Work;
@@ -22,6 +23,20 @@ use crate::seed::SeedKernel;
 const M_CORE: EntityId = EntityId(710);
 const M_PEER: EntityId = EntityId(711);
 const M_CHILD: EntityId = EntityId(712);
+
+fn scope(
+    subject_generation: u64,
+    target: EntityId,
+    target_generation: u64,
+    tick: u64,
+) -> EffectScope {
+    EffectScope {
+        subject_generation,
+        target,
+        target_generation,
+        expires_at: tick.saturating_add(aios_manomaya::MAX_SMRTI_AGE_TICKS + 1),
+    }
+}
 
 /// Completion is a transport observation. Only a verified, still-live delivery
 /// can be reconciled with its original intent.
@@ -64,10 +79,17 @@ impl Delivery {
         }
     }
 
-    fn approve(&mut self, token: ApprovedIntent) -> Result<(), EffectError> {
+    fn approve(&mut self, token: &ApprovedIntent) -> Result<(), EffectError> {
         if self.phase != Phase::Requested
             || token.is_constrained()
             || *token.proposal() != self.request
+            || token.scope()
+                != Some(&scope(
+                    self.endpoints.0.generation,
+                    self.peer,
+                    self.endpoints.1.generation,
+                    self.start,
+                ))
             || self.request.effector != EffectorKind::Vak
         {
             self.phase = Phase::Failed;
@@ -176,6 +198,44 @@ impl<K: SeedKernel> BuddhiPort<'_, K> {
 }
 
 impl<K: SeedKernel> KarmendriyaPort for BuddhiPort<'_, K> {
+    fn recheck(&self, p: &IntentProposal, s: &EffectScope) -> DiscernmentVerdict {
+        let Some((subject, cap)) = self.buddhi.caller(p.entity) else {
+            return DiscernmentVerdict::Veto;
+        };
+        if p.entity != M_CORE
+            || cap != self.cap_core
+            || p.cost != 1
+            || self.clock.now() >= s.expires_at
+            || !self.is_live(p.entity)
+            || cap.generation != s.subject_generation
+            || !self.kernel.check_capability(subject, cap, Rights::SEND)
+        {
+            return DiscernmentVerdict::Veto;
+        }
+        let target_ok = match p.effector {
+            EffectorKind::Vak => {
+                s.target == self.peer
+                    && self.is_live(self.peer)
+                    && self.buddhi.caller(self.peer).is_some_and(|(peer, cap)| {
+                        cap.generation == s.target_generation
+                            && self.kernel.check_capability(peer, cap, Rights::RECV)
+                    })
+            }
+            // The fixture reserves one new child during its entire lifetime.
+            EffectorKind::Upastha => {
+                s.target == M_CHILD
+                    && s.target_generation == 1
+                    && self.spawned.is_none()
+                    && !self.kernel.is_admitted(M_CHILD)
+            }
+            _ => s.target == M_CORE && s.target_generation == cap.generation,
+        };
+        if !target_ok {
+            return DiscernmentVerdict::Veto;
+        }
+        self.buddhi.discern(&p.as_request())
+    }
+
     fn speak(
         &mut self,
         entity: EntityId,
@@ -392,13 +452,18 @@ fn run_inner<P: Platform, K: SeedKernel>(
         return fail(platform, "manomaya failed: tvak peer");
     };
     let mut delivery = Delivery::requested(vak_prop, M_PEER, (cap_core, cap_peer), human.tick);
-    let SamkalpaOutcome::Cleared(vak_approved) =
-        manas.propose_from(buddhi, &percept, generation, clock.now(), vak_prop)
-    else {
+    let SamkalpaOutcome::Cleared(vak_approved) = manas.propose_scoped_from(
+        buddhi,
+        &percept,
+        clock.now(),
+        vak_prop,
+        scope(generation, M_PEER, cap_peer.generation, human.tick),
+        &[],
+    ) else {
         return fail(platform, "manomaya failed: tvak discern");
     };
 
-    if delivery.approve(vak_approved).is_err() {
+    if delivery.approve(&vak_approved).is_err() {
         return fail(platform, "manomaya failed: tvak approval");
     }
     let mut port = BuddhiPort {
@@ -431,7 +496,14 @@ fn run_inner<P: Platform, K: SeedKernel>(
         trace_id: 12,
         word: 0,
     };
-    if manas.propose_and_discern(port.buddhi, vikalpa_prop) != SamkalpaOutcome::Deferred {
+    if manas.propose_scoped(
+        port.buddhi,
+        port.clock.now(),
+        vikalpa_prop,
+        scope(generation, M_CORE, generation, port.clock.now()),
+        &[],
+    ) != SamkalpaOutcome::Deferred
+    {
         return fail(platform, "manomaya failed: vikalpa unblocked");
     }
     platform.writeln("manomaya: vikalpa deferred");
@@ -448,15 +520,20 @@ fn run_inner<P: Platform, K: SeedKernel>(
         trace_id: 13,
         word: 0,
     };
-    let SamkalpaOutcome::Cleared(pani_approved) = manas.propose_and_discern(port.buddhi, pani_prop)
-    else {
+    let SamkalpaOutcome::Cleared(pani_approved) = manas.propose_scoped(
+        port.buddhi,
+        port.clock.now(),
+        pani_prop,
+        scope(generation, M_CORE, generation, port.clock.now()),
+        b"user-durable:cycle3",
+    ) else {
         return fail(platform, "manomaya failed: pani discern");
     };
     let tick_now = port.clock.now();
     if manas.execute_approved(
         pani_approved,
         &mut port,
-        1,
+        generation,
         tick_now,
         b"user-durable:cycle3",
         Some(&mut journal),
@@ -487,11 +564,16 @@ fn run_inner<P: Platform, K: SeedKernel>(
         trace_id: 14,
         word: 0,
     };
-    let SamkalpaOutcome::Cleared(pada_approved) = manas.propose_and_discern(port.buddhi, pada_prop)
-    else {
+    let SamkalpaOutcome::Cleared(pada_approved) = manas.propose_scoped(
+        port.buddhi,
+        tick_now,
+        pada_prop,
+        scope(generation, M_CORE, generation, tick_now),
+        &[],
+    ) else {
         return fail(platform, "manomaya failed: pada discern");
     };
-    if manas.execute_approved(pada_approved, &mut port, 1, tick_now, b"", None)
+    if manas.execute_approved(pada_approved, &mut port, generation, tick_now, b"", None)
         != Ok(EffectOutcome::Routed)
         || !port.last_routed
     {
@@ -500,6 +582,7 @@ fn run_inner<P: Platform, K: SeedKernel>(
 
     // Begin next Manas pulse (bounded Rajas allows MAX_STEPS_PER_PULSE = 4 per pulse).
     let _ = manas.step(false, false);
+    let tick_now = port.clock.now();
     let upastha_prop = IntentProposal {
         entity: M_CORE,
         effector: EffectorKind::Upastha,
@@ -511,12 +594,16 @@ fn run_inner<P: Platform, K: SeedKernel>(
         trace_id: 15,
         word: M_CHILD.0,
     };
-    let SamkalpaOutcome::Cleared(upastha_approved) =
-        manas.propose_and_discern(port.buddhi, upastha_prop)
-    else {
+    let SamkalpaOutcome::Cleared(upastha_approved) = manas.propose_scoped(
+        port.buddhi,
+        tick_now,
+        upastha_prop,
+        scope(generation, M_CHILD, 1, tick_now),
+        &[],
+    ) else {
         return fail(platform, "manomaya failed: upastha discern");
     };
-    if manas.execute_approved(upastha_approved, &mut port, 1, tick_now, b"", None)
+    if manas.execute_approved(upastha_approved, &mut port, generation, tick_now, b"", None)
         != Ok(EffectOutcome::Spawned(M_CHILD))
     {
         return fail(platform, "manomaya failed: upastha spawn");
@@ -595,7 +682,7 @@ fn run_inner<P: Platform, K: SeedKernel>(
     }
     if manas
         .memory_mut()
-        .write_scratch(98, M_CORE, 1, now, Vritti::Vikalpa, b"payu:tmp")
+        .write_scratch(98, M_CORE, generation, now, Vritti::Vikalpa, b"payu:tmp")
         .is_err()
     {
         return fail(platform, "manomaya failed: payu seed");
@@ -612,11 +699,16 @@ fn run_inner<P: Platform, K: SeedKernel>(
         trace_id: 19,
         word: 0,
     };
-    let SamkalpaOutcome::Cleared(payu_approved) = manas.propose_and_discern(port.buddhi, payu_prop)
-    else {
+    let SamkalpaOutcome::Cleared(payu_approved) = manas.propose_scoped(
+        port.buddhi,
+        now,
+        payu_prop,
+        scope(generation, M_CORE, generation, now),
+        &[],
+    ) else {
         return fail(platform, "manomaya failed: payu discern");
     };
-    if manas.execute_approved(payu_approved, &mut port, 1, now, b"", None)
+    if manas.execute_approved(payu_approved, &mut port, generation, now, b"", None)
         != Ok(EffectOutcome::Purged(1))
         || manas.memory().counts().3 != 0
     {
@@ -681,6 +773,71 @@ mod tests {
     }
 
     #[test]
+    fn issued_write_rechecks_live_l1_binding_and_l2_budget_before_journaling() {
+        for revoke in [true, false] {
+            with_port(|port| {
+                let mut manas = ManasEngine::new();
+                let mut journal = InMemoryJournal::<1>::new();
+                let now = port.clock.now();
+                let generation = port.cap_core.generation;
+                let proposal = IntentProposal {
+                    entity: M_CORE,
+                    effector: EffectorKind::Pani,
+                    band: CadenceBand::Vital,
+                    vritti: Vritti::Pramana,
+                    source: EpistemicSource::Pratyaksha,
+                    risk_override: None,
+                    cost: 1,
+                    trace_id: 17,
+                    word: 0,
+                };
+                let SamkalpaOutcome::Cleared(token) = manas.propose_scoped(
+                    port.buddhi,
+                    now,
+                    proposal,
+                    scope(generation, M_CORE, generation, now),
+                    b"state",
+                ) else {
+                    panic!("initial grant")
+                };
+                let expected = if revoke {
+                    assert!(port.kernel.revoke_entity(port.buddhi.authority(), M_CORE));
+                    EffectError::Vetoed
+                } else {
+                    let drain = IpcMessage {
+                        capability: port.cap_core,
+                        from: M_CORE,
+                        to: M_PEER,
+                        op: IpcOp::Ping,
+                        flow: FlowMeta::new(CadenceBand::Vital, 87, M_CORE),
+                        stream: None,
+                        word: 0,
+                    };
+                    let credits = port.buddhi.credits(M_CORE);
+                    port.buddhi
+                        .spanda_send(port.kernel, drain, NonZeroU32::new(credits).unwrap())
+                        .unwrap();
+                    assert_eq!(port.buddhi.credits(M_CORE), 0);
+                    EffectError::Deferred
+                };
+                assert_eq!(
+                    manas.execute_approved(
+                        token,
+                        port,
+                        generation,
+                        now,
+                        b"state",
+                        Some(&mut journal)
+                    ),
+                    Err(expected)
+                );
+                assert_eq!(journal.len(), 0);
+                assert_eq!(manas.memory().counts().1, 0);
+            });
+        }
+    }
+
+    #[test]
     fn duplicate_route_rejection_leaves_the_older_attempt_queued() {
         with_port(|port| {
             let prior = Work {
@@ -716,10 +873,16 @@ mod tests {
         };
         let (_, peer) = port.buddhi.caller(M_PEER).unwrap();
         let mut d = Delivery::requested(p, M_PEER, (port.cap_core, peer), port.clock.now());
-        let SamkalpaOutcome::Cleared(intent) = aios_manomaya::submit_to_gate(port.buddhi, p) else {
+        let SamkalpaOutcome::Cleared(intent) = ManasEngine::new().propose_scoped(
+            port.buddhi,
+            d.start,
+            p,
+            scope(port.cap_core.generation, M_PEER, peer.generation, d.start),
+            &[],
+        ) else {
             panic!("test gate refused delivery")
         };
-        d.approve(intent).unwrap();
+        d.approve(&intent).unwrap();
         d
     }
 

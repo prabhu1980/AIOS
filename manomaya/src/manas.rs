@@ -6,6 +6,7 @@
 
 use aios_contracts::{CadenceBand, DiscernmentGate, EntityId, Guna, SensoryEvent, Vritti};
 
+use crate::approval::{Approvals, EffectScope, Reservation};
 use crate::focus::{FocusEntry, FocusError, FocusTable, NORMAL_FOCUS_SLOTS};
 use crate::guna::{GunaGovernor, GunaInputs};
 use crate::indriya::{perceive, Percept};
@@ -31,6 +32,7 @@ pub struct ManasEngine {
     guna: GunaGovernor,
     focus: FocusTable,
     current: Option<Percept>,
+    approvals: Approvals,
     memory: SmrtiStore,
     strikes: [Option<(EntityId, u8)>; NORMAL_FOCUS_SLOTS],
     viparyaya_drops: u32,
@@ -43,6 +45,7 @@ impl ManasEngine {
             guna: GunaGovernor::new(),
             focus: FocusTable::new(),
             current: None,
+            approvals: Approvals::new(),
             memory: SmrtiStore::new(),
             strikes: [None; NORMAL_FOCUS_SLOTS],
             viparyaya_drops: 0,
@@ -98,6 +101,7 @@ impl ManasEngine {
             if *e == entity {
                 *count = count.saturating_add(1).min(VIPARYAYA_STRIKE_LIMIT);
                 if *count >= VIPARYAYA_STRIKE_LIMIT {
+                    self.approvals.cancel_subject(entity);
                     self.focus.clear_entity(entity);
                     return true;
                 }
@@ -188,6 +192,70 @@ impl ManasEngine {
         Ok(percept)
     }
 
+    /// Bind one external effect to selected evidence, endpoint generations and exact bytes.
+    pub fn propose_scoped_from<G: DiscernmentGate>(
+        &mut self,
+        gate: &G,
+        percept: &Percept,
+        now: u64,
+        proposal: IntentProposal,
+        scope: EffectScope,
+        payload: &[u8],
+    ) -> SamkalpaOutcome {
+        self.decide(gate, Some(percept), now, proposal, scope, payload)
+    }
+
+    /// Trusted internal proposal. External stimuli require `propose_scoped_from`.
+    pub fn propose_scoped<G: DiscernmentGate>(
+        &mut self,
+        gate: &G,
+        now: u64,
+        proposal: IntentProposal,
+        scope: EffectScope,
+        payload: &[u8],
+    ) -> SamkalpaOutcome {
+        self.decide(gate, None, now, proposal, scope, payload)
+    }
+
+    fn decide<G: DiscernmentGate>(
+        &mut self,
+        gate: &G,
+        evidence: Option<&Percept>,
+        now: u64,
+        proposal: IntentProposal,
+        scope: EffectScope,
+        payload: &[u8],
+    ) -> SamkalpaOutcome {
+        let slot = match self.approvals.prepare(&proposal, scope, now, payload) {
+            Reservation::Ready(slot) => slot,
+            Reservation::Defer => return SamkalpaOutcome::Deferred,
+            Reservation::Veto => return SamkalpaOutcome::Vetoed,
+        };
+        let mut decision = match evidence {
+            Some(percept) => {
+                self.propose_from(gate, percept, scope.subject_generation, now, proposal)
+            }
+            None => self.propose_and_discern(gate, proposal),
+        };
+        if let SamkalpaOutcome::Cleared(approval) = &mut decision {
+            if !self.approvals.bind(slot, approval, scope, now, payload) {
+                return SamkalpaOutcome::Vetoed;
+            }
+        }
+        decision
+    }
+
+    /// Cancel exactly one outstanding decision. New generations have independent traces.
+    pub fn cancel_approval(&mut self, entity: EntityId, generation: u64, trace_id: u64) -> bool {
+        self.approvals.cancel(entity, generation, trace_id)
+    }
+
+    /// Release abandoned approvals on a trusted elapsed tick.
+    pub fn expire_approvals(&mut self, now: u64) -> usize {
+        self.approvals.expire(now)
+    }
+
+    /// Deliberation only. An unscoped decision is never executable.
     /// Submit one decision tied to the selected event. Check the live generation
     /// and age again because the focus queue may have waited for many pulses.
     pub fn propose_from<G: DiscernmentGate>(
@@ -221,7 +289,7 @@ impl ManasEngine {
         }
     }
 
-    /// Trusted internal proposals. External stimuli use [`Self::propose_from`].
+    /// Internal deliberation only. Use a scoped proposal for executable effects.
     pub fn propose_and_discern<G: DiscernmentGate>(
         &mut self,
         gate: &G,
@@ -290,6 +358,11 @@ impl ManasEngine {
         payload: &[u8],
         journal: Option<&mut dyn crate::memory::MemoryJournal>,
     ) -> Result<crate::effector::EffectOutcome, crate::effector::EffectError> {
+        self.approvals
+            .consume(&approved, generation, tick, payload)?;
+        if !self.guna.allows_band(approved.proposal().band) {
+            return Err(crate::EffectError::Deferred);
+        }
         crate::effector::dispatch_approved(
             approved,
             &mut self.memory,
@@ -306,10 +379,10 @@ impl ManasEngine {
         self.memory.scrub_all_scratch()
     }
 
-    /// Cancel only queued items (including a reserved override) for one source.
+    /// Cancel queued items and unissued decisions for one source.
     /// The current selection is no longer pending. Memory and strikes survive.
     pub fn cancel_pending(&mut self, entity: EntityId) -> usize {
-        self.focus.cancel_pending(entity)
+        self.focus.cancel_pending(entity) + self.approvals.cancel_subject(entity)
     }
 
     /// Purges focus, scratch, `service-state`, and *Viparyaya* strikes for a
@@ -318,6 +391,7 @@ impl ManasEngine {
         if self.current.is_some_and(|p| p.source_entity == entity) {
             self.current = None;
         }
+        self.approvals.forget(entity);
         self.focus.clear_entity(entity);
         self.memory.purge_entity(entity);
         for slot in self.strikes.iter_mut() {

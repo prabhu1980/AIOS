@@ -6,10 +6,12 @@ use aios_contracts::{
     BootSlot, CadenceBand, EffectorKind, EntityId, EpistemicSource, FlowMeta, IpcMessage, IpcOp,
     LadderOutcome, SensoryChannel, SensoryEvent, Signal, SignalKind, SlotHealth,
 };
+use aios_contracts::{DiscernmentGate, DiscernmentVerdict};
 use aios_kernel::{
     arch::{self, TaskExit, TaskOp},
     CallerContext, Kernel, VitalityAuthority,
 };
+use aios_manomaya::EffectScope;
 use aios_manomaya::{
     EffectError, EffectOutcome, IntentProposal, KarmendriyaPort, ManasEngine, SamkalpaOutcome,
 };
@@ -206,10 +208,34 @@ struct Port<'a> {
     b: &'a mut Supervisor,
     k: &'a mut Kernel,
     target: EntityId,
+    recipient: CallerContext,
+    generation: u64,
     issued: Option<Transfer>,
 }
 
 impl KarmendriyaPort for Port<'_> {
+    fn recheck(&self, p: &IntentProposal, scope: &EffectScope) -> DiscernmentVerdict {
+        if p.entity != CLIENT
+            || p.effector != EffectorKind::Vak
+            || p.cost != 1
+            || p.band != BAND
+            || self.issued.is_some()
+            || scope.subject_generation != 1
+            || scope.target != self.target
+            || scope.target_generation != self.generation
+            || !self.k.caller_is_live(self.recipient)
+            || self.b.caller(self.target).map(|(caller, _)| caller) != Some(self.recipient)
+            || !self
+                .b
+                .caller(CLIENT)
+                .is_some_and(|(caller, _)| self.k.caller_is_live(caller))
+            || self.b.is_quarantined(self.target)
+            || self.b.awaiting_probe(self.target)
+        {
+            return DiscernmentVerdict::Veto;
+        }
+        self.b.discern(&p.as_request())
+    }
     fn speak(
         &mut self,
         entity: EntityId,
@@ -373,8 +399,16 @@ impl Service {
             trace_id: p.trace_id,
             word: p.word,
         };
+        let generation = u64::from(self.generation(target));
+        let scope = EffectScope {
+            subject_generation: 1,
+            target,
+            target_generation: generation,
+            expires_at: self.tick.checked_add(1).ok_or(Error::Time)?,
+        };
         let SamkalpaOutcome::Cleared(approved) =
-            self.mind.propose_from(&self.b, &p, 1, self.tick, proposal)
+            self.mind
+                .propose_scoped_from(&self.b, &p, self.tick, proposal, scope, &[])
         else {
             return Err(Error::Evidence);
         };
@@ -388,6 +422,8 @@ impl Service {
             b: &mut self.b,
             k,
             target,
+            recipient: caller,
+            generation,
             issued: None,
         };
         let action = self
