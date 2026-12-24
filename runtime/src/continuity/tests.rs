@@ -232,8 +232,12 @@ fn identical_replies_cannot_be_substituted_and_expired_results_do_not_commit() {
     step(&mut s, &mut k, "");
     let first = s.issue(&mut k, WORKER, 99).unwrap();
     let second = s.issue(&mut k, WORKER, 99).unwrap();
-    let r1 = first.respond(&mut s.b, &mut k, TaskOp::Run).unwrap();
-    let r2 = second.respond(&mut s.b, &mut k, TaskOp::Run).unwrap();
+    let r1 = first
+        .respond(&mut s.b, &mut k, &mut s.workers, TaskOp::Run)
+        .unwrap();
+    let r2 = second
+        .respond(&mut s.b, &mut k, &mut s.workers, TaskOp::Run)
+        .unwrap();
     let mut out = String::new();
     assert_eq!(
         s.complete(&mut k, &mut out, second, r1),
@@ -255,7 +259,9 @@ fn an_expired_reply_from_the_correct_worker_cannot_complete() {
     let mut s = Service::start(&mut k).unwrap();
     step(&mut s, &mut k, "");
     let pending = s.issue(&mut k, PEER, 99).unwrap();
-    let response = pending.respond(&mut s.b, &mut k, TaskOp::Run).unwrap();
+    let response = pending
+        .respond(&mut s.b, &mut k, &mut s.workers, TaskOp::Run)
+        .unwrap();
     s.tick += 1;
     let mut log = String::new();
     s.complete(&mut k, &mut log, pending, response).unwrap();

@@ -29,7 +29,7 @@ aios_aa64_task_vectors:
     isb
 .endm
 
-// x0 frame, x1 private root, x2 entry, x3 stack, x4 input, x5 peer stack
+// x0 frame, x1 private root, x2 entry, x3 stack, x4 input, x5 reserved
 // address (Probe only), x6 timer budget. The caller provides exclusive ownership.
 .global aios_aa64_enter
 aios_aa64_enter:
@@ -222,27 +222,3 @@ aios_aa64_enter:
     bl aios_aa64_exception_handler
 .global aios_aa64_task_vectors_end
 aios_aa64_task_vectors_end:
-
-// Position-independent 64-byte EL0 images. Each entry occupies 16 bytes.
-// Blank user page tail is undefined instruction, never kernel text.
-.macro user_image delta
-    str x0, [sp, #-16]!
-    ldr x0, [sp], #16
-    add x0, x0, #\delta
-.Lreturn\@:
-    svc #0
-    brk #1
-    .balign 16
-    b .
-    .balign 16
-    ldr x0, [x1]
-    // If the access erroneously succeeded, report a *return* without data.
-    mov x0, xzr
-    b .Lreturn\@
-    .balign 16
-.endm
-.balign 16
-.global aios_aa64_worker_images
-aios_aa64_worker_images:
-    user_image 1
-    user_image 2

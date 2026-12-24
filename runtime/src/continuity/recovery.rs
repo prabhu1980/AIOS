@@ -1,11 +1,9 @@
 //! Fault and witness handling. Only the request owner settles a request.
 use super::transport::can_exchange;
 use super::{invoke, Error, Health, Service, TaskFailure, Transfer, PEER, WORKER};
+use crate::workloads::TaskOp;
 use aios_contracts::{EntityId, IpcOp, LadderOutcome};
-use aios_kernel::{
-    arch::{self, TaskOp},
-    Kernel,
-};
+use aios_kernel::Kernel;
 use aios_vijnanamaya::execution::FaultRecord;
 use core::fmt::Write;
 
@@ -65,7 +63,7 @@ impl Service {
         {
             LadderOutcome::Waiting { .. } => (),
             LadderOutcome::AwaitingProbe => {
-                if !arch::reset_task(0) {
+                if !self.workers.reset(0) {
                     return self.retire_probe(out, TaskFailure::Unavailable);
                 }
                 let challenge = self.tick;
@@ -83,7 +81,7 @@ impl Service {
                 let op = core::mem::replace(&mut self.probe_op, TaskOp::Run);
                 #[cfg(not(any(test, feature = "diagnostics")))]
                 let op = TaskOp::Run;
-                let value = match invoke(0, op, input.word, challenge) {
+                let value = match invoke(&mut self.workers, 0, op, input.word, challenge) {
                     Ok(value) => value,
                     Err(reason) => return self.retire_probe(out, reason),
                 };

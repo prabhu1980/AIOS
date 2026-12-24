@@ -7,14 +7,10 @@ mod host;
 #[cfg(all(target_arch = "x86_64", target_os = "uefi"))]
 mod x86_64;
 
-/// Fixed dispatch ABI. Entries and user page tables are supplied by the HAL.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TaskOp {
-    Run,
-    Fault,
-    Overrun,
-    Probe,
-}
+#[cfg(any(test, target_os = "uefi"))]
+mod dispatch;
+#[cfg(target_os = "uefi")]
+pub use dispatch::{DispatchBank, Image};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TaskExit {
@@ -22,35 +18,6 @@ pub enum TaskExit {
     Fault { code: u64, address: u64 },
     Preempted,
     Unavailable,
-}
-
-#[cfg(all(target_os = "uefi", target_arch = "aarch64"))]
-pub use aarch64::{prepare_tasks, reset_task, task_call};
-#[cfg(all(target_os = "uefi", target_arch = "x86_64"))]
-pub use x86_64::{prepare_tasks, reset_task, task_call};
-
-/// Host-only functional fixture. Hardware qualification always uses a UEFI guest.
-#[cfg(not(target_os = "uefi"))]
-pub fn task_call(slot: usize, op: TaskOp, input: u64) -> TaskExit {
-    if slot >= 2 {
-        return TaskExit::Unavailable;
-    }
-    match op {
-        TaskOp::Run => TaskExit::Returned(input.wrapping_add(slot as u64 + 1)),
-        TaskOp::Fault => TaskExit::Fault {
-            code: 6,
-            address: 1,
-        },
-        TaskOp::Probe => TaskExit::Fault {
-            code: 14,
-            address: 2,
-        },
-        TaskOp::Overrun => TaskExit::Preempted,
-    }
-}
-#[cfg(not(target_os = "uefi"))]
-pub fn reset_task(slot: usize) -> bool {
-    slot < 2
 }
 
 /// Sleep only if the observed IRQ is still current. Called from the

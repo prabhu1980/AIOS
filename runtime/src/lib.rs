@@ -18,6 +18,7 @@ pub mod sample;
 pub mod seed;
 pub mod storage;
 pub mod supervisor;
+pub mod workloads;
 
 pub use manas_loop::run_manomaya_loop;
 pub use platform::Platform;

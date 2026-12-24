@@ -1,11 +1,9 @@
 //! Invoke a worker only after its own receipt matches. A return is evidence
 //! for a response. The parent still must settle the exact pending request.
 use super::{Error, Pending, Response, Supervisor, Transfer, CLIENT, PEER, WORKER};
+use crate::workloads::{TaskOp, Workers};
 use aios_contracts::IpcOp;
-use aios_kernel::{
-    arch::{self, TaskExit, TaskOp},
-    Kernel,
-};
+use aios_kernel::{arch::TaskExit, Kernel};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum TaskFailure {
@@ -30,7 +28,13 @@ impl TaskFailure {
 
 // A returned number is eligible for a Pong only inside the live heartbeat
 // window. A late computation cannot turn a timed-out request into a success.
-pub(super) fn invoke(slot: usize, op: TaskOp, input: u64, issued: u64) -> Result<u64, TaskFailure> {
+pub(super) fn invoke(
+    workers: &mut Workers,
+    slot: usize,
+    op: TaskOp,
+    input: u64,
+    issued: u64,
+) -> Result<u64, TaskFailure> {
     let expired = || {
         cfg!(target_os = "uefi")
             && aios_kernel::time::irq_ticks().saturating_sub(issued)
@@ -39,7 +43,7 @@ pub(super) fn invoke(slot: usize, op: TaskOp, input: u64, issued: u64) -> Result
     if expired() {
         return Err(TaskFailure::Late);
     }
-    match arch::task_call(slot, op, input) {
+    match workers.call(slot, op, input) {
         TaskExit::Fault { code, address } => Err(TaskFailure::Fault(code, address)),
         TaskExit::Preempted => Err(TaskFailure::Preempted),
         TaskExit::Unavailable => Err(TaskFailure::Unavailable),
@@ -59,6 +63,7 @@ impl Pending {
         &self,
         b: &mut Supervisor,
         k: &mut Kernel,
+        workers: &mut Workers,
         op: TaskOp,
     ) -> Result<Response, Error> {
         if !k.caller_is_live(self.caller) {
@@ -70,7 +75,7 @@ impl Pending {
             PEER => 1,
             _ => return Err(Error::Correlation),
         };
-        let outcome = match invoke(slot, op, received.word, self.issued_at) {
+        let outcome = match invoke(workers, slot, op, received.word, self.issued_at) {
             Ok(result) => Ok(Transfer::issue(
                 b,
                 k,

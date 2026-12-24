@@ -11,7 +11,8 @@ import tomllib
 
 PACKAGES = ("boot", "kernel", "contracts", "runtime", "vijnanamaya", "manomaya", "pranamaya")
 ARCH = "kernel/src/arch/"
-ASSEMBLY = {ARCH + "x86_64/entry.S", ARCH + "aarch64/transition.S"}
+ASSEMBLY = {ARCH + "x86_64/entry.S", ARCH + "aarch64/transition.S",
+            "boot/src/user/x86_64.S", "boot/src/user/aarch64.S"}
 RAW_RUST = {
     "boot/src/main.rs", "kernel/src/stillness.rs", ARCH + "mod.rs",
     ARCH + "x86_64.rs", ARCH + "x86_64/tasks.rs",
@@ -28,7 +29,7 @@ RULES = {
     "firmware": r"\b(?:efi_main|get_memory_map|exit_boot_services|set_watchdog_timer|disable_watchdog|inspect_map|boot_services)\b",
     "hardware": r"\b(?:inb|outb|io_wait|read32|write32|read_volatile|write_volatile|__cpuid|lidt|lgdt|ltr)\b",
     "mapping": r"\b(?:root|l1|l2|l3|leaf|privileged|idt|gdt|tss|prepare_pool|install_descriptors|identity|switch_root|aios_aa64_enter|aios_task_enter)\b",
-    "dispatch": r"\b(?:prepare_tasks|reset_task|task_call|TaskOp|account_tick|aios_aa64_task_tick|aios_x86_64_timer_handler)\b",
+    "dispatch": r"\b(?:prepare_tasks|reset_task|task_call|TaskOp|DispatchBank|Workers|install_workers|user_stack_top|account_tick|aios_aa64_task_tick|aios_x86_64_timer_handler)\b",
     "time": r"\b(?:on_timer_irq|arm_timer_irq|irq_ticks|read_ticks|wait_after|wake_armed|exception_level|idle_once|enter_stillness|halt|watchdog::\w+|time::ticks)\b",
     "authority": r"\b(?:VitalityAuthority|CallerContext|mint_vitality|authorize_vitality|authority|admit|revoke_entity|revoke_capability|check_capability|caller_is_live|grant_endpoint|quarantine|release_both)\b",
     "ipc": r"\b(?:ipc_send|ipc_recv|ipc_recv_band|spanda_send|spanda_recv|grant_stream_read|alloc_stream|stream_read|stream_write|stream_with_mut|release_stream)\b",

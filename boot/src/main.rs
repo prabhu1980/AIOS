@@ -24,6 +24,15 @@ mod uefi_boot {
     #[cfg(feature = "diagnostics")]
     use aios_runtime::platform::Platform;
 
+    #[cfg(target_arch = "x86_64")]
+    core::arch::global_asm!(include_str!("user/x86_64.S"), diagnostics=const cfg!(feature="diagnostics") as u8);
+    #[cfg(target_arch = "aarch64")]
+    core::arch::global_asm!(include_str!("user/aarch64.S"), diagnostics=const cfg!(feature="diagnostics") as u8);
+    const ENTRIES: usize = if cfg!(feature = "diagnostics") { 4 } else { 1 };
+    extern "C" {
+        static aios_user_images: [[[u8; 16]; ENTRIES]; 2];
+    }
+
     /// *Ekādaśa* (`11`) real hardware timer IRQs observed to prove live `Kāla` & wake.
     const GROUNDING_IRQ_BEATS: u64 = 11;
     /// Static, aligned storage for the final firmware map.
@@ -177,39 +186,53 @@ mod uefi_boot {
 
     /// Isolate setup checks from the two live workers. The timer and page
     /// mappings here are exactly the ones used after readiness.
-    fn prepare_contexts(console: &mut impl Write) -> bool {
-        use arch::{TaskExit, TaskOp};
-        if !arch::prepare_tasks() || arch::task_call(2, TaskOp::Run, 0) != TaskExit::Unavailable {
+    fn prepare_contexts(console: &mut impl Write, service: &mut Service) -> bool {
+        use aios_runtime::workloads::TaskOp;
+        use arch::{DispatchBank, TaskExit};
+        // SAFETY: the selected assembly supplies exactly two immutable images.
+        // Each image contains ENTRIES aligned 16-byte blocks in read-only data.
+        let images = unsafe { &aios_user_images };
+        let code: [arch::Image; 2] = [&images[0], &images[1]];
+        let Some(mut bank) = DispatchBank::install(code) else {
+            return false;
+        };
+        if bank.call(0, ENTRIES, 0) != TaskExit::Unavailable
+            || DispatchBank::install(code).is_some()
+        {
+            return false;
+        }
+        let workers = service.install_workers(bank);
+        if workers.call(2, TaskOp::Run, 0) != TaskExit::Unavailable {
             return false;
         }
         for i in 0..2 {
-            if !arch::reset_task(i) {
+            if !workers.reset(i) {
                 return false;
             }
             let n = time::ticks() & 0xffff_ffff;
-            if arch::task_call(i, TaskOp::Run, n) != TaskExit::Returned(n + 1 + i as u64) {
+            if workers.call(i, TaskOp::Run, n) != TaskExit::Returned(n + 1 + i as u64) {
                 return false;
             }
             #[cfg(feature = "diagnostics")]
             {
-                let TaskExit::Fault { code, address } = arch::task_call(i, TaskOp::Probe, 0) else {
+                let TaskExit::Fault { code, address } = workers.call(i, TaskOp::Probe, 0) else {
                     return false;
                 };
                 let peer = 1 - i;
-                if arch::task_call(peer, TaskOp::Run, n) != TaskExit::Returned(n + 1 + peer as u64)
-                    || !arch::reset_task(i)
+                if workers.call(peer, TaskOp::Run, n) != TaskExit::Returned(n + 1 + peer as u64)
+                    || !workers.reset(i)
                 {
                     return false;
                 }
                 let t = time::irq_ticks();
-                if arch::task_call(i, TaskOp::Overrun, 0) != TaskExit::Preempted {
+                if workers.call(i, TaskOp::Overrun, 0) != TaskExit::Preempted {
                     return false;
                 }
                 let elapsed = time::irq_ticks() - t;
                 if !(2..=10).contains(&elapsed)
-                    || arch::task_call(peer, TaskOp::Run, n + 1)
+                    || workers.call(peer, TaskOp::Run, n + 1)
                         != TaskExit::Returned(n + 2 + peer as u64)
-                    || !arch::reset_task(i)
+                    || !workers.reset(i)
                 {
                     return false;
                 }
@@ -372,7 +395,7 @@ mod uefi_boot {
             serial::writeln("AIOS_CYCLE3_COMPLETE");
         }
         serial::writeln("AIOS_CYCLE35_GROUNDED");
-        if !prepare_contexts(&mut console) {
+        if !prepare_contexts(&mut console, &mut service) {
             serial::writeln("baremetal failed: protected context");
             fail_boot()
         }

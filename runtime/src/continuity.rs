@@ -2,11 +2,12 @@
 //! A serial frame is a local observation. It can only ask the two fixed workers to
 //! transform a number. Operator controls are handled outside the ordinary focus queue.
 
+use crate::workloads::{TaskOp, Workers};
 use aios_contracts::{
     BootSlot, CadenceBand, EffectorKind, EntityId, EpistemicSource, IpcOp, SensoryChannel,
     SensoryEvent, SignalKind, SlotHealth,
 };
-use aios_kernel::{arch::TaskOp, CallerContext, Kernel, VitalityAuthority};
+use aios_kernel::{CallerContext, Kernel, VitalityAuthority};
 use aios_manomaya::EffectScope;
 use aios_manomaya::{EffectError, EffectOutcome, IntentProposal, ManasEngine, SamkalpaOutcome};
 use aios_vijnanamaya::execution::Dispatch;
@@ -92,6 +93,7 @@ mod worker;
 use worker::{invoke, TaskFailure};
 
 pub struct Service {
+    workers: Workers,
     b: Supervisor,
     mind: ManasEngine,
     console: Console,
@@ -123,6 +125,7 @@ impl Service {
             b.admit(k, id, 64).map_err(|_| Error::Admission)?;
         }
         Ok(Self {
+            workers: Workers::default(),
             b,
             mind: ManasEngine::new(),
             console: Console::default(),
@@ -146,6 +149,12 @@ impl Service {
             samples: None,
             observed: 0,
         })
+    }
+
+    #[cfg(target_os = "uefi")]
+    pub fn install_workers(&mut self, bank: aios_kernel::arch::DispatchBank) -> &mut Workers {
+        self.workers = Workers::installed(bank);
+        &mut self.workers
     }
 
     fn generation(&self, worker: EntityId) -> u32 {
@@ -403,13 +412,13 @@ impl Service {
                 Ok(second) => second,
                 Err(e) => {
                     // Q already owns an accepted request even if P declines.
-                    let response = first.respond(&mut self.b, k, ops[0])?;
+                    let response = first.respond(&mut self.b, k, &mut self.workers, ops[0])?;
                     self.complete(k, out, first, response)?;
                     return Self::refusal(out, e);
                 }
             };
-            let r2 = second.respond(&mut self.b, k, ops[1])?;
-            let r1 = first.respond(&mut self.b, k, ops[0])?;
+            let r2 = second.respond(&mut self.b, k, &mut self.workers, ops[1])?;
+            let r1 = first.respond(&mut self.b, k, &mut self.workers, ops[0])?;
             #[cfg(any(test, feature = "diagnostics"))]
             if ops[0] == TaskOp::Probe {
                 // This diagnostic also exercises a real failed restart probe.
@@ -418,7 +427,7 @@ impl Service {
             self.complete(k, out, second, r2)?;
             self.complete(k, out, first, r1)?;
         } else {
-            let r = first.respond(&mut self.b, k, TaskOp::Run)?;
+            let r = first.respond(&mut self.b, k, &mut self.workers, TaskOp::Run)?;
             self.complete(k, out, first, r)?;
         }
         Ok(())
@@ -494,7 +503,9 @@ impl Service {
                 // Only the diagnostic profile selects the fixed exception entry.
                 // The CPU must actually deliver the fault before L2 records it.
                 let op = if fatal { TaskOp::Probe } else { TaskOp::Fault };
-                let reason = invoke(0, op, 0, self.tick).err().ok_or(Error::Recovery)?;
+                let reason = invoke(&mut self.workers, 0, op, 0, self.tick)
+                    .err()
+                    .ok_or(Error::Recovery)?;
                 self.stop_task(out, WORKER, reason, fatal)?;
             }
             #[cfg(any(test, feature = "diagnostics"))]

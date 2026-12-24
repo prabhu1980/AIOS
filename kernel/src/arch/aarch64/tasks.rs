@@ -5,7 +5,8 @@
 //! and privileged RW/NX exception frame. Both stack neighbours are invalid.
 //! No kernel RAM direct map, MMIO or page tables are present at EL0.
 
-use super::{TaskExit, TaskOp};
+use super::super::Image;
+use super::TaskExit;
 use core::arch::{asm, global_asm};
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -15,14 +16,13 @@ global_asm!(include_str!("transition.S"));
 extern "C" {
     static aios_aa64_task_vectors: u8;
     static aios_aa64_task_vectors_end: u8;
-    static aios_aa64_worker_images: [[u8; 64]; 2];
     fn aios_aa64_enter(
         frame: *mut Page,
         root: u64,
         entry: u64,
         sp: u64,
         input: u64,
-        peer: u64,
+        reserved: u64,
         budget: u64,
     );
 }
@@ -84,7 +84,7 @@ impl Slot {
         frame: Page::EMPTY,
     };
 
-    fn build(&mut self, index: usize, vector: u64) -> bool {
+    fn build(&mut self, index: usize, vector: u64, image: Image) -> bool {
         // QEMU virt UEFI keeps the whole image in identity-mapped RAM.
         // Verify every physical frame before publishing a new root.
         for i in 0..(core::mem::size_of::<Slot>() as u64 / PAGE) {
@@ -109,21 +109,21 @@ impl Slot {
         self.l2[1].0[frame_block] = self.privileged[second].pa() | TABLE;
         self.privileged[0].0[leaf(vector)] = vector | NORMAL | RO | UXN;
         self.privileged[second].0[leaf(frame)] = frame | NORMAL | PXN | UXN;
-        self.reset(index);
+        self.reset(image);
         true
     }
 
-    fn reset(&mut self, index: usize) {
+    fn reset(&mut self, image: Image) {
         self.frame.scrub();
         self.stack.scrub();
         self.code.0.fill(0);
-        // SAFETY: copies one fixed-size assembly image to this exclusive
+        // SAFETY: the bounded immutable image fits this exclusive
         // non-executing frame. The target EL0 alias uses normal WB memory.
         unsafe {
             core::ptr::copy_nonoverlapping(
-                aios_aa64_worker_images[index].as_ptr(),
+                image.as_flattened().as_ptr(),
                 self.code.0.as_mut_ptr().cast(),
-                64,
+                core::mem::size_of_val(image),
             );
             let ctr: u64;
             asm!("mrs {}, ctr_el0", out(reg) ctr, options(nostack, nomem));
@@ -137,25 +137,14 @@ impl Slot {
         }
     }
 
-    fn run(&mut self, index: usize, op: TaskOp, input: u64) -> TaskExit {
-        let offset = match op {
-            TaskOp::Run => 0,
-            TaskOp::Fault => 16,
-            TaskOp::Overrun => 32,
-            TaskOp::Probe => 48,
-        };
-        let peer = if op == TaskOp::Probe {
-            STACK[1 - index] + PAGE - 16
-        } else {
-            0
-        };
-        let sp = STACK[index] + PAGE;
+    fn run(&mut self, index: usize, offset: u64, input: u64) -> TaskExit {
+        let sp = user_top(index);
         let root = self.root.pa();
         // SAFETY: Exclusive slot, page alignment/attributes and CPU regime
-        // checked at preparation. Only the fixed entries above can execute.
+        // checked at preparation. The dispatcher checked the entry range.
         // The trampoline restores EL1 TTBR, VBAR, stack and IRQ masks.
         unsafe {
-            aios_aa64_enter(&mut self.frame, root, CODE + offset, sp, input, peer, SLICE);
+            aios_aa64_enter(&mut self.frame, root, CODE + offset, sp, input, 0, SLICE);
         }
         // transition.S frame words 0..5: x0, ESR, FAR, PC, reason, SP_EL0.
         let [value, esr, far, pc, reason, user_sp, ..] = self.frame.0;
@@ -176,6 +165,10 @@ impl Slot {
             _ => TaskExit::Unavailable,
         }
     }
+}
+
+pub(in crate::arch) fn user_top(index: usize) -> u64 {
+    STACK[index] + PAGE
 }
 
 fn block(va: u64) -> usize {
@@ -242,13 +235,13 @@ fn with_slots<T>(f: impl FnOnce(&mut [Slot; 2]) -> T) -> Option<T> {
 }
 
 /// Install both private roots only after the kernel timer is known live.
-pub fn prepare_tasks() -> bool {
+pub(in crate::arch) fn prepare_tasks(images: [Image; 2]) -> bool {
     if !supported() {
         return false;
     }
     with_slots(|slots| {
         if READY.load(Ordering::Acquire) {
-            return true;
+            return false;
         }
         let start = core::ptr::addr_of!(aios_aa64_task_vectors) as u64;
         let end = core::ptr::addr_of!(aios_aa64_task_vectors_end) as u64;
@@ -256,7 +249,7 @@ pub fn prepare_tasks() -> bool {
             return false;
         }
         for (index, slot) in slots.iter_mut().enumerate() {
-            if !slot.build(index, start) {
+            if !slot.build(index, start, images[index]) {
                 return false;
             }
         }
@@ -267,19 +260,19 @@ pub fn prepare_tasks() -> bool {
 }
 
 /// Wipe the chosen task's data and reload its immutable worker.
-pub fn reset_task(index: usize) -> bool {
+pub(in crate::arch) fn reset_task(index: usize, image: Image) -> bool {
     if index >= 2 || !READY.load(Ordering::Acquire) {
         return false;
     }
-    with_slots(|slots| slots[index].reset(index)).is_some()
+    with_slots(|slots| slots[index].reset(image)).is_some()
 }
 
 /// Invoke one EL0 worker with a bounded timer quantum.
-pub fn task_call(index: usize, op: TaskOp, input: u64) -> TaskExit {
+pub(in crate::arch) fn task_call(index: usize, offset: u64, input: u64) -> TaskExit {
     if index >= 2 || !READY.load(Ordering::Acquire) || !supported() {
         return TaskExit::Unavailable;
     }
-    with_slots(|slots| slots[index].run(index, op, input)).unwrap_or(TaskExit::Unavailable)
+    with_slots(|slots| slots[index].run(index, offset, input)).unwrap_or(TaskExit::Unavailable)
 }
 
 #[no_mangle]

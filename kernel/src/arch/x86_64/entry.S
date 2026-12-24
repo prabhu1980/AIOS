@@ -128,34 +128,4 @@ aios_task_clean_fp:
     .long 0x1f80
     .zero 484
 
-// Position-independent snippets copied into the private RX page.
-// Each task uses its private stack and returns via the DPL3 syscall gate.
-.balign 16
-.global aios_user_start
-.global aios_user_plus_two
-.global aios_user_exception
-.global aios_user_spin
-.global aios_user_probe
-aios_user_start:
-    push rax
-    pop rax
-    add rax, 1
-    int 0x80
-    ud2
-aios_user_plus_two:
-    push rax
-    pop rax
-    add rax, 2
-    int 0x80
-    ud2
-aios_user_exception:
-    ud2
-aios_user_spin:
-    pause
-    jmp aios_user_spin
-aios_user_probe:
-    mov rax, [rax]
-    int 0x80
-    ud2
-    .zero 4096 - (. - aios_user_start)
 .text

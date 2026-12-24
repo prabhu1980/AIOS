@@ -4,7 +4,7 @@
 //! Each private CR3 maps one RX page, one RW/NX user stack page and a
 //! guarded four-page RW/NX ring 0 interrupt stack. No firmware allocations.
 
-use super::super::{TaskExit, TaskOp};
+use super::super::{Image, TaskExit};
 use super::{wake_armed, IdtEntry, IdtPtr, IDT, IDT_ATTR_INT_GATE};
 use core::{
     arch::{asm, global_asm, x86_64::__cpuid},
@@ -21,11 +21,7 @@ extern "win64" {
     fn aios_task_undefined();
     fn aios_task_gp();
     fn aios_task_page_fault();
-    static aios_user_start: [u8; PAGE];
-    static aios_user_plus_two: u8;
-    static aios_user_exception: u8;
-    static aios_user_spin: u8;
-    static aios_user_probe: u8;
+
 }
 
 // Layout shared with entry.S. Only the kernel constructs or accesses this frame.
@@ -57,7 +53,7 @@ const fn stack_page(slot: usize) -> usize {
     3 + slot * 2
 }
 
-const fn user_top(slot: usize) -> u64 {
+pub(in crate::arch) const fn user_top(slot: usize) -> u64 {
     USER_BASE + ((stack_page(slot) + 1) * PAGE) as u64
 }
 
@@ -125,7 +121,7 @@ pub(super) fn account_tick() -> bool {
     left == 1
 }
 
-fn prepare_pool(slot: usize) -> bool {
+fn prepare_pool(slot: usize, image: Image) -> bool {
     let root: u64;
     // SAFETY: The q35 UEFI handoff supplies a four-level identity map.
     // Only the kernel CR3 is active when creating or resetting a pool.
@@ -140,7 +136,7 @@ fn prepare_pool(slot: usize) -> bool {
             return false;
         }
         ptr::write_bytes(p, 0, 1);
-        p.code.copy_from_slice(&aios_user_start);
+        p.code[..core::mem::size_of_val(image)].copy_from_slice(image.as_flattened());
         p.root[0] = identity & !USER;
         let table = PRESENT | USER | WRITE;
         p.root[1] = p.l3.as_ptr() as u64 | table;
@@ -222,19 +218,19 @@ fn install_descriptors(cr4: u64) {
 }
 
 /// Install two fixed task spaces after the OS timer has begun delivering IRQs.
-pub fn prepare_tasks() -> bool {
+pub(in crate::arch) fn prepare_tasks(images: [Image; 2]) -> bool {
     if !wake_armed() || crate::watchdog::irq_ticks() == 0 || BUSY.swap(true, Ordering::Acquire) {
         return false;
     }
-    let mut ready = prepared();
-    if !ready {
+    let mut ready = false;
+    if !prepared() {
         let cr4: u64;
         // SAFETY: q35 x86_64 implements CPUID and we are running at CPL0.
         let nx = unsafe {
             asm!("mov {}, cr4", out(reg) cr4, options(nostack, preserves_flags));
             __cpuid(0x8000_0000).eax >= 0x8000_0001 && __cpuid(0x8000_0001).edx & (1 << 20) != 0
         };
-        if nx && cr4 & (1 << 12) == 0 && (0..SLOTS).all(prepare_pool) {
+        if nx && cr4 & (1 << 12) == 0 && (0..SLOTS).all(|i| prepare_pool(i, images[i])) {
             install_descriptors(cr4);
             READY.store(true, Ordering::Release);
             ready = true;
@@ -249,18 +245,18 @@ fn acquire(slot: usize) -> bool {
 }
 
 /// Rebuild a stopped task's private tables, stacks and code in place.
-pub fn reset_task(slot: usize) -> bool {
+pub(in crate::arch) fn reset_task(slot: usize, image: Image) -> bool {
     if !acquire(slot) {
         return false;
     }
-    let result = prepare_pool(slot);
+    let result = prepare_pool(slot, image);
     BUSY.store(false, Ordering::Release);
     result
 }
 
 /// Dispatch one bounded operation. Faults and preemptions discard user state.
 /// Only the INT 0x80 return gate produces a successful result.
-pub fn task_call(slot: usize, op: TaskOp, input: u64) -> TaskExit {
+pub(in crate::arch) fn task_call(slot: usize, offset: u64, input: u64) -> TaskExit {
     if !acquire(slot) {
         return TaskExit::Unavailable;
     }
@@ -269,23 +265,11 @@ pub fn task_call(slot: usize, op: TaskOp, input: u64) -> TaskExit {
     let mut call = unsafe {
         let p = &mut (*STORAGE.pools.get())[slot];
         p.stack.fill(0);
-        let start = aios_user_start.as_ptr();
-        let entry = match op {
-            TaskOp::Run if slot == 0 => start,
-            TaskOp::Run => ptr::addr_of!(aios_user_plus_two),
-            TaskOp::Fault => ptr::addr_of!(aios_user_exception),
-            TaskOp::Overrun => ptr::addr_of!(aios_user_spin),
-            TaskOp::Probe => ptr::addr_of!(aios_user_probe),
-        };
         Call {
             root: p.root.as_ptr() as u64,
-            entry: CODE + (entry as u64 - start as u64),
+            entry: CODE + offset,
             stack: user_top(slot),
-            input: if op == TaskOp::Probe {
-                user_top(1 - slot) - 8
-            } else {
-                input
-            },
+            input,
             exit: 0,
             data: 0,
         }
