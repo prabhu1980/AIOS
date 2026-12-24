@@ -26,11 +26,15 @@ REPLY = re.compile(
     r"REPLY lane=([PQ]) input=(\d+) output=(\d+) seq=(\d+) decision=(\d+) "
     r"gen=(\d+) sent=(\d+) recv=(\d+) tick=(\d+)"
 )
+FAILED = re.compile(
+    r"FAILED lane=([PQ]) input=(\d+) seq=(\d+) decision=(\d+) gen=(\d+) "
+    r"sent=(\d+) tick=(\d+) reason=(\w+)"
+)
 STATUS = re.compile(
     r"STATUS tick=(\d+) paused=([01]) holders=(\d+) caps=(\d+) streams=(\d+) "
     r"queued=(\d+) outstanding=(\d+) credits=(\d+) completed=(\d+) "
     r"quiet=(\d+) wakes=(\d+) gen=(\d+) reason=(\S+) missed=(\d+) focus=(\d+) "
-    r"origin=(\d+) captured=(\d+) late=(\d+) max_batch=(\d+) lost=(\d+) clock=irq"
+    r"origin=(\d+) captured=(\d+) late=(\d+) max_batch=(\d+) lost=(\d+) clock=irq failed=(\d+) frames=0 pinned=0"
 )
 
 
@@ -61,6 +65,7 @@ class Probe:
         self.missed = self.captured = self.max_batch = 0
         self.nonces = set()
         self.sequences = set()
+        self.failed = set()
         self.decisions = set()
         self.traces = set()
 
@@ -173,6 +178,23 @@ class Probe:
         self.traces.update((sent, recv))
         return sent, recv
 
+    def failure(self, lane, n, expected, reason):
+        line = self.read()
+        m = FAILED.fullmatch(line)
+        check(m and m[1] == lane and m[8] == reason, f"invalid failed request: {line}")
+        value, seq, decision, gen, sent, tick = map(int, m.groups()[1:7])
+        check(value == n and seq == expected and seq not in self.sequences, f"wrong failed input: {line}")
+        check(gen == (self.generation if lane == "Q" else 1) and tick >= self.tick,
+              f"stale failed request: {line}")
+        check(decision and decision not in self.decisions and sent and sent not in self.traces,
+              f"missing or reused failure evidence: {line}")
+        self.tick = tick
+        self.failed.add(seq)
+        self.sequences.add(seq)
+        self.decisions.add(decision)
+        self.traces.add(sent)
+        return sent
+
     def request(self, lane):
         n = self.challenge(lane)
         expected = len(self.sequences) + 1
@@ -192,7 +214,7 @@ class Probe:
         tick, stop, h, caps, streams, queued, pending, credits, done, quiet, wakes, gen = (
             map(int, match.groups()[:12])
         )
-        missed, focus, origin, captured, late, peak, lost = map(int, match.groups()[13:])
+        missed, focus, origin, captured, late, peak, lost, failed = map(int, match.groups()[13:])
         check(origin == self.origin and captured == tick-origin and lost == 0, f"lost IRQ sample: {line}")
         check(late == missed and captured == wakes+late and peak >= self.max_batch and peak >= 1,
               f"incorrect batch accounting: {line}")
@@ -206,7 +228,8 @@ class Probe:
         check(match[13] == reason and credits <= 64, f"invalid service status: {line}")
         check((h, caps, streams, queued, pending) == (holders, holders, 0, 0, 0),
               f"resources did not return to baseline: {line}")
-        check(done == len(self.sequences), f"completed count differs from replies: {line}")
+        check(failed == len(self.failed) and done + failed == len(self.sequences),
+              f"accepted requests were not settled exactly once: {line}")
         self.tick, self.quiet, self.wakes, self.credits = tick, quiet, wakes, credits
 
     def override(self):
@@ -241,12 +264,22 @@ class Probe:
         self.status()
         start_tick = self.tick
         start = time.monotonic()
-        self.send(fault)
+        # Diagnostic paired admission. P must succeed while Q exits with a real
+        # CPU exception. Count the failed sequence separately from completed work.
+        n = self.challenge(fault)
+        seq = len(self.sequences) + 1
+        p_sent, p_recv = self.reply("P", n, seq + 1)
+        q_sent = self.failure("Q", n, seq, "fault")
+        check(q_sent < p_sent < p_recv, "worker fault happened before both admissions")
         notice = re.fullmatch(r"STALLED tick=(\d+) gen=(\d+) code=(\d+) address=(\d+)", self.read())
-        check(notice and int(notice[1]) > start_tick, "missing stall observation")
+        check(notice and int(notice[1]) == self.tick > start_tick, "missing stall observation")
         start_tick, gen, code, address = map(int, notice.groups())
         expected = (6, 14) if self.args.arch == "x86_64" else (0xf2000001, 0x92000007)
-        check(gen == self.generation and code == expected[int(fault == "X")] and address > 0,
+        x86 = self.args.arch == "x86_64"
+        peer_stack = (1 << 39) + 6*4096 - 8 if x86 else 0x25000 - 16
+        code_page = (1 << 39) + 4096 if x86 else 0x10000
+        correct_address = (address == peer_stack if fault == "X" else code_page <= address < code_page + 4096)
+        check(gen == self.generation and code == expected[int(fault == "X")] and correct_address,
               f"missing task exception for {fault}")
         print(f"K3 {self.args.arch} task=Q gen={gen} code={code} address={address}", flush=True)
         expired = re.fullmatch(r"EXPIRED tick=(\d+)", self.read())
@@ -254,6 +287,11 @@ class Probe:
         self.request("P")  # Must finish after detection but before recovery.
         peer_tick = self.tick
         check(peer_tick > int(expired[1]), "no service while replacement pending")
+        if fault == "X":
+            probe = re.fullmatch(r"PROBE_FAILED gen=(\d+) reason=preempted tick=(\d+)", self.read())
+            check(probe and int(probe[1]) == gen + 1 and int(probe[2]) > peer_tick,
+                  "replacement overrun did not reach the retirement path")
+            print(f"K3 {self.args.arch} replacement={probe[1]} preempted tick={probe[2]}", flush=True)
         line = self.read()
         match = re.fullmatch(outcome + r" gen=2 tick=(\d+)", line)
         check(match, f"expected {outcome}, got {line!r}")
@@ -261,6 +299,8 @@ class Probe:
         check(self.tick > peer_tick > start_tick and self.tick - start_tick >= 30,
               f"invalid peer timing or early recovery: {line}")
         self.generation = 2
+        if fault == "X":
+            check(self.tick > int(probe[2]), "unverified replacement was not retired")
         print(f"J4 {self.args.arch} {outcome} elapsed_ms={(time.monotonic()-start)*1000:.1f} "
               f"window_ticks={self.tick-start_tick} peer_tick={peer_tick}", flush=True)
         if fault == "F":
@@ -310,8 +350,9 @@ class Probe:
             self.fault("F", "RECOVERED")
             self.fault("X", "CONTAINED")
         else:
-            self.send("F")
-            self.expect("REJECTED")
+            for command in ("F", "X", "F1234abcd", "X1234abcd", "T1234abcd"):
+                self.send(command)
+                self.expect("REJECTED")
             self.status()
             self.soak()
         # One last counter snapshot also catches late duplicate responses.
@@ -320,7 +361,8 @@ class Probe:
         return (f"J4 PASS arch={self.args.arch} mode={self.mode} build={self.args.build} "
                 f"boot={self.boot} elapsed={time.monotonic()-start:.1f}s tick={self.tick} "
                 f"idle={self.idle_seconds:.1f}s/{self.idle_ticks}ticks "
-                f"replies={len(self.sequences)} reversed_pairs={self.pairs} stops={self.stops} "
+                f"replies={len(self.sequences)-len(self.failed)} failed={len(self.failed)} "
+                f"reversed_pairs={self.pairs} stops={self.stops} "
                 f"quiet={self.quiet} wakes={self.wakes} late={self.missed} captured={self.captured} max_batch={self.max_batch} lost=0 credits={self.credits}")
 
 

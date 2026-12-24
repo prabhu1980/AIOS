@@ -3,7 +3,7 @@
 use crate::BuddhiEngine;
 use aios_contracts::{
     device::{Backend, DeviceError, DeviceKind, DeviceOp, DeviceRequest, EndpointRef},
-    EntityId,
+    CapabilityHandle, EntityId,
 };
 
 pub const RX_MAX: usize = 16;
@@ -15,10 +15,22 @@ pub struct ConsoleGrants {
     next: u64,
     endpoint: EndpointRef,
     subject: EntityId,
+    binding: CapabilityHandle,
 }
 pub struct Permit<'a> {
     request: DeviceRequest,
     bytes: &'a [u8],
+    binding: CapabilityHandle,
+}
+
+// Match the complete L2 binding, including slot. Two different capability
+// slots can have the same generation. Runtime separately checks L1 liveness.
+fn binding<C: Copy, A: Copy>(
+    b: &BuddhiEngine<C, A>,
+    subject: EntityId,
+) -> Option<CapabilityHandle> {
+    let (_, cap) = b.caller(subject)?;
+    (cap.generation != 0 && !b.is_quarantined(subject) && !b.awaiting_probe(subject)).then_some(cap)
 }
 
 impl ConsoleGrants {
@@ -29,15 +41,17 @@ impl ConsoleGrants {
         let endpoint = b
             .endpoint(DeviceKind::Serial)
             .ok_or(DeviceError::Unavailable)?;
-        if endpoint.backend != Backend::Emulated || b.caller(subject).is_none() {
+        if endpoint.backend != Backend::Emulated {
             return Err(DeviceError::Denied);
         }
+        let binding = binding(b, subject).ok_or(DeviceError::Denied)?;
         Ok(Self {
             last: 0,
             used: 0,
             next: 1,
             endpoint,
             subject,
+            binding,
         })
     }
 
@@ -52,9 +66,7 @@ impl ConsoleGrants {
             return Err(DeviceError::Expired);
         }
         if b.endpoint(DeviceKind::Serial) != Some(self.endpoint)
-            || b.caller(self.subject).is_none()
-            || b.is_quarantined(self.subject)
-            || b.awaiting_probe(self.subject)
+            || binding(b, self.subject) != Some(self.binding)
         {
             return Err(DeviceError::Stale);
         }
@@ -76,7 +88,7 @@ impl ConsoleGrants {
         let request = DeviceRequest {
             endpoint: self.endpoint,
             subject: self.subject,
-            subject_generation: 1,
+            subject_generation: self.binding.generation,
             intent_id: now,
             request_id,
             attempt: 1,
@@ -85,7 +97,11 @@ impl ConsoleGrants {
             cost: len as u32,
             deadline: now + 1,
         };
-        Ok(Permit { request, bytes })
+        Ok(Permit {
+            request,
+            bytes,
+            binding: self.binding,
+        })
     }
 }
 
@@ -97,9 +113,7 @@ impl<'a> Permit<'a> {
         now: u64,
     ) -> Result<(DeviceRequest, &'a [u8]), DeviceError> {
         if b.endpoint(DeviceKind::Serial) != Some(endpoint)
-            || b.caller(self.request.subject).is_none()
-            || b.is_quarantined(self.request.subject)
-            || b.awaiting_probe(self.request.subject)
+            || binding(b, self.request.subject) != Some(self.binding)
         {
             return Err(DeviceError::Stale);
         }
@@ -112,6 +126,46 @@ impl<'a> Permit<'a> {
 mod tests {
     use super::*;
     use aios_kernel::Kernel;
+
+    #[test]
+    fn readmission_invalidates_the_old_console_binding_and_unissued_permit() {
+        for change_slot in [false, true] {
+            let mut k = Kernel::new();
+            let mut b = BuddhiEngine::new(k.mint_vitality().unwrap());
+            let client = EntityId(800);
+            let ep = EndpointRef {
+                id: crate::ids::SERIAL,
+                generation: 1,
+                kind: DeviceKind::Serial,
+                backend: Backend::Emulated,
+            };
+            b.bind_endpoint(ep).unwrap();
+            assert!(matches!(
+                ConsoleGrants::bind(&b, client),
+                Err(DeviceError::Denied)
+            ));
+            let (_, original) = b.admit(&mut k, client, 1).unwrap();
+            let mut grants = ConsoleGrants::bind(&b, client).unwrap();
+            let held = grants.grant(&b, DeviceOp::Write, 1, b"old").unwrap();
+            assert!(k.revoke_entity(b.authority(), client));
+            if change_slot {
+                b.admit(&mut k, EntityId(801), 1).unwrap();
+            }
+            let (_, fresh) = b.admit(&mut k, client, 1).unwrap();
+            assert_eq!(original.slot != fresh.slot, change_slot);
+            assert_ne!(original, fresh);
+            assert_eq!(held.consume(&b, ep, 1), Err(DeviceError::Stale));
+            assert!(matches!(
+                grants.grant(&b, DeviceOp::Read, 2, &[]),
+                Err(DeviceError::Stale)
+            ));
+            let mut rebound = ConsoleGrants::bind(&b, client).unwrap();
+            let read = rebound.grant(&b, DeviceOp::Read, 2, &[]).unwrap();
+            let (request, _) = read.consume(&b, ep, 2).unwrap();
+            assert_eq!(request.subject_generation, fresh.generation);
+        }
+    }
+
     #[test]
     fn one_window_per_direction_and_generation_rechecked_at_issue() {
         let mut k = Kernel::new();

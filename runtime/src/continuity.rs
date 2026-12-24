@@ -15,9 +15,7 @@ use aios_manomaya::EffectScope;
 use aios_manomaya::{
     EffectError, EffectOutcome, IntentProposal, KarmendriyaPort, ManasEngine, SamkalpaOutcome,
 };
-use aios_vijnanamaya::execution::Dispatch;
-#[cfg(any(test, feature = "diagnostics"))]
-use aios_vijnanamaya::execution::FaultRecord;
+use aios_vijnanamaya::execution::{Dispatch, FaultRecord};
 use aios_vijnanamaya::{
     kala::SampledTick,
     niscaya::{DiscernedEntity, FaultKind},
@@ -42,6 +40,9 @@ pub enum Error {
         reason: aios_kernel::samples::CaptureError,
     },
     Supervisor,
+    Deferred,
+    Rejected,
+    Preview,
     Evidence,
     Transport,
     Correlation,
@@ -119,8 +120,12 @@ impl Console {
             b"R" => Command::Resume,
             #[cfg(any(test, feature = "diagnostics"))]
             b"F" | b"X" => Command::Stall(frame == b"X"),
-            [lane @ (b'Q' | b'P' | b'B'), digits @ ..]
-                if digits.len() == 8 && digits.iter().all(u8::is_ascii_hexdigit) =>
+            [lane, digits @ ..]
+                if (matches!(lane, b'Q' | b'P' | b'B')
+                    || cfg!(any(test, feature = "diagnostics"))
+                        && matches!(lane, b'F' | b'X' | b'T'))
+                    && digits.len() == 8
+                    && digits.iter().all(u8::is_ascii_hexdigit) =>
             {
                 let n = digits
                     .iter()
@@ -143,6 +148,7 @@ enum Health {
     Recovering {
         earliest: u64,
     },
+    Retiring,
     Contained,
 }
 
@@ -224,12 +230,16 @@ impl KarmendriyaPort for Port<'_> {
             || scope.subject_generation != 1
             || scope.target != self.target
             || scope.target_generation != self.generation
-            || !self.k.caller_is_live(self.recipient)
-            || self.b.caller(self.target).map(|(caller, _)| caller) != Some(self.recipient)
-            || !self
-                .b
-                .caller(CLIENT)
-                .is_some_and(|(caller, _)| self.k.caller_is_live(caller))
+            || ![self.target, CLIENT].into_iter().all(|id| {
+                self.b.caller(id).is_some_and(|(caller, cap)| {
+                    (id != self.target || caller == self.recipient)
+                        && self.k.check_capability(
+                            caller,
+                            cap,
+                            aios_contracts::Rights::SEND.union(aios_contracts::Rights::RECV),
+                        )
+                })
+            })
             || self.b.is_quarantined(self.target)
             || self.b.awaiting_probe(self.target)
         {
@@ -272,12 +282,58 @@ struct Pending {
 
 struct Response {
     request_trace: u64,
-    transfer: Transfer,
+    outcome: Result<Transfer, TaskFailure>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TaskFailure {
+    Fault(u64, u64),
+    Preempted,
+    Unavailable,
+    Late,
+    Invalid,
+}
+
+impl TaskFailure {
+    fn reason(self) -> &'static str {
+        match self {
+            Self::Fault(..) => "fault",
+            Self::Preempted => "preempted",
+            Self::Unavailable => "unavailable",
+            Self::Late => "late",
+            Self::Invalid => "invalid",
+        }
+    }
+}
+
+// A returned number is eligible for a Pong only inside the live heartbeat
+// window. A late computation cannot turn a timed-out request into a success.
+fn invoke(slot: usize, op: TaskOp, input: u64, issued: u64) -> Result<u64, TaskFailure> {
+    let expired = || {
+        cfg!(target_os = "uefi")
+            && aios_kernel::time::irq_ticks().saturating_sub(issued)
+                > aios_vijnanamaya::pramana::HEARTBEAT_TIMEOUT
+    };
+    if expired() {
+        return Err(TaskFailure::Late);
+    }
+    match arch::task_call(slot, op, input) {
+        TaskExit::Fault { code, address } => Err(TaskFailure::Fault(code, address)),
+        TaskExit::Preempted => Err(TaskFailure::Preempted),
+        TaskExit::Unavailable => Err(TaskFailure::Unavailable),
+        TaskExit::Returned(_) if expired() => Err(TaskFailure::Late),
+        TaskExit::Returned(n)
+            if op == TaskOp::Run && input.checked_add(1 + slot as u64) == Some(n) =>
+        {
+            Ok(n)
+        }
+        TaskExit::Returned(_) => Err(TaskFailure::Invalid),
+    }
 }
 
 impl Pending {
     // A worker can only act on a request actually received from L1.
-    fn respond(&self, b: &mut Supervisor, k: &mut Kernel) -> Result<Response, Error> {
+    fn respond(&self, b: &mut Supervisor, k: &mut Kernel, op: TaskOp) -> Result<Response, Error> {
         if !k.caller_is_live(self.caller) {
             return Err(Error::Correlation);
         }
@@ -287,21 +343,21 @@ impl Pending {
             PEER => 1,
             _ => return Err(Error::Correlation),
         };
-        let TaskExit::Returned(result) = arch::task_call(slot, TaskOp::Run, received.word) else {
-            return Err(Error::Recovery);
+        let outcome = match invoke(slot, op, received.word, self.issued_at) {
+            Ok(result) => Ok(Transfer::issue(
+                b,
+                k,
+                received.destination,
+                CLIENT,
+                IpcOp::Pong,
+                result,
+                self.seq,
+            )?),
+            Err(reason) => Err(reason),
         };
-        let transfer = Transfer::issue(
-            b,
-            k,
-            received.destination,
-            CLIENT,
-            IpcOp::Pong,
-            result,
-            self.seq,
-        )?;
         Ok(Response {
             request_trace: received.flow.trace_id,
-            transfer,
+            outcome,
         })
     }
 }
@@ -317,9 +373,13 @@ pub struct Service {
     generation: u32,
     paused: bool,
     tick: u64,
+    attempt: u64,
     seq: u64,
     decisions: u64,
     completed: u64,
+    failed: u64,
+    #[cfg(any(test, feature = "diagnostics"))]
+    probe_op: TaskOp,
     quiet: u64,
     wakes: u64,
     missed: u64,
@@ -344,9 +404,13 @@ impl Service {
             generation: 1,
             paused: false,
             tick: 0,
+            attempt: 0,
             seq: 0,
             decisions: 0,
             completed: 0,
+            failed: 0,
+            #[cfg(any(test, feature = "diagnostics"))]
+            probe_op: TaskOp::Run,
             quiet: 0,
             wakes: 0,
             missed: 0,
@@ -364,12 +428,17 @@ impl Service {
     }
 
     fn issue(&mut self, k: &mut Kernel, target: EntityId, n: u32) -> Result<Pending, Error> {
+        let (caller, _) = self.b.caller(target).ok_or(Error::Admission)?;
+        // A declined attempt must never reuse evidence or count as accepted work.
+        let trace = self.attempt.checked_add(1).ok_or(Error::Evidence)?;
+        self.attempt = trace;
         let seq = self.seq.checked_add(1).ok_or(Error::Evidence)?;
+        let decision = self.decisions.checked_add(1).ok_or(Error::Evidence)?;
         let event = SensoryEvent {
             channel: SensoryChannel::Tvak,
             source_entity: CLIENT,
             band: BAND,
-            trace_id: seq,
+            trace_id: trace,
             word: u64::from(n),
             tick: self.tick,
             epistemic: EpistemicSource::Pratyaksha,
@@ -380,13 +449,18 @@ impl Service {
         let p = self
             .mind
             .perceive_witnessed(&event, 1, 1, self.tick)
-            .map_err(|_| Error::Evidence)?;
+            .map_err(|e| match e {
+                aios_manomaya::FocusError::Stale | aios_manomaya::FocusError::Afflicted => {
+                    Error::Rejected
+                }
+                _ => Error::Deferred,
+            })?;
         let focus = self
             .mind
             .step(false, false)
             .focused
             .ok_or(Error::Evidence)?;
-        if focus.trace_id != seq || focus.entity != CLIENT {
+        if focus.trace_id != trace || focus.entity != CLIENT {
             return Err(Error::Evidence);
         }
         let proposal = IntentProposal {
@@ -407,18 +481,19 @@ impl Service {
             target_generation: generation,
             expires_at: self.tick.checked_add(1).ok_or(Error::Time)?,
         };
-        let SamkalpaOutcome::Cleared(approved) =
-            self.mind
+        let approved =
+            match self
+                .mind
                 .propose_scoped_from(&self.b, &p, self.tick, proposal, scope, &[])
-        else {
-            return Err(Error::Evidence);
-        };
-        if approved.is_constrained() || *approved.proposal() != proposal {
+            {
+                SamkalpaOutcome::Cleared(approved) => approved,
+                SamkalpaOutcome::Vetoed => return Err(Error::Rejected),
+                SamkalpaOutcome::Deferred => return Err(Error::Deferred),
+            };
+        if *approved.proposal() != proposal {
+            self.mind.cancel_approval(CLIENT, 1, trace);
             return Err(Error::Evidence);
         }
-        let (caller, _) = self.b.caller(target).ok_or(Error::Admission)?;
-        self.seq = seq;
-        self.decisions = self.decisions.checked_add(1).ok_or(Error::Evidence)?;
         let mut port = Port {
             b: &mut self.b,
             k,
@@ -430,11 +505,23 @@ impl Service {
         let action = self
             .mind
             .execute_approved(approved, &mut port, 1, self.tick, &[], None)
-            .map_err(|_| Error::Transport)?;
+            .map_err(|e| match e {
+                EffectError::Deferred => Error::Deferred,
+                EffectError::Expired | EffectError::Vetoed | EffectError::Cancelled => {
+                    Error::Rejected
+                }
+                EffectError::Constrained => Error::Preview,
+                _ => Error::Transport,
+            })?;
+        if action == EffectOutcome::ConstrainedPreview && port.issued.is_none() {
+            return Err(Error::Preview);
+        }
         if action != EffectOutcome::Spoken {
             return Err(Error::Transport);
         }
         let request = port.issued.ok_or(Error::Transport)?;
+        self.seq = seq;
+        self.decisions = decision;
         Ok(Pending {
             seq,
             caller,
@@ -443,6 +530,58 @@ impl Service {
             generation: self.generation(target),
             request,
         })
+    }
+
+    fn outstanding(&self) -> u64 {
+        self.seq - self.completed - self.failed
+    }
+
+    fn refusal(out: &mut impl Write, error: Error) -> Result<(), Error> {
+        match error {
+            Error::Rejected => writeln!(out, "REJECTED")?,
+            Error::Deferred => writeln!(out, "DEFERRED")?,
+            Error::Preview => writeln!(out, "PREVIEW")?,
+            other => return Err(other),
+        }
+        Ok(())
+    }
+
+    // Refrain from renewing only the faulting identity. L2 reclaims its
+    // capability and holder at expiry. P has no independent replacement.
+    fn stop_task(
+        &mut self,
+        out: &mut impl Write,
+        entity: EntityId,
+        failure: TaskFailure,
+        fatal: bool,
+    ) -> Result<(), Error> {
+        let generation = self.generation(entity);
+        let (code, address) = match failure {
+            TaskFailure::Fault(code, address) => (code, address),
+            _ => (0, 0),
+        };
+        let slot = usize::from(entity == PEER);
+        if !self.dispatch[slot].report(FaultRecord {
+            entity,
+            generation,
+            code,
+            location: address,
+            tick: self.tick,
+        }) {
+            return Err(Error::Correlation);
+        }
+        if entity == WORKER {
+            self.health = Health::Withheld {
+                fatal,
+                earliest: self.tick.saturating_add(30),
+            };
+            writeln!(
+                out,
+                "STALLED tick={} gen={} code={} address={}",
+                self.tick, generation, code, address
+            )?;
+        }
+        Ok(())
     }
 
     fn complete(
@@ -456,15 +595,45 @@ impl Service {
         // two calls have identical destinations and payloads. Only same-pulse
         // responses are supported by this cooperative console.
         if reply.request_trace != p.request.trace
-            || self.tick != p.issued_at
             || !k.caller_is_live(p.caller)
             || self.generation(p.request.to) != p.generation
         {
             return Err(Error::Correlation);
         }
-        let s = reply.transfer.receive(&mut self.b, k)?;
         let target = p.request.to;
         let lane = if target == WORKER { 'Q' } else { 'P' };
+        // A correctly correlated Pong must be drained even when its
+        // original foreground pulse has elapsed. Never drain a foreign reply.
+        let outcome = match reply.outcome {
+            Ok(t) => {
+                let s = t.receive(&mut self.b, k)?;
+                if self.tick == p.issued_at {
+                    Ok((s, t.trace))
+                } else {
+                    Err(TaskFailure::Late)
+                }
+            }
+            Err(reason) => Err(reason),
+        };
+        let (s, reply_trace) = match outcome {
+            Ok(s) => s,
+            Err(reason) => {
+                self.failed += 1;
+                writeln!(
+                    out,
+                    "FAILED lane={} input={} seq={} decision={} gen={} sent={} tick={} reason={}",
+                    lane,
+                    p.request.word,
+                    p.seq,
+                    p.decision,
+                    p.generation,
+                    p.request.trace,
+                    self.tick,
+                    reason.reason()
+                )?;
+                return self.stop_task(out, target, reason, false);
+            }
+        };
         if s.flow.source_entity != target
             || s.destination != CLIENT
             || s.word != p.request.word + if target == WORKER { 1 } else { 2 }
@@ -489,7 +658,7 @@ impl Service {
             p.decision,
             p.generation,
             p.request.trace,
-            reply.transfer.trace,
+            reply_trace,
             self.tick
         )?;
         Ok(())
@@ -506,7 +675,24 @@ impl Service {
             writeln!(out, "PAUSED")?;
             return Ok(());
         }
-        if lane != b'P' && self.health != Health::Ready {
+        // Only the diagnostic profile can select a fault after *both*
+        // ordinary IPC admissions. The original client sequence is retained.
+        #[cfg(any(test, feature = "diagnostics"))]
+        let (lane, ops) = match lane {
+            b'F' | b'X' | b'T' if self.observed != 7 => {
+                writeln!(out, "REJECTED")?;
+                return Ok(());
+            }
+            b'F' => (b'B', [TaskOp::Fault, TaskOp::Run]),
+            b'X' => (b'B', [TaskOp::Probe, TaskOp::Run]),
+            b'T' => (b'B', [TaskOp::Run, TaskOp::Overrun]),
+            _ => (lane, [TaskOp::Run; 2]),
+        };
+        #[cfg(not(any(test, feature = "diagnostics")))]
+        let ops = [TaskOp::Run; 2];
+        if (lane != b'P' && self.health != Health::Ready)
+            || (lane != b'Q' && self.dispatch[1].fault().is_some())
+        {
             writeln!(out, "UNAVAILABLE")?;
             return Ok(());
         }
@@ -522,22 +708,48 @@ impl Service {
             writeln!(out, "DEFERRED")?;
             return Ok(());
         }
-        let first = self.issue(k, if lane == b'P' { PEER } else { WORKER }, n)?;
+        let first = match self.issue(k, if lane == b'P' { PEER } else { WORKER }, n) {
+            Ok(first) => first,
+            Err(e) => return Self::refusal(out, e),
+        };
         if lane == b'B' {
             // Both real IPC requests are outstanding before either worker runs.
-            let second = self.issue(k, PEER, n)?;
-            let r2 = second.respond(&mut self.b, k)?;
-            let r1 = first.respond(&mut self.b, k)?;
+            let second = match self.issue(k, PEER, n) {
+                Ok(second) => second,
+                Err(e) => {
+                    // Q already owns an accepted request even if P declines.
+                    let response = first.respond(&mut self.b, k, ops[0])?;
+                    self.complete(k, out, first, response)?;
+                    return Self::refusal(out, e);
+                }
+            };
+            let r2 = second.respond(&mut self.b, k, ops[1])?;
+            let r1 = first.respond(&mut self.b, k, ops[0])?;
+            #[cfg(any(test, feature = "diagnostics"))]
+            if ops[0] == TaskOp::Probe {
+                // This diagnostic also exercises a real failed restart probe.
+                self.probe_op = TaskOp::Overrun;
+            }
             self.complete(k, out, second, r2)?;
             self.complete(k, out, first, r1)?;
         } else {
-            let r = first.respond(&mut self.b, k)?;
+            let r = first.respond(&mut self.b, k, TaskOp::Run)?;
             self.complete(k, out, first, r)?;
         }
         Ok(())
     }
 
     fn recover(&mut self, k: &mut Kernel, out: &mut impl Write) -> Result<(), Error> {
+        if self.dispatch[1].fault().is_some() {
+            // The old Q identity was already retired. Without an independent
+            // witness we cannot certify a replacement.
+            self.health = Health::Contained;
+            writeln!(out, "CONTAINED gen={} tick={}", self.generation, self.tick)?;
+            return Ok(());
+        }
+        if self.b.credits(PEER) == 0 {
+            return Ok(());
+        }
         match self
             .b
             .request_recovery(k, &mut self.worker, &mut self.fallback)
@@ -545,7 +757,7 @@ impl Service {
             LadderOutcome::Waiting { .. } => (),
             LadderOutcome::AwaitingProbe => {
                 if !arch::reset_task(0) {
-                    return Err(Error::Recovery);
+                    return self.retire_probe(out, TaskFailure::Unavailable);
                 }
                 let challenge = self.tick;
                 let ping = Transfer::issue(
@@ -558,8 +770,13 @@ impl Service {
                     self.tick,
                 )?;
                 let input = ping.receive(&mut self.b, k)?;
-                let TaskExit::Returned(value) = arch::task_call(0, TaskOp::Run, input.word) else {
-                    return Err(Error::Recovery);
+                #[cfg(any(test, feature = "diagnostics"))]
+                let op = core::mem::replace(&mut self.probe_op, TaskOp::Run);
+                #[cfg(not(any(test, feature = "diagnostics")))]
+                let op = TaskOp::Run;
+                let value = match invoke(0, op, input.word, challenge) {
+                    Ok(value) => value,
+                    Err(reason) => return self.retire_probe(out, reason),
                 };
                 let pong =
                     Transfer::issue(&mut self.b, k, WORKER, PEER, IpcOp::Pong, value, self.tick)?;
@@ -569,7 +786,7 @@ impl Service {
                     .confirm_restart(k, &mut self.worker, reply, pong.trace, challenge + 1)
                     || self.worker.generation() <= self.generation
                 {
-                    return Err(Error::Recovery);
+                    return self.retire_probe(out, TaskFailure::Invalid);
                 }
                 self.generation = self.worker.generation();
                 if !self.dispatch[0].resume(self.generation) {
@@ -617,6 +834,20 @@ impl Service {
             .map_err(|_| Error::Output)
     }
 
+    fn retire_probe(&mut self, out: &mut impl Write, reason: TaskFailure) -> Result<(), Error> {
+        // Never advertise the provisional generation. L2 will revoke it at
+        // heartbeat expiry while the independent lane remains available.
+        self.health = Health::Retiring;
+        writeln!(
+            out,
+            "PROBE_FAILED gen={} reason={} tick={}",
+            self.worker.generation(),
+            reason.reason(),
+            self.tick
+        )?;
+        Ok(())
+    }
+
     /// Begin at the post-handoff boundary. Only IRQ-backed service may use
     /// this path. Ordinary host fixtures advance the simulated clock directly.
     pub fn bind_timer(&mut self, start: u64) -> Result<(), Error> {
@@ -638,7 +869,7 @@ impl Service {
             Health::Ready if self.generation == 1 => "ok",
             Health::Ready => "restarted",
             Health::Withheld { .. } => "stalled",
-            Health::Recovering { .. } => "recovering",
+            Health::Recovering { .. } | Health::Retiring => "recovering",
             Health::Contained => "contained",
         };
         writeln!(
@@ -646,7 +877,7 @@ impl Service {
             concat!(
                 "STATUS tick={} paused={} holders={} caps={} streams={} queued={} outstanding={} ",
                 "credits={} completed={} quiet={} wakes={} gen={} reason={} missed={} focus={} ",
-                "origin={} captured={} late={} max_batch={} lost={} clock={}"
+                "origin={} captured={} late={} max_batch={} lost={} clock={} failed={} frames={} pinned={}"
             ),
             self.tick,
             u8::from(self.paused),
@@ -654,7 +885,7 @@ impl Service {
             k.capability_slots_in_use(),
             k.stream_slots_in_use(),
             queued,
-            self.seq - self.completed,
+            self.outstanding(),
             self.b.credits(CLIENT),
             self.completed,
             self.quiet,
@@ -677,6 +908,9 @@ impl Service {
             } else {
                 "fixture"
             },
+            self.failed,
+            k.frames_in_use(),
+            k.pinned(),
         )?;
         Ok(())
     }
@@ -698,36 +932,19 @@ impl Service {
                     out,
                     "CANCELLED pending={} issued={}",
                     cancelled,
-                    self.seq - self.completed
+                    self.outstanding()
                 )?;
             }
             Command::Request(lane, n) => self.request(k, out, lane, n)?,
             #[cfg(any(test, feature = "diagnostics"))]
-            Command::Stall(fatal) if self.health == Health::Ready && self.observed == 7 => {
+            Command::Stall(fatal)
+                if !self.paused && self.health == Health::Ready && self.observed == 7 =>
+            {
                 // Only the diagnostic profile selects the fixed exception entry.
                 // The CPU must actually deliver the fault before L2 records it.
                 let op = if fatal { TaskOp::Probe } else { TaskOp::Fault };
-                let TaskExit::Fault { code, address } = arch::task_call(0, op, 0) else {
-                    return Err(Error::Recovery);
-                };
-                if !self.dispatch[0].report(FaultRecord {
-                    entity: WORKER,
-                    generation: self.generation,
-                    code,
-                    location: address,
-                    tick: self.tick,
-                }) {
-                    return Err(Error::Recovery);
-                }
-                self.health = Health::Withheld {
-                    fatal,
-                    earliest: self.tick.saturating_add(30),
-                };
-                writeln!(
-                    out,
-                    "STALLED tick={} gen={} code={} address={}",
-                    self.tick, self.generation, code, address
-                )?;
+                let reason = invoke(0, op, 0, self.tick).err().ok_or(Error::Recovery)?;
+                self.stop_task(out, WORKER, reason, fatal)?;
             }
             #[cfg(any(test, feature = "diagnostics"))]
             Command::Stall(_) => writeln!(out, "REJECTED")?,
@@ -765,7 +982,9 @@ impl Service {
         self.wakes += 1;
         let at = SampledTick(now);
         for id in [CLIENT, PEER, WORKER] {
-            if id == WORKER && self.health != Health::Ready {
+            if (id == WORKER && self.health != Health::Ready)
+                || (id == PEER && self.dispatch[1].fault().is_some())
+            {
                 continue;
             }
             // Idle tasks have no pending call. A recorded fault withholds
@@ -783,8 +1002,21 @@ impl Service {
             .self_heal_cycle(k, &at, || {})
             .map_err(|_| Error::Supervisor)?;
         for id in state.expired.into_iter().flatten() {
+            if id == PEER && self.dispatch[1].fault().is_some() {
+                self.mind.forget_entity(PEER);
+                writeln!(out, "PEER_CONTAINED tick={}", now)?;
+                continue;
+            }
             if id != WORKER {
                 return Err(Error::Supervisor);
+            }
+            if self.health == Health::Retiring {
+                if self.b.caller(WORKER).is_some() || !self.b.is_quarantined(WORKER) {
+                    return Err(Error::Recovery);
+                }
+                self.health = Health::Contained;
+                writeln!(out, "CONTAINED gen={} tick={}", self.generation, now)?;
+                continue;
             }
             let Health::Withheld { fatal, earliest } = self.health else {
                 return Err(Error::Supervisor);
@@ -839,6 +1071,39 @@ mod tests {
             .pulse(k, now, || bytes.next(), &mut out)
             .unwrap_or_else(|e| panic!("tick {now}, {input:?}: {e:?}"));
         out
+    }
+
+    #[test]
+    fn revoked_reply_right_rejects_only_that_attempt_and_settles_its_sibling() {
+        let mut k = Kernel::new();
+        let mut s = Service::start(&mut k).unwrap();
+        let (caller, cap) = s.b.caller(PEER).unwrap();
+        assert!(k.revoke_capability(caller, cap));
+        let log = step(&mut s, &mut k, "B00000007\n");
+        assert!(log.starts_with("REPLY lane=Q input=7 output=8 seq=1 decision=1"));
+        assert!(log.ends_with("REJECTED\n"));
+        assert_eq!(step(&mut s, &mut k, "P00000007\n"), "REJECTED\n");
+        assert_eq!(
+            (s.attempt, s.seq, s.outstanding(), k.pending_len(PEER)),
+            (3, 1, 0, 0)
+        );
+        assert!(step(&mut s, &mut k, "Q00000007\n").contains("output=8 seq=2 decision=2"));
+        assert!(step(&mut s, &mut k, "?\n").contains("frames=0 pinned=0"));
+    }
+
+    #[test]
+    fn withheld_perception_creates_no_send_or_debt_and_preserves_override() {
+        let mut k = Kernel::new();
+        let mut s = Service::start(&mut k).unwrap();
+        for _ in 0..3 {
+            s.mind.record_viparyaya(CLIENT);
+        }
+        assert_eq!(step(&mut s, &mut k, "Q00000008\n"), "REJECTED\n");
+        assert_eq!(
+            (s.seq, s.decisions, s.outstanding(), k.pending_len(WORKER)),
+            (0, 0, 0, 0)
+        );
+        assert_eq!(step(&mut s, &mut k, "!"), "STOPPED\n");
     }
 
     #[test]
@@ -1011,8 +1276,8 @@ mod tests {
         step(&mut s, &mut k, "");
         let first = s.issue(&mut k, WORKER, 99).unwrap();
         let second = s.issue(&mut k, WORKER, 99).unwrap();
-        let r1 = first.respond(&mut s.b, &mut k).unwrap();
-        let r2 = second.respond(&mut s.b, &mut k).unwrap();
+        let r1 = first.respond(&mut s.b, &mut k, TaskOp::Run).unwrap();
+        let r2 = second.respond(&mut s.b, &mut k, TaskOp::Run).unwrap();
         let mut out = String::new();
         assert_eq!(
             s.complete(&mut k, &mut out, second, r1),
@@ -1034,13 +1299,77 @@ mod tests {
         let mut s = Service::start(&mut k).unwrap();
         step(&mut s, &mut k, "");
         let pending = s.issue(&mut k, PEER, 99).unwrap();
-        let response = pending.respond(&mut s.b, &mut k).unwrap();
+        let response = pending.respond(&mut s.b, &mut k, TaskOp::Run).unwrap();
         s.tick += 1;
+        let mut log = String::new();
+        s.complete(&mut k, &mut log, pending, response).unwrap();
+        assert!(log.starts_with("FAILED lane=P ") && log.contains("reason=late"));
         assert_eq!(
-            s.complete(&mut k, &mut String::new(), pending, response),
-            Err(Error::Correlation)
+            (s.failed, s.outstanding(), k.pending_len(CLIENT)),
+            (1, 0, 0)
         );
         assert_eq!(s.completed, 0);
+        assert!(step(&mut s, &mut k, "Q00000005\n").contains("output=6 seq=2"));
+    }
+
+    #[test]
+    fn admitted_fault_and_failed_restart_settle_once_without_stranding_peer() {
+        let mut k = Kernel::new();
+        let mut s = Service::start(&mut k).unwrap();
+        step(&mut s, &mut k, "B00000004\n");
+        for (command, outcome) in [("F00000005\n", "RECOVERED"), ("X00000006\n", "CONTAINED")] {
+            let log = step(&mut s, &mut k, command);
+            assert!(log.starts_with("REPLY lane=P ") && log.contains("\nFAILED lane=Q "));
+            assert!(log.contains("reason=fault\nSTALLED") && !log.contains("REPLY lane=Q"));
+            assert_eq!(
+                (
+                    s.outstanding(),
+                    k.pending_len(CLIENT),
+                    k.pending_len(WORKER),
+                    k.pending_len(PEER)
+                ),
+                (0, 0, 0, 0)
+            );
+            let mut recovery = String::new();
+            for _ in 0..50 {
+                recovery.push_str(&step(&mut s, &mut k, ""));
+            }
+            assert!(recovery.contains(outcome), "{recovery}");
+            if command.starts_with('X') {
+                assert!(recovery.contains("PROBE_FAILED gen=3 reason=preempted"));
+                assert!(!recovery.contains("RECOVERED"));
+                assert!(s.b.is_quarantined(WORKER));
+                assert_eq!(k.holder_slots_in_use(), 2);
+                assert_eq!(s.generation, 2);
+            }
+            assert!(step(&mut s, &mut k, "P00000006\n").contains("output=8"));
+        }
+        assert_eq!((s.failed, s.completed, s.seq), (2, 6, 8));
+    }
+
+    #[test]
+    fn peer_preemption_preserves_main_reply_sequence_and_control() {
+        let mut k = Kernel::new();
+        let mut s = Service::start(&mut k).unwrap();
+        step(&mut s, &mut k, "B00000004\n");
+        step(&mut s, &mut k, "!");
+        assert_eq!(step(&mut s, &mut k, "\nT00000005\n"), "PAUSED\n");
+        step(&mut s, &mut k, "R\n");
+        let log = step(&mut s, &mut k, "T00000005\n");
+        assert!(log.starts_with("FAILED lane=P input=5 seq=4") && log.contains("reason=preempted"));
+        assert!(log.contains("REPLY lane=Q input=5 output=6 seq=3"));
+        assert_eq!(step(&mut s, &mut k, "P00000006\n"), "UNAVAILABLE\n");
+        for _ in 0..6 {
+            step(&mut s, &mut k, "");
+        }
+        assert!(s.b.is_quarantined(PEER));
+        assert_eq!(k.holder_slots_in_use(), 2);
+        assert_eq!((s.outstanding(), s.failed, s.completed), (0, 1, 3));
+        assert!(step(&mut s, &mut k, "Q00000007\n").contains("output=8 seq=5"));
+        assert_eq!(
+            step(&mut s, &mut k, "C\n"),
+            "CANCELLED pending=0 issued=0\n"
+        );
     }
 
     #[test]
