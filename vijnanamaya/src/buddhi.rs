@@ -202,10 +202,7 @@ impl<C: Copy, A: Copy> BuddhiEngine<C, A> {
 
     /// Looks up a supervisor-owned caller. Never re-admits.
     pub fn caller(&self, entity: EntityId) -> Option<(C, CapabilityHandle)> {
-        self.registry
-            .iter()
-            .flatten()
-            .find(|bound| bound.entity == entity)
+        self.binding(entity)
             .map(|bound| (bound.caller, bound.capability))
     }
 
@@ -224,10 +221,13 @@ impl<C: Copy, A: Copy> BuddhiEngine<C, A> {
     }
 
     pub fn awaiting_probe(&self, entity: EntityId) -> bool {
-        self.registry
-            .iter()
-            .flatten()
-            .any(|b| b.entity == entity && b.probe.is_some())
+        self.binding(entity).is_some_and(|b| b.probe.is_some())
+    }
+
+    // remember updates an existing entity in place, so there is only one
+    // binding per entity. Never cache a reference across a registry change.
+    fn binding(&self, entity: EntityId) -> Option<&Bound<C>> {
+        self.registry.iter().flatten().find(|b| b.entity == entity)
     }
 
     fn binding_mut(&mut self, entity: EntityId) -> Option<&mut Bound<C>> {
@@ -519,8 +519,9 @@ impl<C: Copy, A: Copy> BuddhiEngine<C, A> {
         if self.vairagya.is_quarantined(sender) {
             return Err(FlowError::Vital(PramanaError::Quarantined));
         }
-        if (self.awaiting_probe(sender) && message.op != IpcOp::Pong)
-            || (self.awaiting_probe(message.to) && message.op != IpcOp::Ping)
+        let binding = self.binding(sender);
+        if (message.op != IpcOp::Pong && binding.is_some_and(|b| b.probe.is_some()))
+            || (message.op != IpcOp::Ping && self.awaiting_probe(message.to))
         {
             return Err(FlowError::Vital(PramanaError::Shuttered));
         }
@@ -540,8 +541,8 @@ impl<C: Copy, A: Copy> BuddhiEngine<C, A> {
                 return Err(FlowError::Vital(PramanaError::Shuttered));
             }
         }
-        let (caller, _) = self
-            .caller(sender)
+        let caller = binding
+            .map(|b| b.caller)
             .ok_or(FlowError::Vital(PramanaError::Unknown))?;
         self.pramana
             .charge(sender, cost)
@@ -2163,6 +2164,45 @@ mod tests {
         );
         assert!(log.text.contains("niscaya: rung 5 santa"));
         assert!(log.text.contains("vijnanamaya: intuition verified"));
+    }
+
+    #[test]
+    fn sender_and_target_probe_checks_follow_only_the_current_binding() {
+        use super::{FlowError, PramanaError, Probe};
+        use aios_contracts::{CadenceBand, FlowMeta, IpcMessage, IpcOp};
+        let mut kernel = Kernel::new();
+        let mut b = BuddhiEngine::new(kernel.mint_vitality().unwrap());
+        let (a, z) = (EntityId::CORE, EntityId::SAMPLE);
+        let (caller, cap) = b.admit(&mut kernel, a, 2).unwrap();
+        b.admit(&mut kernel, z, 2).unwrap();
+        let msg = |op| IpcMessage {
+            capability: cap,
+            from: a,
+            to: z,
+            op,
+            flow: FlowMeta::new(CadenceBand::Vital, 1, a),
+            stream: None,
+            word: 1,
+        };
+        let cost = core::num::NonZeroU32::MIN;
+        let probe = Some(Probe {
+            generation: 2,
+            peer: None,
+            pong: None,
+        });
+        let denied = Err(FlowError::Vital(PramanaError::Shuttered));
+        b.binding_mut(a).unwrap().probe = probe;
+        assert!(b.remember(a, caller, cap));
+        assert_eq!(b.spanda_send(&mut kernel, msg(IpcOp::Ping), cost), denied);
+        b.binding_mut(a).unwrap().probe = None;
+        b.binding_mut(z).unwrap().probe = probe;
+        assert_eq!(b.spanda_send(&mut kernel, msg(IpcOp::Pong), cost), denied);
+        assert_eq!(b.credits(a), 2);
+        assert_eq!(kernel.pending_len(z), 0);
+        assert!(b.spanda_send(&mut kernel, msg(IpcOp::Ping), cost).is_ok());
+        b.forget(z);
+        assert!(!b.awaiting_probe(z));
+        assert_eq!(b.credits(a), 1);
     }
 
     #[test]

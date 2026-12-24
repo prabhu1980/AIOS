@@ -78,6 +78,11 @@ impl Pramana {
 
     /// Advances the trusted clock. A regression mutates nothing.
     pub fn advance_clock(&mut self, tick: u64) -> Result<(), PramanaError> {
+        // The same clock edge can be observed by several peers and the
+        // service cycle. It cannot start another epoch.
+        if tick == self.now {
+            return Ok(());
+        }
         if tick < self.now {
             return Err(PramanaError::ClockRegression);
         }
@@ -140,18 +145,17 @@ impl Pramana {
 
     /// Records a heartbeat. Invalid ticks mutate nothing, including the clock.
     pub fn heartbeat(&mut self, entity: EntityId, tick: u64) -> Result<(), PramanaError> {
-        let Some(record) = self.find(entity) else {
+        let now = self.now;
+        let Some(record) = self.find_mut(entity) else {
             return Err(PramanaError::Unknown);
         };
         if !record.live {
             return Err(PramanaError::Dead);
         }
-        if tick < record.last_heartbeat || tick > self.now {
+        if tick < record.last_heartbeat || tick > now {
             return Err(PramanaError::InvalidTick);
         }
-        if let Some(live) = self.find_mut(entity) {
-            live.last_heartbeat = tick;
-        }
+        record.last_heartbeat = tick;
         Ok(())
     }
 
@@ -280,6 +284,28 @@ mod tests {
             pramana.admit(EntityId(0), DEFAULT_ENERGY),
             Err(PramanaError::Duplicate)
         );
+    }
+
+    #[test]
+    fn repeated_edge_updates_only_the_named_record_and_never_refills_twice() {
+        let mut p = Pramana::new();
+        for i in 0..MAX_ADMITTED as u64 {
+            p.admit(EntityId(i), 2).unwrap();
+        }
+        let last = EntityId(MAX_ADMITTED as u64 - 1);
+        let tick = u64::from(crate::pratibha::VISHRANTI_STRETCH_CADENCE);
+        p.advance_clock(tick).unwrap();
+        p.charge(last, cost(1)).unwrap();
+        for _ in 0..3 {
+            p.advance_clock(tick).unwrap();
+            p.heartbeat(last, tick).unwrap();
+        }
+        assert_eq!(p.energy_remaining(last), Some(1));
+        assert_eq!(p.probe().iter().flatten().count(), MAX_ADMITTED - 1);
+        assert!(p.is_live(last));
+        assert_eq!(p.heartbeat(EntityId(0), tick), Err(PramanaError::Dead));
+        assert!(p.release(last));
+        assert_eq!(p.heartbeat(last, tick), Err(PramanaError::Unknown));
     }
 
     #[test]
