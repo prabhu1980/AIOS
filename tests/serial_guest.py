@@ -96,6 +96,7 @@ class Probe:
         exited = handoff = armed = grounded = calibrated = False
         while time.monotonic() < deadline:
             line = self.read(deadline - time.monotonic())
+            check(not line.startswith(("Synchronous Exception at ", "ASSERT [")), f"firmware fault: {line}")
             if not self.args.diagnostics:
                 check(line not in {"AIOS_CYCLE2_COMPLETE", "AIOS_CYCLE3_COMPLETE", "fault injected"},
                       f"diagnostic fixture in normal boot: {line}")

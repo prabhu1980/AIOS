@@ -378,6 +378,7 @@ mod uefi_boot {
         core::sync::atomic::AtomicBool::new(false);
 
     #[cfg(feature = "diagnostics")]
+    #[inline(never)]
     fn diagnostics() -> bool {
         // The seed has its own kernel and storage. Its callers never enter live service.
         static DEMO: BootCell<Kernel> = BootCell::new(Kernel::new());
@@ -426,6 +427,14 @@ mod uefi_boot {
             fail_boot()
         }
 
+        run_live(image, sys)
+    }
+
+    // Keep the seed's temporary stack disjoint from the retained service.
+    // On ARM virt, nesting both frames reached the firmware guard page.
+    // Both functions must remain separate even in an LTO release image.
+    #[inline(never)]
+    fn run_live(image: *mut core::ffi::c_void, sys: *mut SystemTable) -> ! {
         // SAFETY: Exactly one entry has acquired BOOT_ENTERED, and no IRQ handler
         // aliases either static. No pointer to firmware is stored in Service.
         let (kernel, map_buf) = unsafe { (&mut *KERNEL.as_mut_ptr(), &mut *MEM_MAP.as_mut_ptr()) };
