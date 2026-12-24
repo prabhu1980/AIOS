@@ -146,6 +146,28 @@ impl ManasEngine {
         }
     }
 
+    /// Executes an L2-cleared [`crate::samkalpa::ApprovedIntent`] through the
+    /// five *Karmendriyas* against this engine's internal *Smṛti* store.
+    pub fn execute_approved<P: crate::effector::KarmendriyaPort>(
+        &mut self,
+        approved: crate::samkalpa::ApprovedIntent,
+        port: &mut P,
+        generation: u64,
+        tick: u64,
+        payload: &[u8],
+        journal: Option<&mut dyn crate::memory::MemoryJournal>,
+    ) -> Result<crate::effector::EffectOutcome, crate::effector::EffectError> {
+        crate::effector::dispatch_approved(
+            approved,
+            &mut self.memory,
+            port,
+            generation,
+            tick,
+            payload,
+            journal,
+        )
+    }
+
     /// Explicitly enters `Nidrā` (*Tamas*), zero-scrubbing all `ephemeral-scratch`.
     pub fn enter_nidra(&mut self) -> usize {
         self.memory.scrub_all_scratch()

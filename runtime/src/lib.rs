@@ -9,11 +9,13 @@
 
 pub mod console;
 pub mod kernel_api;
+pub mod manas_loop;
 pub mod platform;
 pub mod sample;
 pub mod seed;
 pub mod storage;
 pub mod supervisor;
 
+pub use manas_loop::run_manomaya_loop;
 pub use platform::Platform;
 pub use seed::run_seed_loop;

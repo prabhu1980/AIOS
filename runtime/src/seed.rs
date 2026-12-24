@@ -183,6 +183,10 @@ pub fn run_seed_loop<P: Platform, K: SeedKernel>(
         return false;
     }
 
+    if !crate::manas_loop::run_manomaya_loop(platform, kernel, authority) {
+        return false;
+    }
+
     platform.writeln("stillness: enter");
     let _ = platform.ticks();
     true
@@ -426,7 +430,11 @@ mod tests {
         let mut raw = aios_kernel::Kernel::new();
         let mut kernel = crate::kernel_api::KernelAdapter::new(&mut raw);
         let mut store = crate::storage::MemoryStore::new();
-        assert!(run_seed_loop(&mut platform, &mut kernel, &mut store));
+        assert!(
+            run_seed_loop(&mut platform, &mut kernel, &mut store),
+            "log:\n{}",
+            platform.log
+        );
         assert!(platform.log.contains("IPC round-trip ok"));
         assert!(platform.log.contains("stream buffer zero-copy ok"));
         assert!(platform.log.contains("user record persisted"));

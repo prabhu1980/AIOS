@@ -33,8 +33,18 @@ require_markers() {
     "niscaya: rung 5 santa"
     "vijnanamaya: intuition verified"
     "AIOS status: vijnanamaya intuition sheath healthy"
+    "manomaya: os-immutable sealed"
+    "manomaya: viparyaya rejected"
+    "manomaya: tvak vak cleared"
+    "manomaya: vikalpa deferred"
+    "manomaya: smrti journal verified"
+    "manomaya: karmendriya cycle ok"
+    "manomaya: nidra scrub ok"
+    "manomaya: functional layer verified"
+    "AIOS status: manomaya functional sheath healthy"
     "stillness: enter"
     "AIOS_CYCLE2_COMPLETE"
+    "AIOS_CYCLE3_COMPLETE"
   )
   local marker
   local last_line=0
@@ -55,7 +65,7 @@ require_markers() {
     fi
     last_line="$line"
   done
-  if grep -E -q "panic contained|seed loop failed|vijnanamaya failed|exception contained|watchdog disable failed" "$log"; then
+  if grep -E -q "panic contained|seed loop failed|vijnanamaya failed|manomaya failed|exception contained|watchdog disable failed" "$log"; then
     echo "unexpected panic or error output" >&2
     echo "---- serial log ----" >&2
     cat "$log" >&2
@@ -86,7 +96,7 @@ wait_for_complete() {
   local seconds="$3"
   local i
   for i in $(seq 1 "$seconds"); do
-    if [[ -f "$log" ]] && grep -F -q "AIOS_CYCLE2_COMPLETE" "$log"; then
+    if [[ -f "$log" ]] && grep -F -q "AIOS_CYCLE3_COMPLETE" "$log"; then
       return 0
     fi
     if ! kill -0 "$pid" 2>/dev/null; then

@@ -174,6 +174,7 @@ mod uefi_boot {
                 serial::writeln("stillness: irq masked");
             }
             serial::writeln("AIOS_CYCLE2_COMPLETE");
+            serial::writeln("AIOS_CYCLE3_COMPLETE");
         }
         enter_stillness();
     }

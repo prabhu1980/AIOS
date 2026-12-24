@@ -1,0 +1,363 @@
+//! Live Cycle 3 functional loop uniting L1 `Ānandamaya`, L2 `Vijñānamaya`,
+//! and L3 `Manomaya` (`Karmendriya` effectors, `Tri-Guṇa`, `Citta-vṛtti`,
+//! `11 + 1` focus, and checksummed 4-class *Smṛti* memory).
+
+use core::num::NonZeroU32;
+
+use aios_contracts::{
+    CadenceBand, CapabilityHandle, EffectorKind, EntityId, EpistemicSource, FlowMeta, IpcMessage,
+    IpcOp, RiskLevel, SensoryChannel, SensoryEvent, Vritti,
+};
+use aios_manomaya::{
+    EffectError, EffectOutcome, InMemoryJournal, IntentProposal, KarmendriyaPort, ManasEngine,
+    MemoryError, SamkalpaOutcome, SmrtiStore,
+};
+use aios_vijnanamaya::kala::StepClock;
+use aios_vijnanamaya::{BuddhiEngine, KalaClock};
+
+use crate::platform::Platform;
+use crate::seed::SeedKernel;
+
+const M_CORE: EntityId = EntityId(710);
+const M_PEER: EntityId = EntityId(711);
+const M_CHILD: EntityId = EntityId(712);
+
+/// Concrete `KarmendriyaPort` routing approved L3 effects through live L2 `BuddhiEngine`
+/// onto L1 `Ānandamaya` (zero direct L3→L1 bypass).
+struct BuddhiPort<'a, K: SeedKernel> {
+    buddhi: &'a mut BuddhiEngine<K::Caller, K::Authority>,
+    kernel: &'a mut K,
+    clock: &'a mut StepClock,
+    cap_core: CapabilityHandle,
+    peer: EntityId,
+    last_spoken: Option<u64>,
+    last_routed: bool,
+    spawned: Option<EntityId>,
+}
+
+impl<K: SeedKernel> KarmendriyaPort for BuddhiPort<'_, K> {
+    fn speak(
+        &mut self,
+        entity: EntityId,
+        band: CadenceBand,
+        trace_id: u64,
+        word: u64,
+    ) -> Result<(), EffectError> {
+        let msg = IpcMessage {
+            capability: self.cap_core,
+            from: entity,
+            to: self.peer,
+            op: IpcOp::Ping,
+            flow: FlowMeta::new(band, trace_id, entity),
+            stream: None,
+            word,
+        };
+        self.buddhi
+            .spanda_send(self.kernel, msg, NonZeroU32::MIN)
+            .map_err(|_| EffectError::PortRejected)?;
+        let sig = self
+            .buddhi
+            .spanda_recv(self.kernel, self.peer)
+            .map_err(|_| EffectError::PortRejected)?;
+        self.last_spoken = Some(sig.word);
+        Ok(())
+    }
+
+    fn route(
+        &mut self,
+        entity: EntityId,
+        band: CadenceBand,
+        _trace_id: u64,
+        _word: u64,
+    ) -> Result<(), EffectError> {
+        self.clock.advance();
+        let _ = self.buddhi.record_heartbeat(entity, self.clock);
+        let _ = self.buddhi.record_heartbeat(self.peer, self.clock);
+        self.buddhi
+            .submit_work(aios_vijnanamaya::viveka::Work {
+                entity,
+                band,
+                cost: NonZeroU32::MIN,
+            })
+            .map_err(|_| EffectError::PortRejected)?;
+        let report = self
+            .buddhi
+            .self_heal_cycle(self.kernel, self.clock, || {})
+            .map_err(|_| EffectError::PortRejected)?;
+        self.last_routed = report.work.is_some();
+        Ok(())
+    }
+
+    fn spawn(&mut self, _parent: EntityId, hint: u64) -> Result<EntityId, EffectError> {
+        let child = EntityId(hint);
+        self.buddhi
+            .admit(self.kernel, child, 8)
+            .map_err(|_| EffectError::PortRejected)?;
+        self.spawned = Some(child);
+        Ok(child)
+    }
+}
+
+fn fail<P: Platform>(platform: &mut P, reason: &str) -> bool {
+    platform.writeln(reason);
+    false
+}
+
+/// Runs the live functional L3 `Manomaya` loop over L2 `Vijñānamaya` and L1 `Ānandamaya`.
+/// Leaves zero extra admitted holders or scratch behind.
+pub fn run_manomaya_loop<P: Platform, K: SeedKernel>(
+    platform: &mut P,
+    kernel: &mut K,
+    authority: K::Authority,
+) -> bool {
+    let baseline_holders = kernel.holder_slots_in_use();
+    let mut buddhi = BuddhiEngine::new(authority);
+    let Ok((_, cap_core)) = buddhi.admit(kernel, M_CORE, 16) else {
+        return fail(platform, "manomaya failed: admit core");
+    };
+    if buddhi.admit(kernel, M_PEER, 16).is_err() {
+        let _ = kernel.revoke_entity(authority, M_CORE);
+        return fail(platform, "manomaya failed: admit peer");
+    }
+
+    let ok = run_inner(platform, kernel, authority, &mut buddhi, cap_core);
+
+    // Cleanly release temporary Cycle 3 entities back to L1 Hiranyagarbha.
+    let _ = kernel.revoke_entity(authority, M_CHILD);
+    let _ = kernel.revoke_entity(authority, M_PEER);
+    let _ = kernel.revoke_entity(authority, M_CORE);
+
+    if ok && kernel.holder_slots_in_use() != baseline_holders {
+        return fail(platform, "manomaya failed: holder leak");
+    }
+    ok
+}
+
+fn run_inner<P: Platform, K: SeedKernel>(
+    platform: &mut P,
+    kernel: &mut K,
+    authority: K::Authority,
+    buddhi: &mut BuddhiEngine<K::Caller, K::Authority>,
+    cap_core: CapabilityHandle,
+) -> bool {
+    let mut manas = ManasEngine::new();
+    let mut journal = InMemoryJournal::<4>::new();
+    let mut clock = StepClock::new(1);
+    let _ = buddhi.record_heartbeat(M_CORE, &clock);
+    let _ = buddhi.record_heartbeat(M_PEER, &clock);
+
+    // 1. Seal os-immutable and verify tamper refusal.
+    if manas
+        .memory_mut()
+        .seal_immutable(1, M_CORE, 1, clock.now(), b"aios:cycle3")
+        .is_err()
+        || manas
+            .memory_mut()
+            .seal_immutable(1, M_CORE, 1, clock.now(), b"tamper")
+            != Err(MemoryError::Immutable)
+    {
+        return fail(platform, "manomaya failed: os-immutable");
+    }
+    platform.writeln("manomaya: os-immutable sealed");
+
+    // 2. Spoofed non-Tvak Agama claim must be dropped as Viparyaya.
+    let spoof = SensoryEvent {
+        channel: SensoryChannel::Srotra,
+        source_entity: M_PEER,
+        band: CadenceBand::Vital,
+        trace_id: 10,
+        word: 0,
+        tick: clock.now(),
+        epistemic: EpistemicSource::Agama,
+        well_formed: true,
+    };
+    let Ok(spoof_p) = manas.perceive_event(&spoof) else {
+        return fail(platform, "manomaya failed: perceive spoof");
+    };
+    if spoof_p.vritti != Vritti::Viparyaya || manas.viparyaya_drops() != 1 {
+        return fail(platform, "manomaya failed: viparyaya leaked");
+    }
+    platform.writeln("manomaya: viparyaya rejected");
+
+    // 3. Trusted Tvak human override wakes Guna -> Reflex -> L2 DiscernmentGate -> Vak IPC.
+    clock.advance();
+    let _ = buddhi.record_heartbeat(M_CORE, &clock);
+    let _ = buddhi.record_heartbeat(M_PEER, &clock);
+    let human = SensoryEvent {
+        channel: SensoryChannel::Tvak,
+        source_entity: M_CORE,
+        band: CadenceBand::Background,
+        trace_id: 11,
+        word: 108,
+        tick: clock.now(),
+        epistemic: EpistemicSource::Agama,
+        well_formed: true,
+    };
+    let Ok(percept) = manas.perceive_event(&human) else {
+        return fail(platform, "manomaya failed: perceive tvak");
+    };
+    let step = manas.step(false, false);
+    if !percept.human_override || percept.band != CadenceBand::Reflex || step.focused.is_none() {
+        return fail(platform, "manomaya failed: tvak focus");
+    }
+    let vak_prop = IntentProposal {
+        entity: M_CORE,
+        effector: EffectorKind::Vak,
+        band: percept.band,
+        vritti: percept.vritti,
+        source: percept.epistemic,
+        risk_override: Some(RiskLevel::ReadOnly),
+        cost: 1,
+        trace_id: percept.trace_id,
+        word: percept.word,
+    };
+    let SamkalpaOutcome::Cleared(vak_approved) = manas.propose_and_discern(buddhi, vak_prop) else {
+        return fail(platform, "manomaya failed: tvak discern");
+    };
+
+    let mut port = BuddhiPort {
+        buddhi,
+        kernel,
+        clock: &mut clock,
+        cap_core,
+        peer: M_PEER,
+        last_spoken: None,
+        last_routed: false,
+        spawned: None,
+    };
+    if manas.execute_approved(vak_approved, &mut port, 1, 2, b"", None) != Ok(EffectOutcome::Spoken)
+        || port.last_spoken != Some(108)
+    {
+        return fail(platform, "manomaya failed: vak execute");
+    }
+    platform.writeln("manomaya: tvak vak cleared");
+
+    // 4. Unverified Vikalpa mutation (Pani) must be deferred by live L2.
+    let vikalpa_prop = IntentProposal {
+        entity: M_CORE,
+        effector: EffectorKind::Pani,
+        band: CadenceBand::Intelligence,
+        vritti: Vritti::Vikalpa,
+        source: EpistemicSource::Unverified,
+        risk_override: Some(RiskLevel::BoundedWrite),
+        cost: 1,
+        trace_id: 12,
+        word: 0,
+    };
+    if manas.propose_and_discern(port.buddhi, vikalpa_prop) != SamkalpaOutcome::Deferred {
+        return fail(platform, "manomaya failed: vikalpa unblocked");
+    }
+    platform.writeln("manomaya: vikalpa deferred");
+
+    // 5. Verified Pramana Pani commits into user-durable + checksummed journal replay.
+    let pani_prop = IntentProposal {
+        entity: M_CORE,
+        effector: EffectorKind::Pani,
+        band: CadenceBand::Vital,
+        vritti: Vritti::Pramana,
+        source: EpistemicSource::Pratyaksha,
+        risk_override: Some(RiskLevel::BoundedWrite),
+        cost: 1,
+        trace_id: 13,
+        word: 0,
+    };
+    let SamkalpaOutcome::Cleared(pani_approved) = manas.propose_and_discern(port.buddhi, pani_prop)
+    else {
+        return fail(platform, "manomaya failed: pani discern");
+    };
+    let tick_now = port.clock.now();
+    if manas.execute_approved(
+        pani_approved,
+        &mut port,
+        1,
+        tick_now,
+        b"user-durable:cycle3",
+        Some(&mut journal),
+    ) != Ok(EffectOutcome::Stored)
+    {
+        return fail(platform, "manomaya failed: pani store");
+    }
+    let mut replayed = SmrtiStore::new();
+    if journal.replay_into(&mut replayed) != 1 {
+        return fail(platform, "manomaya failed: journal replay");
+    }
+    platform.writeln("manomaya: smrti journal verified");
+
+    // 6. Pada routes via Viveka + self_heal_cycle; Upastha spawns scoped child M_CHILD.
+    let pada_prop = IntentProposal {
+        entity: M_CORE,
+        effector: EffectorKind::Pada,
+        band: CadenceBand::Vital,
+        vritti: Vritti::Pramana,
+        source: EpistemicSource::Pratyaksha,
+        risk_override: Some(RiskLevel::BoundedWrite),
+        cost: 1,
+        trace_id: 14,
+        word: 0,
+    };
+    let SamkalpaOutcome::Cleared(pada_approved) = manas.propose_and_discern(port.buddhi, pada_prop)
+    else {
+        return fail(platform, "manomaya failed: pada discern");
+    };
+    if manas.execute_approved(pada_approved, &mut port, 1, tick_now, b"", None)
+        != Ok(EffectOutcome::Routed)
+        || !port.last_routed
+    {
+        return fail(platform, "manomaya failed: pada route");
+    }
+
+    // Begin next Manas pulse (bounded Rajas allows MAX_STEPS_PER_PULSE = 4 per pulse).
+    let _ = manas.step(false, false);
+    let upastha_prop = IntentProposal {
+        entity: M_CORE,
+        effector: EffectorKind::Upastha,
+        band: CadenceBand::Vital,
+        vritti: Vritti::Pramana,
+        source: EpistemicSource::Agama,
+        risk_override: Some(RiskLevel::Irreversible),
+        cost: 1,
+        trace_id: 15,
+        word: M_CHILD.0,
+    };
+    let SamkalpaOutcome::Cleared(upastha_approved) =
+        manas.propose_and_discern(port.buddhi, upastha_prop)
+    else {
+        return fail(platform, "manomaya failed: upastha discern");
+    };
+    if manas.execute_approved(upastha_approved, &mut port, 1, tick_now, b"", None)
+        != Ok(EffectOutcome::Spawned(M_CHILD))
+    {
+        return fail(platform, "manomaya failed: upastha spawn");
+    }
+    let _ = port.kernel.revoke_entity(authority, M_CHILD);
+    platform.writeln("manomaya: karmendriya cycle ok");
+
+    // 7. Write scratch, relax into Tamas (Nidra) -> Payu zero-scrub + L2 stillness check.
+    if manas
+        .memory_mut()
+        .write_scratch(99, M_CORE, 1, port.clock.now(), Vritti::Vikalpa, b"scratch")
+        .is_err()
+    {
+        return fail(platform, "manomaya failed: scratch write");
+    }
+    let mut scrubbed = 0usize;
+    for _ in 0..aios_manomaya::TAMAS_QUIET_THRESHOLD {
+        port.clock.advance();
+        let _ = port.buddhi.record_heartbeat(M_CORE, port.clock);
+        let _ = port.buddhi.record_heartbeat(M_PEER, port.clock);
+        let r3 = manas.step(false, false);
+        scrubbed += r3.scrubbed;
+        let _ = port.buddhi.self_heal_cycle(port.kernel, port.clock, || {});
+    }
+    if scrubbed != 1
+        || !manas.ready_for_stillness()
+        || manas.memory().counts().3 != 0
+        || !port.buddhi.is_still_and_clear()
+    {
+        return fail(platform, "manomaya failed: nidra scrub");
+    }
+    platform.writeln("manomaya: nidra scrub ok");
+    platform.writeln("manomaya: functional layer verified");
+    platform.writeln("AIOS status: manomaya functional sheath healthy");
+    true
+}

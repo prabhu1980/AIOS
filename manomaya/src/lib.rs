@@ -10,6 +10,7 @@
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
 
+pub mod effector;
 pub mod focus;
 pub mod guna;
 pub mod indriya;
@@ -18,6 +19,7 @@ pub mod memory;
 pub mod samkalpa;
 pub mod vritti;
 
+pub use effector::{dispatch_approved, EffectError, EffectOutcome, KarmendriyaPort};
 pub use focus::{FocusEntry, FocusError, FocusTable, NORMAL_FOCUS_SLOTS};
 pub use guna::{GunaGovernor, GunaInputs, GUNA_CADENCE, RAJAS_BURST_CAP, TAMAS_QUIET_THRESHOLD};
 pub use indriya::{build_request, default_risk, perceive, Percept};
