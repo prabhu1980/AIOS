@@ -2,7 +2,7 @@
 
 AIOS is a from-scratch operating system written in Rust. It is built inside-out, following the Pañca Kośa: five sheaths from the still core to the outer world.
 
-Cycle 1 is the first breath. Cycle 2 is the vital sheath: bounded liveness, clean disposal, cadence balance, isolated circulation, and a deterministic offline recovery ladder. Later cycles add memory, discernment, and worldly interface without thickening the core.
+L1 supplies mechanisms. L2 Vijñānamaya owns discernment, energy budgets and recovery policy. L3 Manomaya coordinates attention, memory and intent. L4 Prāṇamaya will own device movement and L5 Annamaya the human interface. Earlier Cycle 2 documents used Prāṇamaya for the supervision code that now lives in L2.
 
 ## Design stance
 

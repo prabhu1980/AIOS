@@ -175,6 +175,25 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "3.5R equal-band refills currently monopolize the first focus slot"]
+    fn equal_band_continuous_refill_serves_every_waiter_in_one_round() {
+        let mut focus = FocusTable::new();
+        for id in 1..=NORMAL_FOCUS_SLOTS as u64 {
+            focus.acquire(item(id, CadenceBand::Vital, false)).unwrap();
+        }
+        let mut served = [false; NORMAL_FOCUS_SLOTS];
+        for _ in 0..NORMAL_FOCUS_SLOTS {
+            let entry = focus.pop_next().unwrap();
+            let index = entry.entity.0 as usize - 1;
+            assert!(!served[index], "repeated service before all peers ran");
+            served[index] = true;
+            // Keep every peer continuously eligible at the same priority.
+            focus.acquire(entry).unwrap();
+        }
+        assert!(served.into_iter().all(|ran| ran));
+    }
+
+    #[test]
     fn step_budget_bounds_rajas_deliberation() {
         let mut f = FocusTable::new();
         f.begin_pulse();

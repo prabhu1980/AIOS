@@ -463,6 +463,37 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "3.5R a healthy active slot incorrectly enters terminal Santa"]
+    fn regression_35r_keep_healthy_slot_after_failed_fallback() {
+        let (mut kernel, authority) = armed();
+        let mut pramana = Pramana::new();
+        let mut vairagya = Vairagya::new();
+        let mut niscaya = Niscaya::new(0, 0);
+        let mut entity = DiscernedEntity::new(EntityId::SAMPLE);
+        let mut fallback = DiscernedEntity::new(ids::FALLBACK);
+        admit_pair(&mut kernel, authority, &mut pramana, EntityId::SAMPLE);
+        // Isolate the slot decision from retry and restart timing.
+        entity.inject(FaultKind::Fatal);
+        fallback.inject(FaultKind::Fatal);
+        niscaya.slots_mut().record(BootSlot::A, SlotHealth::Healthy);
+        let mut clock = 0;
+        let outcome = niscaya.heal(super::HealRequest {
+            kernel: &mut kernel,
+            authority,
+            pramana: &mut pramana,
+            vairagya: &mut vairagya,
+            entity: &mut entity,
+            fallback: &mut fallback,
+            clock: &mut clock,
+        });
+        assert_ne!(outcome, LadderOutcome::Santa);
+        assert!(!niscaya.in_santa());
+        assert_eq!(niscaya.slots().active(), BootSlot::A);
+        assert!(!niscaya.slots().rollback_armed());
+        assert!(!kernel.is_admitted(EntityId::SAMPLE));
+    }
+
+    #[test]
     fn rung1_retry_restores_transient_fault() {
         let (mut kernel, authority) = armed();
         let mut pramana = Pramana::new();

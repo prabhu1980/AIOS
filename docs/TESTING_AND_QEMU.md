@@ -1,6 +1,6 @@
 # Testing and QEMU
 
-Cycle 2 is proven on the host and in disposable QEMU guests.
+See [stage gates](STAGES.md) for reproducible evidence and limits.
 
 ## Host checks
 
@@ -9,7 +9,7 @@ Cycle 2 is proven on the host and in disposable QEMU guests.
 ./tests/lint.sh    # toolchain pin, L1 boundary, fmt, clippy
 ```
 
-Host tests cover contracts, the serialized ring queue, stream handles, Prāṇa admission and energy, Apāna quarantine leaks, Samāna cadence balance, Vyāna isolated circulation, the Udāna 5-rung ladder under fault injection, A/B rollback verdicts, and the Cycle 2 seed loop.
+Run the contracts, L1, L2 decision modules, L3 and named pair tests before the combined suite. L2 and L3 use test-only dependencies for integration.
 
 ## UEFI images
 
@@ -24,54 +24,21 @@ cargo build -p aios-boot --release --target aarch64-unknown-uefi
 
 - machine `q35`
 - OVMF firmware
-- serial log checked for the Cycle 2 vital loop
+- ordered serial checks in `tests/qemu-common.sh`
 
 `AArch64`:
 
 - machine `virt`
 - CPU `cortex-a72`
 - AAVMF firmware
-- serial log checked for the same vital loop
+- ordered serial checks in `tests/qemu-common.sh`
 
 ```bash
 ./tests/qemu-x86_64.sh
 ./tests/qemu-aarch64.sh
 ```
 
-Each script builds the image, boots headless, waits for `AIOS_CYCLE2_COMPLETE`, asserts the required serial markers in order, and rejects panic, seed-loop failure, Prāṇamaya failure, or `watchdog disable failed` text.
-
-## Required serial markers
-
-- `boot slot A`
-- `boot slot contract: A active, B reserved`
-- `AIOS 0.2 Pranamaya vital sheath`
-- `AIOS 0.1 Anandamaya core`
-- `stillness: armed`
-- `cadence rings: reflex vital intelligence background`
-- `IPC round-trip ok`
-- `stream buffer zero-copy ok`
-- `introspection published`
-- `user record persisted`
-- `fault injected`
-- `supervisor detected fault`
-- `recovery restart`
-- `AIOS status: sample entity healthy after bounded restart`
-- `prana: admission bounded`
-- `prana: heartbeat live`
-- `prana: energy budget enforced`
-- `samana: cadence balance ok`
-- `vyana: isolated circulation ok`
-- `apana: quarantine clean`
-- `udana: fault injected`
-- `udana: rung 1 retry`
-- `udana: rung 2 restart`
-- `udana: rung 3 quarantine fallback`
-- `udana: rung 4 ab rollback verdict`
-- `udana: rung 5 santa`
-- `pranamaya: health verified`
-- `AIOS status: pranamaya vital sheath healthy`
-- `stillness: enter`
-- `AIOS_CYCLE2_COMPLETE`
+The checks cover the seed, L2 and L3 demonstrations followed by firmware exit and eleven live timer beats. Earlier markers describe the individual demonstrations. They do not establish that services remain available afterward.
 
 ## Determinism
 

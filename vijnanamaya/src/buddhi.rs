@@ -1178,6 +1178,96 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "3.5R deferred dispatch prevents automatic Ojas renewal"]
+    fn regression_35r_eight_credits_allow_progress_after_epoch_renewal() {
+        use crate::pramana::PramanaError;
+        use crate::pratibha::VISHRANTI_STRETCH_CADENCE;
+        use crate::viveka::Work;
+
+        let mut kernel = Kernel::new();
+        let mut engine = BuddhiEngine::new(kernel.mint_vitality().unwrap());
+        let mut clock = StepClock::new(0);
+        engine.admit(&mut kernel, EntityId::CORE, 8).unwrap();
+        let work = Work {
+            entity: EntityId::CORE,
+            band: aios_contracts::CadenceBand::Vital,
+            cost: core::num::NonZeroU32::MIN,
+        };
+        // No peer can advance the epoch for this lone worker. Leave job nine queued.
+        for _ in 0..9 {
+            engine.submit_work(work).unwrap();
+        }
+        let mut completed = 0;
+        for _ in 0..=VISHRANTI_STRETCH_CADENCE {
+            clock.advance();
+            engine.record_heartbeat(EntityId::CORE, &clock).unwrap();
+            match engine.self_heal_cycle(&mut kernel, &clock, || {}) {
+                Ok(report) => {
+                    if let Some(dispatched) = report.work {
+                        assert_eq!(dispatched, work);
+                        completed += 1;
+                    }
+                }
+                Err(PramanaError::Starved) => continue,
+                Err(error) => panic!("unexpected cycle failure {error:?}"),
+            }
+        }
+        assert_eq!(completed, 9, "renewal should release the deferred job");
+    }
+
+    #[test]
+    #[ignore = "3.5R heartbeat samples the IRQ clock twice"]
+    fn regression_35r_heartbeat_uses_one_clock_snapshot() {
+        use core::cell::Cell;
+
+        // Model an interrupt between consecutive reads of an otherwise monotonic clock.
+        struct IrqClock(Cell<u64>);
+        impl crate::kala::KalaClock for IrqClock {
+            fn now(&self) -> u64 {
+                let tick = self.0.get() + 1;
+                self.0.set(tick);
+                tick
+            }
+        }
+
+        let mut kernel = Kernel::new();
+        let mut engine = BuddhiEngine::new(kernel.mint_vitality().unwrap());
+        engine.admit(&mut kernel, EntityId::CORE, 8).unwrap();
+        let clock = IrqClock(Cell::new(0));
+        assert_eq!(engine.record_heartbeat(EntityId::CORE, &clock), Ok(()));
+        assert_eq!(clock.0.get(), 1);
+    }
+
+    #[test]
+    #[ignore = "3.5R a retry executes before the trusted clock advances"]
+    fn regression_35r_transient_retry_waits_for_elapsed_tick() {
+        use crate::niscaya::{DiscernedEntity, FaultKind};
+        use aios_contracts::{LadderOutcome, RecoveryRung};
+
+        let mut kernel = Kernel::new();
+        let mut engine = BuddhiEngine::new(kernel.mint_vitality().unwrap());
+        let mut clock = StepClock::new(0);
+        engine.admit(&mut kernel, EntityId::SAMPLE, 8).unwrap();
+        let mut sample = DiscernedEntity::new(EntityId::SAMPLE);
+        let mut fallback = DiscernedEntity::new(crate::ids::FALLBACK);
+        sample.inject(FaultKind::Transient);
+
+        // Calling twice at tick zero must not simulate the first tick of backoff.
+        for _ in 0..2 {
+            let outcome = engine.request_recovery(&mut kernel, &mut sample, &mut fallback);
+            assert!(!sample.is_healthy(), "premature recovery {outcome:?}");
+            assert!(!matches!(outcome, LadderOutcome::Recovered(_)));
+        }
+        clock.advance();
+        engine.spanda_tick(&mut kernel, &clock).unwrap();
+        assert_eq!(
+            engine.request_recovery(&mut kernel, &mut sample, &mut fallback),
+            LadderOutcome::Recovered(RecoveryRung::Retry)
+        );
+        assert!(sample.is_healthy());
+    }
+
+    #[test]
     fn living_engine_reuses_callers_and_runs_spanda() {
         let mut raw = Kernel::new();
         let authority = raw.mint_vitality().unwrap();

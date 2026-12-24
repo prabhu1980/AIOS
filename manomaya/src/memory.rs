@@ -521,7 +521,7 @@ const fn mix_u64(hash: u64, value: u64) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{InMemoryJournal, MemoryError, SmrtiStore};
+    use super::{InMemoryJournal, MemoryError, SmrtiStore, USER_DURABLE_SLOTS};
     use aios_contracts::{EntityId, Vritti};
 
     #[test]
@@ -564,6 +564,100 @@ mod tests {
         assert_eq!(s.read_service_state(4, 2, 12), Err(MemoryError::Missing));
         // User durable survives purge.
         assert_eq!(s.read_user_durable(2).unwrap().0, b"truth");
+    }
+
+    #[test]
+    #[ignore = "3.5R full store currently journals rejected keys"]
+    fn full_store_preserves_journal_capacity_for_an_existing_key_update() {
+        let mut store = SmrtiStore::new();
+        let mut journal = InMemoryJournal::<{ USER_DURABLE_SLOTS + 1 }>::new();
+        for key in 1..=USER_DURABLE_SLOTS as u64 {
+            store
+                .write_user_durable(
+                    key,
+                    EntityId::CORE,
+                    1,
+                    1,
+                    Vritti::Pramana,
+                    &key.to_le_bytes(),
+                    Some(&mut journal),
+                )
+                .unwrap();
+        }
+        let extra_key = USER_DURABLE_SLOTS as u64 + 1;
+        assert_eq!(
+            store.write_user_durable(
+                extra_key,
+                EntityId::CORE,
+                1,
+                2,
+                Vritti::Pramana,
+                b"rejected",
+                Some(&mut journal),
+            ),
+            Err(MemoryError::Full)
+        );
+        assert_eq!(journal.len(), USER_DURABLE_SLOTS);
+        assert_eq!(
+            store.read_user_durable(extra_key),
+            Err(MemoryError::Missing)
+        );
+
+        // The last log entry must remain available for a valid update.
+        store
+            .write_user_durable(
+                1,
+                EntityId::CORE,
+                1,
+                3,
+                Vritti::Pramana,
+                b"updated",
+                Some(&mut journal),
+            )
+            .unwrap();
+        let mut recovered = SmrtiStore::new();
+        assert_eq!(journal.replay_into(&mut recovered), USER_DURABLE_SLOTS + 1);
+        assert_eq!(recovered.read_user_durable(1).unwrap().0, b"updated");
+        for key in 1..=extra_key {
+            assert_eq!(
+                recovered.read_user_durable(key),
+                store.read_user_durable(key)
+            );
+        }
+    }
+
+    #[test]
+    fn full_journal_leaves_existing_record_and_replay_unchanged() {
+        let mut store = SmrtiStore::new();
+        let mut journal = InMemoryJournal::<1>::new();
+        let committed = store
+            .write_user_durable(
+                1,
+                EntityId::CORE,
+                1,
+                1,
+                Vritti::Pramana,
+                b"first",
+                Some(&mut journal),
+            )
+            .unwrap();
+        assert_eq!(
+            store.write_user_durable(
+                1,
+                EntityId::CORE,
+                1,
+                2,
+                Vritti::Pramana,
+                b"second",
+                Some(&mut journal),
+            ),
+            Err(MemoryError::Full)
+        );
+        let mut recovered = SmrtiStore::new();
+        assert_eq!(journal.replay_into(&mut recovered), 1);
+        let expected = (b"first".as_slice(), committed);
+        assert_eq!(store.read_user_durable(1).unwrap(), expected);
+        assert_eq!(recovered.read_user_durable(1).unwrap(), expected);
     }
 
     #[test]

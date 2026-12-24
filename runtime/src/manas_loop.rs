@@ -473,3 +473,83 @@ fn run_inner<P: Platform, K: SeedKernel>(
     platform.writeln("AIOS status: manomaya functional sheath healthy");
     true
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kernel_api::KernelAdapter;
+    use aios_kernel::Kernel;
+    use aios_vijnanamaya::viveka::Work;
+
+    fn with_port(check: impl FnOnce(&mut BuddhiPort<'_, KernelAdapter<'_>>)) {
+        let mut raw = Kernel::new();
+        let authority = raw.mint_vitality().unwrap();
+        let mut kernel = KernelAdapter::new(&mut raw);
+        let mut buddhi = BuddhiEngine::new(authority);
+        let (_, cap_core) = buddhi.admit(&mut kernel, M_CORE, 16).unwrap();
+        buddhi.admit(&mut kernel, M_PEER, 16).unwrap();
+        let mut clock = StepClock::new(1);
+        check(&mut BuddhiPort {
+            buddhi: &mut buddhi,
+            kernel: &mut kernel,
+            clock: &mut clock,
+            cap_core,
+            peer: M_PEER,
+            last_spoken: None,
+            last_routed: false,
+            spawned: None,
+        });
+    }
+
+    #[test]
+    fn uncontended_route_acknowledges_dispatch() {
+        with_port(|port| {
+            assert_eq!(port.route(M_CORE, CadenceBand::Vital, 14, 108), Ok(()));
+            assert!(port.last_routed);
+        });
+    }
+
+    fn check_contended_route(prior: Work) {
+        with_port(|port| {
+            port.buddhi.submit_work(prior).unwrap();
+            let result = port.route(M_CORE, CadenceBand::Vital, 14, 108);
+            assert_eq!(result.is_ok(), port.last_routed);
+            if result.is_ok() {
+                // The older work has priority. If this route already completed,
+                // its work must not still be waiting on the following pulse.
+                port.clock.advance();
+                let next = port.buddhi.spanda_tick(port.kernel, port.clock).unwrap();
+                assert_eq!(next.work, None, "route acknowledged the wrong dispatch");
+            }
+        });
+    }
+
+    #[test]
+    #[ignore = "3.5R a peer's Reflex dispatch currently acknowledges the Vital route"]
+    fn route_does_not_claim_a_peers_higher_priority_dispatch() {
+        check_contended_route(Work {
+            entity: M_PEER,
+            band: CadenceBand::Reflex,
+            cost: NonZeroU32::MIN,
+        });
+    }
+
+    #[test]
+    #[ignore = "3.5R queued work currently lacks a route correlation identifier"]
+    fn route_distinguishes_older_work_with_the_same_entity_band_and_cost() {
+        check_contended_route(Work {
+            entity: M_CORE,
+            band: CadenceBand::Vital,
+            cost: NonZeroU32::MIN,
+        });
+    }
+
+    #[test]
+    #[ignore = "3.5R an empty dispatch currently returns route success"]
+    fn route_without_an_admitted_target_cannot_report_completion() {
+        with_port(|port| {
+            assert!(port.route(M_CHILD, CadenceBand::Vital, 15, 109).is_err());
+            assert!(!port.last_routed);
+        });
+    }
+}

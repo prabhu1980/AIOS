@@ -16,7 +16,9 @@ AIOS grows **inside-out** through five Pañca Kośa layers. The core stays still
 | L4 | **Prāṇamaya** | Outer energy / real hardware driver expansion maturing alongside Cycles 3.5–5 (`Ojas` core energy mechanics live inside L2 today). |
 | L5 | **Annamaya** | Outer world: human shell, compositor, daily apps, opt-in networks, direct human override. Matured in Cycle 5. |
 
-L1 carries no drivers policy, no UI, no model weights, no worldly policy, and no user records. `kernel`, `vijnanamaya`, and `manomaya` depend **only** on `aios-contracts` and forbid `unsafe` (`#![forbid(unsafe_code)]`).
+L1 carries no UI, model weights or user records. L1–L3 each depend only on `aios-contracts` in production. The architecture HAL and UEFI entry use low-level unsafe operations. The kernel logic modules, contracts, L2, L3 and runtime forbid unsafe code.
+
+See [engineering evidence](docs/STAGES.md) for active gates. Memory and slot verdicts are in RAM. The two EFI paths currently contain the same image.
 
 ## Cycle 2 & Cycle 3 — AIOS 0.2 / 0.3
 

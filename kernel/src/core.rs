@@ -425,8 +425,11 @@ impl Default for Kernel {
 
 #[cfg(test)]
 mod tests {
-    use super::{Kernel, RING_DEPTH};
-    use aios_contracts::{CadenceBand, EntityId, FlowMeta, IpcMessage, IpcOp, Signal, SignalKind};
+    use super::{Kernel, BAND_COUNT, MAX_HOLDERS, RING_DEPTH};
+    use aios_contracts::{
+        CadenceBand, CapabilityHandle, EntityId, FlowMeta, IpcMessage, IpcOp, RingError, Signal,
+        SignalKind,
+    };
 
     const CORE: EntityId = EntityId(10);
     const SAMPLE: EntityId = EntityId(11);
@@ -438,6 +441,145 @@ mod tests {
         let mut kernel = Kernel::new();
         let authority = kernel.mint_vitality().unwrap();
         (kernel, authority)
+    }
+
+    fn ping(
+        from: EntityId,
+        capability: CapabilityHandle,
+        to: EntityId,
+        band: CadenceBand,
+        word: u64,
+    ) -> IpcMessage {
+        IpcMessage {
+            capability,
+            from,
+            to,
+            op: IpcOp::Ping,
+            flow: FlowMeta::new(band, 0, from),
+            stream: None,
+            word,
+        }
+    }
+
+    #[test]
+    fn baseline_35r_all_mailboxes_reach_capacity_and_drain_independently() {
+        assert_eq!((MAX_HOLDERS, BAND_COUNT, RING_DEPTH), (12, 4, 16));
+        let (mut kernel, authority) = armed();
+        let peers: [_; MAX_HOLDERS] =
+            std::array::from_fn(|i| kernel.admit(authority, EntityId(100 + i as u64)).unwrap());
+        assert!(kernel.admit(authority, AUDIT).is_none());
+        let (sender, cap) = peers[0];
+        for (peer, _) in peers {
+            let dest = peer.entity();
+            for band in CadenceBand::DRAIN_ORDER {
+                for seq in 0..RING_DEPTH as u64 {
+                    let msg = ping(sender.entity(), cap, dest, band, seq);
+                    kernel.ipc_send(sender, msg).unwrap();
+                }
+                let excess = ping(sender.entity(), cap, dest, band, u64::MAX);
+                assert_eq!(kernel.ipc_send(sender, excess), Err(RingError::Full));
+            }
+            assert_eq!(kernel.pending_len(dest), BAND_COUNT * RING_DEPTH);
+            assert_eq!(kernel.pending_mask(dest), 0b1111);
+        }
+
+        // All 768 slots are occupied. Drain in a different order from enqueue.
+        let mut drained = 0;
+        for (peer, endpoint) in peers.into_iter().rev() {
+            let dest = peer.entity();
+            let mut mask = 0b1111;
+            for band in CadenceBand::DRAIN_ORDER.into_iter().rev() {
+                for seq in 0..RING_DEPTH as u64 {
+                    assert_eq!(kernel.pending_mask(dest), mask);
+                    let got = kernel.ipc_recv_band(peer, endpoint, band).unwrap();
+                    assert_eq!((got.destination, got.band(), got.word), (dest, band, seq));
+                    drained += 1;
+                }
+                mask &= !(1 << band as u8);
+                assert_eq!(kernel.pending_mask(dest), mask);
+                assert_eq!(
+                    kernel.ipc_recv_band(peer, endpoint, band),
+                    Err(RingError::Empty)
+                );
+            }
+            assert_eq!(kernel.pending_len(dest), 0);
+        }
+        assert_eq!(drained, 768);
+    }
+
+    #[test]
+    fn baseline_35r_release_and_revoke_restore_live_peer_baseline() {
+        let (mut kernel, authority) = armed();
+        let (peer, peer_cap) = kernel.admit(authority, CORE).unwrap();
+        let (other, other_cap) = kernel.admit(authority, AUDIT).unwrap();
+        for round in 0..128u64 {
+            let (owner, cap) = kernel.admit(authority, SAMPLE).unwrap();
+            assert_eq!(kernel.pending_mask(SAMPLE), 0);
+            let stream = kernel.alloc_stream(owner).unwrap();
+            kernel
+                .stream_write(owner, stream, &round.to_le_bytes())
+                .unwrap();
+            let grant = kernel.grant_stream_read(owner, stream, CORE).unwrap();
+            assert_eq!(
+                kernel.stream_read(peer, grant).unwrap(),
+                &round.to_le_bytes()
+            );
+            for band in CadenceBand::DRAIN_ORDER {
+                kernel
+                    .ipc_send(owner, ping(SAMPLE, cap, CORE, band, 0))
+                    .unwrap();
+                kernel
+                    .ipc_send(other, ping(AUDIT, other_cap, CORE, band, round))
+                    .unwrap();
+                kernel
+                    .ipc_send(peer, ping(CORE, peer_cap, SAMPLE, band, 1))
+                    .unwrap();
+            }
+            // Exercise explicit release and implicit cleanup on alternating rounds.
+            if round % 2 == 0 {
+                kernel.release_stream(owner, stream).unwrap();
+                assert_eq!(kernel.capability_slots_in_use(), 3);
+                assert!(kernel.stream_read(peer, grant).is_err());
+            }
+            assert!(kernel.revoke_entity(authority, SAMPLE));
+            assert!(!kernel.caller_is_live(owner));
+            assert!(kernel.stream_read(peer, grant).is_err());
+            assert_eq!(kernel.holder_slots_in_use(), 2);
+            assert_eq!(kernel.capability_slots_in_use(), 2);
+            assert_eq!(kernel.stream_slots_in_use(), 0);
+            assert_eq!(kernel.pending_len(CORE), BAND_COUNT);
+            for band in CadenceBand::DRAIN_ORDER {
+                let got = kernel.ipc_recv(peer, peer_cap).unwrap();
+                assert_eq!(
+                    (got.flow.source_entity, got.band(), got.word),
+                    (AUDIT, band, round)
+                );
+            }
+            assert_eq!(kernel.pending_mask(CORE), 0);
+        }
+    }
+
+    #[test]
+    fn baseline_35r_idle_steps_resume_for_ipc_then_go_quiet() {
+        let (mut kernel, authority) = armed();
+        let (sender, cap) = kernel.admit(authority, CORE).unwrap();
+        let (peer, endpoint) = kernel.admit(authority, SAMPLE).unwrap();
+        let mut received = Vec::new();
+        // Host checks the work predicate and bounded pulse. IRQ wake needs QEMU.
+        for step in 0..8 {
+            if matches!(step, 1 | 2 | 6) {
+                let msg = ping(CORE, cap, SAMPLE, CadenceBand::Vital, step);
+                kernel.ipc_send(sender, msg).unwrap();
+            }
+            let pending = kernel.pending_mask(SAMPLE) != 0;
+            let ran = crate::stillness::cycle_step(
+                || pending,
+                || received.push(kernel.ipc_recv(peer, endpoint).unwrap().word),
+            );
+            assert_eq!(ran, matches!(step, 1 | 2 | 6));
+        }
+        assert_eq!(received, [1, 2, 6]);
+        assert_eq!(kernel.pending_len(SAMPLE), 0);
     }
 
     #[test]

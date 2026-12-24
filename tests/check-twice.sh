@@ -17,3 +17,5 @@ cp "$OUT/qemu-aarch64-run2.log" "$OUT/qemu-aarch64-run2.preserved.log"
 echo "both passes succeeded"
 echo "preserved logs:"
 ls -l "$OUT"/qemu-*-run*.log
+git rev-parse HEAD
+sha256sum "$ROOT/Cargo.lock" "$ROOT"/target/*-unknown-uefi/release/*.efi "$OUT"/*preserved.log
