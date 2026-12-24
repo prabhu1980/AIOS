@@ -29,7 +29,7 @@ REPLY = re.compile(
 STATUS = re.compile(
     r"STATUS tick=(\d+) paused=([01]) holders=(\d+) caps=(\d+) streams=(\d+) "
     r"queued=(\d+) outstanding=(\d+) credits=(\d+) completed=(\d+) "
-    r"quiet=(\d+) wakes=(\d+) gen=(\d+) reason=(\S+)"
+    r"quiet=(\d+) wakes=(\d+) gen=(\d+) reason=(\S+) missed=(\d+) focus=(\d+)"
 )
 
 
@@ -57,6 +57,7 @@ class Probe:
         self.mode = "diagnostics" if args.diagnostics else "normal"
         self.generation = 1
         self.tick = self.quiet = self.wakes = self.pairs = self.stops = 0
+        self.missed = 0
         self.nonces = set()
         self.sequences = set()
         self.decisions = set()
@@ -141,13 +142,15 @@ class Probe:
         self.sequences.add(seq)
         self.decisions.add(decision)
         self.traces.update((sent, recv))
+        return sent, recv
 
     def request(self, lane):
         n = self.challenge(lane)
         expected = len(self.sequences) + 1
         if lane == "B":
-            self.reply("P", n, expected + 1)
-            self.reply("Q", n, expected)
+            peer_sent, peer_recv = self.reply("P", n, expected + 1)
+            main_sent, main_recv = self.reply("Q", n, expected)
+            check(main_sent < peer_sent < peer_recv < main_recv, "missing concurrent admissions")
             self.pairs += 1
         else:
             self.reply(lane, n, expected)
@@ -158,8 +161,11 @@ class Probe:
         match = STATUS.fullmatch(line)
         check(match, f"expected STATUS, got {line!r}")
         tick, stop, h, caps, streams, queued, pending, credits, done, quiet, wakes, gen = (
-            map(int, match.groups()[:-1])
+            map(int, match.groups()[:12])
         )
+        missed, focus = map(int, match.groups()[13:])
+        check(missed >= self.missed and focus == 0, f"stale progress or retained focus: {line}")
+        self.missed = missed
         check(tick >= self.tick and quiet >= self.quiet and wakes >= self.wakes,
               f"progress counters regressed: {line}")
         check(stop == paused and gen == self.generation, f"wrong state: {line}")
@@ -203,9 +209,14 @@ class Probe:
         start_tick = self.tick
         start = time.monotonic()
         self.send(fault)
-        self.expect("STALLED")
-        self.request("P")  # Must finish before the Q recovery/containment event.
+        notice = re.fullmatch(r"STALLED tick=(\d+)", self.read())
+        check(notice and int(notice[1]) > start_tick, "missing stall observation")
+        start_tick = int(notice[1])
+        expired = re.fullmatch(r"EXPIRED tick=(\d+)", self.read())
+        check(expired and int(expired[1]) > start_tick, "missing expired worker")
+        self.request("P")  # Must finish after detection but before recovery.
         peer_tick = self.tick
+        check(peer_tick > int(expired[1]), "no service while replacement pending")
         line = self.read()
         match = re.fullmatch(outcome + r" gen=2 tick=(\d+)", line)
         check(match, f"expected {outcome}, got {line!r}")
@@ -243,6 +254,16 @@ class Probe:
     def run(self):
         self.start()
         start = time.monotonic()
+        self.send("Q000000000")
+        self.expect("REJECTED")
+        self.send("Q1!R")
+        self.expect("STOPPED")
+        self.status(paused=True)
+        self.send("C")
+        self.expect("CANCELLED pending=0 issued=0")
+        self.send("R")
+        self.expect("RESUMED")
+        self.stops += 1
         self.request("Q")
         self.request("P")
         self.request("B")
@@ -263,7 +284,7 @@ class Probe:
                 f"boot={self.boot} elapsed={time.monotonic()-start:.1f}s tick={self.tick} "
                 f"idle={self.idle_seconds:.1f}s/{self.idle_ticks}ticks "
                 f"replies={len(self.sequences)} reversed_pairs={self.pairs} stops={self.stops} "
-                f"quiet={self.quiet} wakes={self.wakes} credits={self.credits}")
+                f"quiet={self.quiet} wakes={self.wakes} missed={self.missed} credits={self.credits}")
 
 
 def main():

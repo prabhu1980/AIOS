@@ -16,7 +16,7 @@ use crate::pramana::{Pramana, PramanaError, DEFAULT_ENERGY, HEARTBEAT_TIMEOUT, M
 use crate::pratibha::{BodhaAlert, IrritantKind, Pratibha, TransitionTag, VishrantiCue};
 use crate::pratyaksha::{circulate, DriverKind, IsolatedDriver};
 use crate::vairagya::{SlotSnapshot, Vairagya};
-use crate::viveka::{DispatchDecision, Viveka, VivekaError, Work};
+use crate::viveka::{DispatchDecision, Rotation, Viveka, VivekaError, Work};
 
 /// Failure on a guarded Pramāṇa-over-Ānandamaya flow call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -39,6 +39,7 @@ struct Bound<C: Copy> {
     caller: C,
     capability: CapabilityHandle,
     probe: Option<Probe>,
+    rotation: Rotation,
 }
 
 #[derive(Clone, Copy)]
@@ -148,6 +149,7 @@ impl<C: Copy, A: Copy> BuddhiEngine<C, A> {
                 caller,
                 capability,
                 probe: None,
+                rotation: Rotation::new(),
             });
             return true;
         }
@@ -200,6 +202,7 @@ impl<C: Copy, A: Copy> BuddhiEngine<C, A> {
         expected_trace: u64,
         expected_word: u64,
     ) -> bool {
+        let now = self.pramana.now();
         let Some(bound) = self.binding_mut(worker.id()) else {
             return false;
         };
@@ -214,7 +217,7 @@ impl<C: Copy, A: Copy> BuddhiEngine<C, A> {
             || probe.pong != Some((expected_trace, expected_word))
             || reply.flow.trace_id != expected_trace
             || reply.word != expected_word
-            || !worker.confirm_probe()
+            || !worker.confirm_probe(now)
         {
             return false;
         }
@@ -241,6 +244,10 @@ impl<C: Copy, A: Copy> BuddhiEngine<C, A> {
         if kernel.is_admitted(entity) {
             return Err(PramanaError::Duplicate);
         }
+        // L1 can retire a caller before the supervisor observes the handoff.
+        // Remove its energy record before minting the next generation.
+        self.pramana.release(entity);
+        self.clear_pending_containment(entity);
         let Some((caller, cap)) = kernel.admit(self.authority, entity) else {
             return Err(PramanaError::Full);
         };
@@ -308,8 +315,9 @@ impl<C: Copy, A: Copy> BuddhiEngine<C, A> {
         res
     }
 
-    /// Restores Ojas budgets for the next epoch.
-    pub fn refill_ojas(&mut self) {
+    /// Explicit refill for the exhausted-budget test fixture only.
+    #[cfg(test)]
+    fn refill_ojas(&mut self) {
         self.pramana.refill_epoch();
     }
 
@@ -550,17 +558,17 @@ impl<C: Copy, A: Copy> BuddhiEngine<C, A> {
         if !self.pramana.is_live(entity) {
             return Err(FlowError::Vital(PramanaError::Dead));
         }
-        let (caller, cap) = self
-            .caller(entity)
+        let bound = self
+            .binding_mut(entity)
             .ok_or(FlowError::Vital(PramanaError::Unknown))?;
-        let mask = kernel.pending_mask(entity);
-        let band = self
-            .viveka
-            .peek_band_from_mask(mask)
+        let band = bound
+            .rotation
+            .peek(kernel.pending_mask(entity))
             .ok_or(FlowError::Ring(RingError::Empty))?;
         let signal = kernel
-            .ipc_recv_band(caller, cap, band)
+            .ipc_recv_band(bound.caller, bound.capability, band)
             .map_err(FlowError::Ring)?;
+        bound.rotation.commit(band);
         // Track the actual delivered signals, not a caller-supplied trace or a queue position.
         match signal.kind {
             SignalKind::Ipc(IpcOp::Ping) => {
@@ -581,7 +589,6 @@ impl<C: Copy, A: Copy> BuddhiEngine<C, A> {
             }
             _ => {}
         }
-        self.viveka.note_band_dispatch(band);
         if self.pratibha.utsarga.pressured_mask() != 0 {
             self.pratibha.utsarga.observe_clear(band);
         }
@@ -715,7 +722,6 @@ impl<C: Copy, A: Copy> BuddhiEngine<C, A> {
                     self.pramana.charge(work.entity, work.cost)?;
                     Some(work)
                 }
-                Err(VivekaError::Deferred) => None,
                 Err(_) => None,
             }
         };
@@ -765,6 +771,7 @@ impl<C: Copy, A: Copy> BuddhiEngine<C, A> {
     ) -> Result<SpandaReport, PramanaError> {
         let report = self.spanda_tick(kernel, clock)?;
         if report.work.is_none()
+            && self.viveka.peek().is_err()
             && !self.has_pending_signals(kernel)
             && self.pratibha.vishranti.ready_for_stillness()
         {
@@ -986,7 +993,6 @@ fn prove_ojas<Out: BuddhiConsole, C: Copy, A: Copy>(
         return fail(console, "vijnanamaya failed: monopoly allowed");
     }
     engine.pramana.release(EntityId(50));
-    engine.pramana.refill_epoch();
     true
 }
 
@@ -1627,6 +1633,125 @@ mod tests {
             }
             assert!(kernel.caller_is_live(peer_token));
         }
+    }
+
+    #[test]
+    fn interleaved_peer_receives_do_not_steal_another_mailboxs_lower_turn() {
+        use aios_contracts::{CadenceBand, FlowMeta, IpcMessage, IpcOp};
+        use core::num::NonZeroU32;
+        let mut kernel = Kernel::new();
+        let mut engine = BuddhiEngine::new(kernel.mint_vitality().unwrap());
+        let first = EntityId::SAMPLE;
+        let second = EntityId(77);
+        let (_, capability) = engine.admit(&mut kernel, EntityId::CORE, 64).unwrap();
+        engine.admit(&mut kernel, first, 8).unwrap();
+        engine.admit(&mut kernel, second, 8).unwrap();
+        let msg = |to, band, word| IpcMessage {
+            capability,
+            from: EntityId::CORE,
+            to,
+            op: IpcOp::Ping,
+            flow: FlowMeta::new(band, 0, EntityId::CORE),
+            stream: None,
+            word,
+        };
+        engine
+            .spanda_send(
+                &mut kernel,
+                msg(first, CadenceBand::Background, 99),
+                NonZeroU32::MIN,
+            )
+            .unwrap();
+        for n in 0..=crate::viveka::REFLEX_BURST {
+            for (to, band) in [(first, CadenceBand::Reflex), (second, CadenceBand::Vital)] {
+                engine
+                    .spanda_send(&mut kernel, msg(to, band, n as u64), NonZeroU32::MIN)
+                    .unwrap();
+            }
+            let received = engine.spanda_recv(&mut kernel, first).unwrap();
+            assert_eq!(received.word == 99, n == crate::viveka::REFLEX_BURST);
+            assert_eq!(
+                engine.spanda_recv(&mut kernel, second).unwrap().word,
+                n as u64
+            );
+        }
+        // Fill a real L1 Vital ring. One refused issue must refund precisely its fee.
+        for n in 0..16 {
+            engine
+                .spanda_send(
+                    &mut kernel,
+                    msg(second, CadenceBand::Vital, n),
+                    NonZeroU32::MIN,
+                )
+                .unwrap();
+        }
+        let before = engine.credits(EntityId::CORE);
+        let denied = engine.spanda_send(
+            &mut kernel,
+            msg(second, CadenceBand::Vital, 16),
+            NonZeroU32::new(2).unwrap(),
+        );
+        assert_eq!(
+            denied,
+            Err(super::FlowError::Ring(aios_contracts::RingError::Full))
+        );
+        assert_eq!(engine.credits(EntityId::CORE), before);
+        assert_eq!(kernel.pending_len(second), 16);
+    }
+
+    #[test]
+    fn missing_replacement_probe_falls_back_while_peer_continues() {
+        use crate::kala::SampledTick;
+        use crate::niscaya::{DiscernedEntity, FaultKind, Niscaya};
+        use aios_contracts::LadderOutcome;
+        let mut kernel = Kernel::new();
+        let mut engine = BuddhiEngine::new(kernel.mint_vitality().unwrap());
+        engine.niscaya = Niscaya::new(0, 1);
+        let mut worker = DiscernedEntity::new(EntityId::SAMPLE);
+        let mut fallback = DiscernedEntity::new(crate::ids::FALLBACK);
+        let (peer, _) = engine.admit(&mut kernel, EntityId::CORE, 8).unwrap();
+        engine.admit(&mut kernel, worker.id(), 8).unwrap();
+        worker.inject(FaultKind::Persistent);
+        assert_eq!(
+            engine.request_recovery(&mut kernel, &mut worker, &mut fallback),
+            LadderOutcome::AwaitingProbe
+        );
+        let late = SampledTick(crate::pramana::HEARTBEAT_TIMEOUT + 1);
+        engine.record_heartbeat(EntityId::CORE, &late).unwrap();
+        let report = engine.spanda_tick(&mut kernel, &late).unwrap();
+        assert!(report.expired.contains(&Some(worker.id())));
+        assert_eq!(
+            engine.request_recovery(&mut kernel, &mut worker, &mut fallback),
+            LadderOutcome::Degraded
+        );
+        assert!(!worker.is_healthy());
+        assert!(engine.caller(fallback.id()).is_some());
+        assert!(kernel.caller_is_live(peer));
+    }
+
+    #[test]
+    fn readmission_after_l1_retirement_discards_stale_credit_and_work() {
+        let mut kernel = Kernel::new();
+        let authority = kernel.mint_vitality().unwrap();
+        let mut engine = BuddhiEngine::new(authority);
+        let id = EntityId::SAMPLE;
+        let (old, _) = engine.admit(&mut kernel, id, 16).unwrap();
+        let job = crate::viveka::Work {
+            entity: id,
+            trace_id: 1,
+            word: 88,
+            band: aios_contracts::CadenceBand::Reflex,
+            cost: core::num::NonZeroU32::MIN,
+        };
+        engine.submit_work(job).unwrap();
+        assert!(kernel.revoke_entity(authority, id));
+        let (new, _) = engine.admit(&mut kernel, id, 8).unwrap();
+        assert_ne!(new, old);
+        assert_eq!(engine.credits(id), 8);
+        assert!(!engine.cancel_work(id, 1));
+        engine.submit_work(job).unwrap();
+        assert!(engine.cancel_work(id, 1));
+        assert!(!engine.cancel_work(id, 1));
     }
 
     #[test]

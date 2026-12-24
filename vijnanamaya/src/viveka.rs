@@ -93,11 +93,57 @@ impl Default for BackpressureGovernor {
     }
 }
 
-const LOWER_BANDS: [CadenceBand; 3] = [
+const LOWER_CYCLE: [CadenceBand; 4] = [
     CadenceBand::Vital,
     CadenceBand::Intelligence,
+    CadenceBand::Vital,
     CadenceBand::Background,
 ];
+
+/// Each live recipient and the scheduler have independent two-byte cursors.
+/// Traffic at one endpoint must not reset another endpoint's fairness window.
+#[derive(Clone, Copy)]
+pub(crate) struct Rotation {
+    reflex_streak: u8,
+    lower_cursor: u8,
+}
+
+impl Rotation {
+    pub(crate) const fn new() -> Self {
+        Self {
+            reflex_streak: 0,
+            lower_cursor: 0,
+        }
+    }
+
+    pub(crate) fn peek(self, mask: u8) -> Option<CadenceBand> {
+        if mask & 1 != 0 && (self.reflex_streak < REFLEX_BURST || mask & 0b1110 == 0) {
+            return Some(CadenceBand::Reflex);
+        }
+        for offset in 0..LOWER_CYCLE.len() {
+            let band = LOWER_CYCLE[(self.lower_cursor as usize + offset) % LOWER_CYCLE.len()];
+            if mask & (1 << band as u8) != 0 {
+                return Some(band);
+            }
+        }
+        None
+    }
+
+    pub(crate) fn commit(&mut self, band: CadenceBand) {
+        if band == CadenceBand::Reflex {
+            self.reflex_streak = self.reflex_streak.saturating_add(1);
+            return;
+        }
+        self.reflex_streak = 0;
+        for _ in 0..LOWER_CYCLE.len() {
+            let selected = LOWER_CYCLE[self.lower_cursor as usize % LOWER_CYCLE.len()];
+            self.lower_cursor = self.lower_cursor.wrapping_add(1);
+            if selected == band {
+                return;
+            }
+        }
+    }
+}
 
 /// Deterministic cadence scheduler.
 pub struct Viveka {
@@ -105,10 +151,9 @@ pub struct Viveka {
     queued_at: [[u64; QUEUE_DEPTH]; 4],
     last_wait: u64,
     lens: [usize; 4],
-    reflex_streak: u8,
+    rotation: Rotation,
     governors: [BackpressureGovernor; 4],
     dispatched: [u32; 4],
-    lower_cursor: u8,
 }
 
 impl Viveka {
@@ -119,10 +164,9 @@ impl Viveka {
             queued_at: [[0; QUEUE_DEPTH]; 4],
             last_wait: 0,
             lens: [0; 4],
-            reflex_streak: 0,
+            rotation: Rotation::new(),
             governors: [BackpressureGovernor::new(); 4],
             dispatched: [0; 4],
-            lower_cursor: 0,
         }
     }
 
@@ -286,106 +330,18 @@ impl Viveka {
     }
 
     fn choose_band_skipping(&self, skipped: &[bool; 4]) -> Option<CadenceBand> {
-        let reflex_waiting =
-            self.lens[CadenceBand::Reflex as usize] > 0 && !skipped[CadenceBand::Reflex as usize];
-        let lower_waiting = LOWER_BANDS
-            .iter()
-            .any(|band| self.lens[*band as usize] > 0 && !skipped[*band as usize]);
-        if reflex_waiting && !(self.reflex_streak >= REFLEX_BURST && lower_waiting) {
-            return Some(CadenceBand::Reflex);
-        }
-        if lower_waiting {
-            return self.choose_lower(skipped);
-        }
-        if reflex_waiting {
-            return Some(CadenceBand::Reflex);
-        }
-        None
-    }
-
-    fn choose_lower(&self, skipped: &[bool; 4]) -> Option<CadenceBand> {
-        // Weighted schedule: Vital, Intelligence, Vital, Background.
-        const SCHEDULE: [CadenceBand; 4] = [
-            CadenceBand::Vital,
-            CadenceBand::Intelligence,
-            CadenceBand::Vital,
-            CadenceBand::Background,
-        ];
-        let mut cursor = self.lower_cursor;
-        for _ in 0..SCHEDULE.len() {
-            let band = SCHEDULE[cursor as usize % SCHEDULE.len()];
-            cursor = cursor.wrapping_add(1);
-            if self.lens[band as usize] > 0 && !skipped[band as usize] {
-                return Some(band);
+        let mut pending = 0;
+        for (index, &ignore) in skipped.iter().enumerate() {
+            if self.lens[index] != 0 && !ignore {
+                pending |= 1 << index;
             }
         }
-        LOWER_BANDS
-            .into_iter()
-            .find(|&band| self.lens[band as usize] > 0 && !skipped[band as usize])
-    }
-
-    /// Chooses the next band from an L1 `pending_mask` without mutating scheduler state.
-    /// Zero duplicate queues: Viveka conducts fairness directly over Ānandamaya's rings.
-    pub fn peek_band_from_mask(&self, mask: u8) -> Option<CadenceBand> {
-        if mask == 0 {
-            return None;
-        }
-        let reflex_waiting = mask & 1 != 0;
-        let lower_waiting = mask & 0b1110 != 0;
-        if reflex_waiting && !(self.reflex_streak >= REFLEX_BURST && lower_waiting) {
-            return Some(CadenceBand::Reflex);
-        }
-        if lower_waiting {
-            const SCHEDULE: [CadenceBand; 4] = [
-                CadenceBand::Vital,
-                CadenceBand::Intelligence,
-                CadenceBand::Vital,
-                CadenceBand::Background,
-            ];
-            let mut cursor = self.lower_cursor;
-            for _ in 0..SCHEDULE.len() {
-                let band = SCHEDULE[cursor as usize % SCHEDULE.len()];
-                cursor = cursor.wrapping_add(1);
-                if mask & (1 << (band as u8)) != 0 {
-                    return Some(band);
-                }
-            }
-            return LOWER_BANDS
-                .into_iter()
-                .find(|&band| mask & (1 << (band as u8)) != 0);
-        }
-        Some(CadenceBand::Reflex)
-    }
-
-    /// Commits a band choice after L1 `ipc_recv_band` succeeds.
-    pub fn note_band_dispatch(&mut self, band: CadenceBand) {
-        self.note_dispatch(band);
+        self.rotation.peek(pending)
     }
 
     fn note_dispatch(&mut self, band: CadenceBand) {
-        if band == CadenceBand::Reflex {
-            self.reflex_streak = self.reflex_streak.saturating_add(1);
-        } else {
-            self.reflex_streak = 0;
-            self.advance_lower_cursor(band);
-        }
+        self.rotation.commit(band);
         self.dispatched[band as usize] = self.dispatched[band as usize].saturating_add(1);
-    }
-
-    fn advance_lower_cursor(&mut self, chosen: CadenceBand) {
-        const SCHEDULE: [CadenceBand; 4] = [
-            CadenceBand::Vital,
-            CadenceBand::Intelligence,
-            CadenceBand::Vital,
-            CadenceBand::Background,
-        ];
-        for _ in 0..SCHEDULE.len() {
-            let band = SCHEDULE[self.lower_cursor as usize % SCHEDULE.len()];
-            self.lower_cursor = self.lower_cursor.wrapping_add(1);
-            if band == chosen {
-                return;
-            }
-        }
     }
 
     fn remove_at(&mut self, band: CadenceBand, index: usize) -> Option<Work> {

@@ -36,8 +36,7 @@ mod uefi_boot {
 
     impl Write for KernelPlatform {
         fn write_str(&mut self, text: &str) -> fmt::Result {
-            serial::write(text);
-            Ok(())
+            serial::try_write(text).then_some(()).ok_or(fmt::Error)
         }
     }
 

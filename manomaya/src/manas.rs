@@ -262,7 +262,7 @@ impl ManasEngine {
             reflex_fault,
         });
         let focused = if active || reflex_fault {
-            self.focus.pop_next()
+            self.focus.pop_allowed(|band| self.guna.allows_band(band))
         } else {
             None
         };
@@ -306,6 +306,12 @@ impl ManasEngine {
         self.memory.scrub_all_scratch()
     }
 
+    /// Cancel only queued items (including a reserved override) for one source.
+    /// The current selection is no longer pending. Memory and strikes survive.
+    pub fn cancel_pending(&mut self, entity: EntityId) -> usize {
+        self.focus.cancel_pending(entity)
+    }
+
     /// Purges focus, scratch, `service-state`, and *Viparyaya* strikes for a
     /// quarantined/exited entity.
     pub fn forget_entity(&mut self, entity: EntityId) {
@@ -344,6 +350,156 @@ mod tests {
     use aios_kernel::Kernel;
     use aios_vijnanamaya::kala::StepClock;
     use aios_vijnanamaya::BuddhiEngine;
+
+    #[test]
+    fn cancellation_removes_only_owned_waiters_and_keeps_history_and_storage() {
+        let mut mind = ManasEngine::new();
+        let owner = EntityId::SAMPLE;
+        mind.record_viparyaya(owner);
+        mind.memory_mut()
+            .write_service_state(1, owner, 1, 1, b"keep")
+            .unwrap();
+        let mut ev = SensoryEvent {
+            channel: SensoryChannel::Srotra,
+            source_entity: owner,
+            band: CadenceBand::Vital,
+            trace_id: 1,
+            word: 1,
+            tick: 1,
+            epistemic: EpistemicSource::Pratyaksha,
+            well_formed: true,
+        };
+        mind.perceive_event(&ev).unwrap();
+        ev.source_entity = EntityId::CORE;
+        ev.trace_id = 2;
+        mind.perceive_event(&ev).unwrap();
+        ev.source_entity = owner;
+        ev.channel = SensoryChannel::Tvak;
+        ev.epistemic = EpistemicSource::Agama;
+        for trace in [3, 4] {
+            ev.trace_id = trace;
+            mind.perceive_event(&ev).unwrap();
+        }
+        assert_eq!(mind.cancel_pending(owner), 2);
+        assert_eq!(mind.cancel_pending(owner), 0);
+        assert_eq!(mind.focus().last_superseded().unwrap().trace_id, 3);
+        assert_eq!(
+            mind.step(false, false).focused.unwrap().entity,
+            EntityId::CORE
+        );
+        assert_eq!(mind.viparyaya_strikes(owner), 1);
+        assert_eq!(
+            mind.memory().read_service_state(1, 1, 1).unwrap().0,
+            b"keep"
+        );
+    }
+
+    #[test]
+    fn evidence_keeps_source_generation_and_time_for_each_channel() {
+        let mut kernel = Kernel::new();
+        let mut gate = BuddhiEngine::new(kernel.mint_vitality().unwrap());
+        gate.admit(&mut kernel, EntityId::SAMPLE, 8).unwrap();
+        let mut mind = ManasEngine::new();
+        for channel in [
+            SensoryChannel::Srotra,
+            SensoryChannel::Tvak,
+            SensoryChannel::Caksus,
+            SensoryChannel::Rasana,
+            SensoryChannel::Ghrana,
+        ] {
+            let event = SensoryEvent {
+                channel,
+                source_entity: EntityId::SAMPLE,
+                band: CadenceBand::Vital,
+                trace_id: 1 + channel as u64,
+                word: 42,
+                tick: 10,
+                epistemic: EpistemicSource::Pratyaksha,
+                well_formed: true,
+            };
+            for (generation, now) in [
+                (0, 10),
+                (1, 10),
+                (2, 9),
+                (2, 11 + crate::MAX_SMRTI_AGE_TICKS),
+            ] {
+                assert_eq!(
+                    mind.perceive_witnessed(&event, generation, 2, now),
+                    Err(crate::FocusError::Stale)
+                );
+            }
+            let percept = mind.perceive_witnessed(&event, 2, 2, 10).unwrap();
+            assert_eq!(percept.evidence(), crate::Evidence::Direct);
+            let step = mind.step(false, false);
+            assert_eq!(step.focused.unwrap().evidence, Some(percept));
+            let proposal = IntentProposal {
+                entity: percept.source_entity,
+                effector: EffectorKind::Vak,
+                band: percept.band,
+                source: percept.epistemic,
+                vritti: percept.vritti,
+                risk_override: None,
+                cost: 1,
+                trace_id: percept.trace_id,
+                word: percept.word,
+            };
+            let wrong = IntentProposal {
+                word: 43,
+                ..proposal
+            };
+            assert_eq!(
+                mind.propose_from(&gate, &percept, 2, 10, wrong),
+                SamkalpaOutcome::Vetoed
+            );
+            assert_eq!(
+                mind.propose_from(&gate, &percept, 3, 10, proposal),
+                SamkalpaOutcome::Vetoed
+            );
+            assert_eq!(
+                mind.propose_from(
+                    &gate,
+                    &percept,
+                    2,
+                    11 + crate::MAX_SMRTI_AGE_TICKS,
+                    proposal
+                ),
+                SamkalpaOutcome::Vetoed
+            );
+            let SamkalpaOutcome::Cleared(approved) =
+                mind.propose_from(&gate, &percept, 2, 10, proposal)
+            else {
+                panic!("fresh evidence refused")
+            };
+            assert_eq!(approved.evidence(), Some(&percept));
+            assert_eq!(
+                mind.propose_from(&gate, &percept, 2, 10, proposal),
+                SamkalpaOutcome::Vetoed
+            );
+        }
+    }
+
+    #[test]
+    fn pressure_keeps_ineligible_evidence_queued_until_recovery() {
+        let mut mind = ManasEngine::new();
+        let ev = SensoryEvent {
+            channel: SensoryChannel::Rasana,
+            source_entity: EntityId::CORE,
+            band: CadenceBand::Intelligence,
+            trace_id: 1,
+            word: 1,
+            tick: 1,
+            epistemic: EpistemicSource::Anumana,
+            well_formed: true,
+        };
+        let percept = mind.perceive_event_at(&ev, 1).unwrap();
+        assert_eq!(percept.evidence(), crate::Evidence::Inferred);
+        assert!(mind.step(true, false).focused.is_none());
+        assert!(mind.step(false, false).focused.is_none());
+        assert_eq!(
+            mind.step(false, false).focused.unwrap().evidence,
+            Some(percept)
+        );
+    }
 
     #[test]
     fn full_l1_l2_l3_union_perceives_discerns_executes_and_rests() {

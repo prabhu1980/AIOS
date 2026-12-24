@@ -46,6 +46,7 @@ impl From<core::fmt::Error> for Error {
 enum Command {
     Request(u8, u32),
     Stop,
+    Cancel,
     Resume,
     Status,
     Reject,
@@ -58,14 +59,30 @@ struct Console {
     data: [u8; 9],
     len: usize,
     discard: bool,
+    after_stop: bool,
+    started: u64,
+    generation: u32,
 }
 
 impl Console {
-    fn push(&mut self, byte: u8) -> Option<Command> {
+    fn push(&mut self, byte: u8, now: u64, generation: u32) -> Option<Command> {
         if byte == b'!' {
             self.len = 0;
             self.discard = false;
+            self.after_stop = true;
             return Some(Command::Stop);
+        }
+        if self.after_stop {
+            self.after_stop = !matches!(byte, b'\n' | b'\r');
+            return None;
+        }
+        if self.len == 0 {
+            self.started = now;
+            self.generation = generation;
+        } else if now.saturating_sub(self.started) > aios_manomaya::MAX_SMRTI_AGE_TICKS
+            || self.generation != generation
+        {
+            self.discard = true;
         }
         if byte != b'\n' && byte != b'\r' {
             if self.len == self.data.len() {
@@ -84,6 +101,7 @@ impl Console {
         Some(match frame {
             b"" => return None,
             b"?" => Command::Status,
+            b"C" => Command::Cancel,
             b"R" => Command::Resume,
             #[cfg(any(test, feature = "diagnostics"))]
             b"F" | b"X" => Command::Stall(frame == b"X"),
@@ -209,19 +227,29 @@ struct Pending {
     seq: u64,
     decision: u64,
     generation: u32,
+    caller: CallerContext,
+    issued_at: u64,
     request: Transfer,
+}
+
+struct Response {
+    request_trace: u64,
+    transfer: Transfer,
 }
 
 impl Pending {
     // A worker can only act on a request actually received from L1.
-    fn respond(&self, b: &mut Supervisor, k: &mut Kernel) -> Result<Transfer, Error> {
+    fn respond(&self, b: &mut Supervisor, k: &mut Kernel) -> Result<Response, Error> {
+        if !k.caller_is_live(self.caller) {
+            return Err(Error::Correlation);
+        }
         let received = self.request.receive(b, k)?;
         let delta = match received.destination {
             WORKER => 1,
             PEER => 2,
             _ => return Err(Error::Correlation),
         };
-        Transfer::issue(
+        let transfer = Transfer::issue(
             b,
             k,
             received.destination,
@@ -229,7 +257,11 @@ impl Pending {
             IpcOp::Pong,
             received.word + delta,
             self.seq,
-        )
+        )?;
+        Ok(Response {
+            request_trace: received.flow.trace_id,
+            transfer,
+        })
     }
 }
 
@@ -248,6 +280,7 @@ pub struct Service {
     completed: u64,
     quiet: u64,
     wakes: u64,
+    missed: u64,
     observed: u8,
 }
 
@@ -272,6 +305,7 @@ impl Service {
             completed: 0,
             quiet: 0,
             wakes: 0,
+            missed: 0,
             observed: 0,
         })
     }
@@ -329,6 +363,7 @@ impl Service {
         if approved.is_constrained() || *approved.proposal() != proposal {
             return Err(Error::Evidence);
         }
+        let (caller, _) = self.b.caller(target).ok_or(Error::Admission)?;
         self.seq = seq;
         self.decisions = self.decisions.checked_add(1).ok_or(Error::Evidence)?;
         let mut port = Port {
@@ -347,6 +382,8 @@ impl Service {
         let request = port.issued.ok_or(Error::Transport)?;
         Ok(Pending {
             seq,
+            caller,
+            issued_at: self.tick,
             decision: self.decisions,
             generation: self.generation(target),
             request,
@@ -358,16 +395,25 @@ impl Service {
         k: &mut Kernel,
         out: &mut impl Write,
         p: Pending,
-        reply: Transfer,
+        reply: Response,
     ) -> Result<(), Error> {
-        let s = reply.receive(&mut self.b, k)?;
+        // Keep a wrong or expired completion out of the success path even if the
+        // two calls have identical destinations and payloads. Only same-pulse
+        // responses are supported by this cooperative console.
+        if reply.request_trace != p.request.trace
+            || self.tick != p.issued_at
+            || !k.caller_is_live(p.caller)
+            || self.generation(p.request.to) != p.generation
+        {
+            return Err(Error::Correlation);
+        }
+        let s = reply.transfer.receive(&mut self.b, k)?;
         let target = p.request.to;
         let lane = if target == WORKER { 'Q' } else { 'P' };
         if s.flow.source_entity != target
             || s.destination != CLIENT
             || s.word != p.request.word + if target == WORKER { 1 } else { 2 }
             || s.kind != SignalKind::Ipc(IpcOp::Pong)
-            || self.generation(target) != p.generation
         {
             return Err(Error::Correlation);
         }
@@ -388,7 +434,7 @@ impl Service {
             p.decision,
             p.generation,
             p.request.trace,
-            reply.trace,
+            reply.transfer.trace,
             self.tick
         )?;
         Ok(())
@@ -410,7 +456,9 @@ impl Service {
             return Ok(());
         }
         let count = if lane == b'B' { 2 } else { 1 };
-        if self.b.credits(CLIENT) < count
+        if self.mind.focus().normal_count() != 0
+            || self.mind.focus().has_override()
+            || self.b.credits(CLIENT) < count
             || (lane != b'P' && self.b.credits(WORKER) == 0)
             || (lane != b'Q' && self.b.credits(PEER) == 0)
         {
@@ -492,9 +540,28 @@ impl Service {
             Health::Recovering { .. } => "recovering",
             Health::Contained => "contained",
         };
-        writeln!(out,"STATUS tick={} paused={} holders={} caps={} streams={} queued={} outstanding={} credits={} completed={} quiet={} wakes={} gen={} reason={}",
-            self.tick,u8::from(self.paused),k.holder_slots_in_use(),k.capability_slots_in_use(),k.stream_slots_in_use(),
-            queued,self.seq-self.completed,self.b.credits(CLIENT),self.completed,self.quiet,self.wakes,self.generation,reason)?;
+        writeln!(
+            out,
+            concat!(
+                "STATUS tick={} paused={} holders={} caps={} streams={} queued={} outstanding={} ",
+                "credits={} completed={} quiet={} wakes={} gen={} reason={} missed={} focus={}"
+            ),
+            self.tick,
+            u8::from(self.paused),
+            k.holder_slots_in_use(),
+            k.capability_slots_in_use(),
+            k.stream_slots_in_use(),
+            queued,
+            self.seq - self.completed,
+            self.b.credits(CLIENT),
+            self.completed,
+            self.quiet,
+            self.wakes,
+            self.generation,
+            reason,
+            self.missed,
+            self.mind.focus().normal_count() + usize::from(self.mind.focus().has_override()),
+        )?;
         Ok(())
     }
 
@@ -509,6 +576,15 @@ impl Service {
                 writeln!(out, "RESUMED")?;
             }
             Command::Status => self.status(k, out)?,
+            Command::Cancel => {
+                let cancelled = self.mind.cancel_pending(CLIENT);
+                writeln!(
+                    out,
+                    "CANCELLED pending={} issued={}",
+                    cancelled,
+                    self.seq - self.completed
+                )?;
+            }
             Command::Request(lane, n) => self.request(k, out, lane, n)?,
             #[cfg(any(test, feature = "diagnostics"))]
             Command::Stall(fatal) if self.health == Health::Ready && self.observed == 7 => {
@@ -516,7 +592,7 @@ impl Service {
                     fatal,
                     earliest: self.tick.saturating_add(30),
                 };
-                writeln!(out, "STALLED")?;
+                writeln!(out, "STALLED tick={}", self.tick)?;
             }
             #[cfg(any(test, feature = "diagnostics"))]
             Command::Stall(_) => writeln!(out, "REJECTED")?,
@@ -536,6 +612,9 @@ impl Service {
     ) -> Result<(), Error> {
         if now <= self.tick {
             return Err(Error::Time);
+        }
+        if self.tick != 0 {
+            self.missed += now - self.tick - 1;
         }
         self.tick = now;
         self.wakes += 1;
@@ -566,6 +645,7 @@ impl Service {
                 return Err(Error::Supervisor);
             };
             self.mind.forget_entity(WORKER);
+            writeln!(out, "EXPIRED tick={}", now)?;
             self.worker.inject(if fatal {
                 FaultKind::Fatal
             } else {
@@ -581,12 +661,17 @@ impl Service {
         }
         for _ in 0..16 {
             let Some(byte) = read() else { break };
-            if let Some(cmd) = self.console.push(byte) {
+            if let Some(cmd) = self.console.push(byte, now, self.generation) {
                 return self.control(k, out, cmd);
             }
         }
         self.quiet += 1;
-        self.mind.step(false, false);
+        if !self.paused
+            && self.mind.focus().normal_count() == 0
+            && !self.mind.focus().has_override()
+        {
+            self.mind.step(false, false);
+        }
         Ok(())
     }
 }
@@ -626,13 +711,16 @@ mod tests {
         let (original, _) = s.b.caller(WORKER).unwrap();
         step(&mut s, &mut k, "B00000008\n");
         for (fault, notice) in [("F\n", "RECOVERED gen=2"), ("X\n", "CONTAINED gen=2")] {
-            assert_eq!(step(&mut s, &mut k, fault), "STALLED\n");
+            assert!(step(&mut s, &mut k, fault).starts_with("STALLED tick="));
             assert!(step(&mut s, &mut k, "P0000000a\n").contains("lane=P input=10 output=12"));
             let mut log = String::new();
             for _ in 0..65 {
                 log.push_str(&step(&mut s, &mut k, ""));
             }
-            assert!(log.starts_with(notice), "{log}");
+            assert!(
+                log.starts_with("EXPIRED tick=") && log.contains(notice),
+                "{log}"
+            );
             assert!(!k.caller_is_live(original));
             let q = step(&mut s, &mut k, "Q00000011\n");
             if fault == "F\n" {
@@ -667,11 +755,56 @@ mod tests {
         }
         assert_eq!(s.mind.focus().normal_count(), 11);
         assert_eq!(step(&mut s, &mut k, "!"), "STOPPED\n");
+        assert_eq!(step(&mut s, &mut k, "R\n"), "");
         assert_eq!(step(&mut s, &mut k, "Q0000000a\n"), "PAUSED\n");
         assert!(step(&mut s, &mut k, "?\n").contains("paused=1"));
         assert_eq!(s.completed, 0);
         assert_eq!(s.mind.focus().normal_count(), 11);
         assert_eq!(step(&mut s, &mut k, "R\n"), "RESUMED\n");
+        assert_eq!(step(&mut s, &mut k, "Q0000000a\n"), "DEFERRED\n");
+        assert_eq!(
+            step(&mut s, &mut k, "C\n"),
+            "CANCELLED pending=11 issued=0\n"
+        );
+        assert!(step(&mut s, &mut k, "Q0000000a\n").contains("output=11"));
+    }
+
+    #[test]
+    fn uart_failure_does_not_retry_an_already_completed_effect() {
+        struct Disconnected;
+        impl Write for Disconnected {
+            fn write_str(&mut self, _: &str) -> core::fmt::Result {
+                Err(core::fmt::Error)
+            }
+        }
+        let mut k = Kernel::new();
+        let mut s = Service::start(&mut k).unwrap();
+        let mut bytes = "Q00000008\n".bytes();
+        assert_eq!(
+            s.pulse(&mut k, 1, || bytes.next(), &mut Disconnected),
+            Err(Error::Output)
+        );
+        let mut log = String::new();
+        let mut status = "?\n".bytes();
+        s.pulse(&mut k, 8, || status.next(), &mut log).unwrap();
+        assert!(log.contains("completed=1"));
+        assert!(log.contains("missed=6"));
+        assert_eq!(s.seq, s.completed);
+        assert_eq!(k.pending_len(CLIENT), 0);
+    }
+
+    #[test]
+    fn old_partial_frames_cannot_regain_freshness_or_cross_restart() {
+        let mut s = Console::default();
+        for (time, generation) in [(66, 1), (2, 2)] {
+            for byte in b"Q0000" {
+                assert_eq!(s.push(*byte, 1, 1), None);
+            }
+            for byte in b"0000" {
+                assert_eq!(s.push(*byte, time, generation), None);
+            }
+            assert_eq!(s.push(b'\n', time, generation), Some(Command::Reject));
+        }
     }
 
     #[test]
@@ -688,6 +821,45 @@ mod tests {
             s.pulse(&mut k, s.tick, || None, &mut String::new()),
             Err(Error::Time)
         );
+    }
+
+    #[test]
+    fn identical_replies_cannot_be_substituted_and_expired_results_do_not_commit() {
+        let mut k = Kernel::new();
+        let mut s = Service::start(&mut k).unwrap();
+        step(&mut s, &mut k, "");
+        let first = s.issue(&mut k, WORKER, 99).unwrap();
+        let second = s.issue(&mut k, WORKER, 99).unwrap();
+        let r1 = first.respond(&mut s.b, &mut k).unwrap();
+        let r2 = second.respond(&mut s.b, &mut k).unwrap();
+        let mut out = String::new();
+        assert_eq!(
+            s.complete(&mut k, &mut out, second, r1),
+            Err(Error::Correlation)
+        );
+        assert_eq!(k.pending_len(CLIENT), 2);
+        s.tick += 1;
+        assert_eq!(
+            s.complete(&mut k, &mut out, first, r2),
+            Err(Error::Correlation)
+        );
+        assert_eq!(s.completed, 0);
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn an_expired_reply_from_the_correct_worker_cannot_complete() {
+        let mut k = Kernel::new();
+        let mut s = Service::start(&mut k).unwrap();
+        step(&mut s, &mut k, "");
+        let pending = s.issue(&mut k, PEER, 99).unwrap();
+        let response = pending.respond(&mut s.b, &mut k).unwrap();
+        s.tick += 1;
+        assert_eq!(
+            s.complete(&mut k, &mut String::new(), pending, response),
+            Err(Error::Correlation)
+        );
+        assert_eq!(s.completed, 0);
     }
 
     #[test]

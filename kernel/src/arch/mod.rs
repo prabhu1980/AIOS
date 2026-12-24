@@ -19,12 +19,44 @@ pub fn init() {
 
 /// Writes text to the architecture serial console.
 pub fn serial_write(text: &str) {
+    let _ = serial_try_write(text);
+}
+
+/// Report whether every byte reached the transmitter.
+pub fn serial_try_write(text: &str) -> bool {
     #[cfg(all(target_arch = "x86_64", target_os = "uefi"))]
-    x86_64::serial_write(text);
+    {
+        x86_64::serial_try_write(text)
+    }
     #[cfg(all(target_arch = "aarch64", target_os = "uefi"))]
-    aarch64::serial_write(text);
+    {
+        aarch64::serial_try_write(text)
+    }
     #[cfg(not(target_os = "uefi"))]
-    host::serial_write(text);
+    {
+        host::serial_write(text);
+        true
+    }
+}
+
+#[cfg(any(test, target_os = "uefi"))]
+const UART_TX_SPIN_LIMIT: u32 = 100_000;
+
+/// Bound each byte's wait and stop at the first timeout.
+#[cfg(any(test, target_os = "uefi"))]
+fn transmit(text: &str, mut ready: impl FnMut() -> bool, mut put: impl FnMut(u8)) -> bool {
+    for byte in text.bytes() {
+        let mut remaining = UART_TX_SPIN_LIMIT;
+        while !ready() {
+            if remaining == 0 {
+                return false;
+            }
+            remaining -= 1;
+            core::hint::spin_loop();
+        }
+        put(byte);
+    }
+    true
 }
 
 /// Nonblocking console input. Only the boot console has a hardware backend.
@@ -140,5 +172,25 @@ pub fn name() -> &'static str {
     #[cfg(not(target_os = "uefi"))]
     {
         "host"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn tx_timeout_preserves_only_the_accepted_prefix() {
+        let mut polls = 0;
+        let mut bytes = Vec::new();
+        let ok = super::transmit(
+            "abc",
+            || {
+                polls += 1;
+                polls == 2
+            },
+            |byte| bytes.push(byte),
+        );
+        assert!(!ok);
+        assert_eq!(bytes, b"a");
+        assert_eq!(polls, 2 + super::UART_TX_SPIN_LIMIT + 1);
     }
 }

@@ -29,7 +29,7 @@ pub struct DiscernedEntity {
     retries: u8,
     restarts: u8,
     resume: RecoveryRung,
-    awaiting_probe: bool,
+    probe_deadline: Option<u64>,
     generation: u32,
 }
 
@@ -43,7 +43,7 @@ impl DiscernedEntity {
             retries: 0,
             restarts: 0,
             resume: RecoveryRung::Retry,
-            awaiting_probe: false,
+            probe_deadline: None,
             generation: 1,
         }
     }
@@ -75,13 +75,13 @@ impl DiscernedEntity {
         self.retries = 0;
         self.restarts = 0;
         self.resume = RecoveryRung::Retry;
-        self.awaiting_probe = false;
+        self.probe_deadline = None;
     }
 
     /// Transient retry. Succeeds only for `FaultKind::Transient`.
-    pub fn retry(&mut self) -> bool {
+    fn retry(&mut self, live: bool) -> bool {
         self.retries = self.retries.saturating_add(1);
-        if self.fault == Some(FaultKind::Transient) && self.retries >= 1 {
+        if live && self.fault == Some(FaultKind::Transient) {
             self.healthy = true;
             self.fault = None;
             true
@@ -91,11 +91,11 @@ impl DiscernedEntity {
     }
 
     /// Only Buddhi may mark a replacement ready after receiving a fresh reply.
-    pub(crate) fn confirm_probe(&mut self) -> bool {
-        if !self.awaiting_probe {
+    pub(crate) fn confirm_probe(&mut self, tick: u64) -> bool {
+        if self.probe_deadline.is_none_or(|deadline| tick > deadline) {
             return false;
         }
-        self.awaiting_probe = false;
+        self.probe_deadline = None;
         self.healthy = true;
         self.fault = None;
         self.resume = RecoveryRung::Retry;
@@ -103,11 +103,11 @@ impl DiscernedEntity {
     }
 
     /// Fresh generation after Laya + re-admission.
-    fn restart(&mut self) -> bool {
+    fn restart(&mut self, tick: u64) -> bool {
         self.generation = self.generation.saturating_add(1);
         match self.fault {
             Some(FaultKind::Persistent) | Some(FaultKind::Transient) => {
-                self.awaiting_probe = true;
+                self.probe_deadline = Some(tick.saturating_add(crate::pramana::HEARTBEAT_TIMEOUT));
                 true
             }
             _ => {
@@ -307,9 +307,15 @@ impl Niscaya {
         if self.santa {
             return report;
         }
-        if entity.awaiting_probe {
-            report.outcome = LadderOutcome::AwaitingProbe;
-            return report;
+        if let Some(deadline) = entity.probe_deadline {
+            if *clock <= deadline && pramana.is_live(entity.id()) && kernel.is_admitted(entity.id())
+            {
+                report.outcome = LadderOutcome::AwaitingProbe;
+                return report;
+            }
+            // An unverified replacement must not leave the service waiting forever.
+            entity.probe_deadline = None;
+            entity.resume = RecoveryRung::QuarantineFallback;
         }
         if entity.is_healthy() {
             report.outcome = LadderOutcome::Recovered(RecoveryRung::Retry);
@@ -328,7 +334,8 @@ impl Niscaya {
                     }
                     // One attempt per wake. Base the next deadline on actual elapsed time.
                     self.clear_backoff(entity.id());
-                    if entity.retry() {
+                    let live = pramana.is_live(entity.id()) && kernel.is_admitted(entity.id());
+                    if entity.retry(live) {
                         report.outcome = LadderOutcome::Recovered(RecoveryRung::Retry);
                         return report;
                     }
@@ -363,7 +370,9 @@ impl Niscaya {
                 } else {
                     vairagya.lift(entity.id());
                     if let Some(admitted) = kernel.admit(authority, entity.id()) {
-                        if pramana.admit(entity.id(), DEFAULT_ENERGY).is_ok() && entity.restart() {
+                        if pramana.admit(entity.id(), DEFAULT_ENERGY).is_ok()
+                            && entity.restart(*clock)
+                        {
                             entity.resume = RecoveryRung::Retry;
                             report.outcome = LadderOutcome::AwaitingProbe;
                             report.restarted = Some(admitted);

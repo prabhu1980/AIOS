@@ -197,11 +197,20 @@ pub fn arm_timer_irq() -> bool {
 
 /// Writes text to the PL011 UART.
 pub fn serial_write(text: &str) {
+    let _ = serial_try_write(text);
+}
+
+pub fn serial_try_write(text: &str) -> bool {
     if !SERIAL_READY.load(Ordering::Relaxed) {
         serial_init();
     }
-    for byte in text.bytes() {
-        write_byte(byte);
+    // SAFETY: PL011 registers at 0x0900_0000 are the QEMU virt UART.
+    unsafe {
+        super::transmit(
+            text,
+            || read32(UART_FR) & (1 << 5) == 0,
+            |byte| write32(UART_DR, byte as u32),
+        )
     }
 }
 
@@ -244,23 +253,6 @@ pub fn wake_armed() -> bool {
 
 fn serial_init() {
     SERIAL_READY.store(true, Ordering::Relaxed);
-}
-
-const UART_TX_SPIN_LIMIT: u32 = 100_000;
-
-fn write_byte(byte: u8) {
-    // SAFETY: PL011 registers at 0x0900_0000 are the QEMU virt UART.
-    unsafe {
-        let mut remaining = UART_TX_SPIN_LIMIT;
-        while read32(UART_FR) & (1 << 5) != 0 {
-            if remaining == 0 {
-                return;
-            }
-            remaining -= 1;
-            core::hint::spin_loop();
-        }
-        write32(UART_DR, byte as u32);
-    }
 }
 
 /// Contained halt used by the panic, exception, and watchdog paths.

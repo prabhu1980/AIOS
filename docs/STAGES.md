@@ -17,3 +17,22 @@ Reproduction changes no service behaviour. The version, test labels and historic
 At the reproduction revision, run `tests/check-twice.sh` on Ubuntu with the pinned toolchain and CI packages. Check the 135 passing controls separately from the nine known failures. The runner explicitly executes the ignored cases and counts the failed assertions. A green reproduction job records the defects. For 3.6, all nine must become passing normal tests. Changes to a test fixture must preserve the failing condition.
 
 Distinguish each decision, action and receipt while retaining one request history. This engineering reading of Bhagavad Gītā 18.20 and 18.30 and Praśna Upaniṣad 3.4 is tested by interleaving requests and isolating one failed worker. No doctrinal interpretation substitutes for measured behaviour.
+
+## 3.6 · Retained service
+
+The [3.5R gate](https://github.com/prabhu1980/AIOS/actions/runs/51526133178) reproduced the nine failures on both passes. The [first joint trial](https://github.com/prabhu1980/AIOS/actions/runs/51527280217) answered new requests after exit, including after 802 x86-64 and 794 ARM timer ticks in the idle test. The post-trial audit added the controls below. Qualify the exact final revision again before promotion.
+
+| Owner | Repair and audit | Acceptance evidence |
+|---|---|---|
+| L1 and boot | Separate demo data, validated aligned map summary, OS timer, nonblocking UART input, bounded transmit that reports failure. | Both targets answer unpredictable input after exit. Check the final map and counter deltas. Test partial TX failure. |
+| L2 | Sample time once. Renew credits on elapsed eleven-tick boundaries. Bound dispatch, isolate recipient rotation and cancellation. Give each recovery its own deadlines. | 10,000 unit jobs for each allowance 1, 8, 11, 64. Test IPC-only progress, rejected-send refund, elapsed retries, fresh generation, probe timeout and all 18 slot cases. |
+| L3 | Bind observed evidence to the current decision. Age ordinary focus, keep operator precedence and preflight both journal and table capacity. | Test FIFO refill, supersession, explicit cancellation, replay prefix, expiry and stale caller retirement. |
+| Integrated | Match route trace and word. Associate both L1 traces with a particular decision and live destination. Defer on occupied focus. | Reverse two real requests. Reject switched identical requests, stale fragments and expired replies. Require a peer response strictly between observed worker expiry and recovery. |
+
+### Decision record
+
+- **Attribution.** A successful scheduling cycle could acknowledge a different request. Applying the discrimination in Bhagavad Gītā 18.30, a scheduling choice alone cannot authorize a completion. Match the owned work, then separately verify the reply where one is expected. Preserve other work on cancellation.
+- **Continuity.** Praśna Upaniṣad 3.4 describes a distribution of functions. Keep scheduling and recovery in L2, evidence and intent in L3 and transport in L1. Bhagavad Gītā 18.20 informs the shared history. A single retained service connects them through hardware time, identities and receipts.
+- **Control.** The chariot distinction in Kaṭha Upaniṣad 1.3.3–6 informed the separation of attention, decision and action. An explicit stop bypasses ordinary deliberation, incomplete input is discarded and resumption requires another frame. Test once with all eleven ordinary focus slots occupied.
+
+These mappings are design interpretations. Release decisions depend on executable observations. The prototype reports queue delay and elapsed IRQ progress. Preemptive task isolation, independent hardware watchdogs, per-task CPU time, physical power consumption, persistent data, distinct bootable rollback images and board qualification remain open. The next stage must preserve this test set.

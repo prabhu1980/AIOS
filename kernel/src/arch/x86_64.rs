@@ -197,12 +197,15 @@ pub fn arm_timer_irq() -> bool {
 
 /// Writes text to COM1.
 pub fn serial_write(text: &str) {
+    let _ = serial_try_write(text);
+}
+
+pub fn serial_try_write(text: &str) -> bool {
     if !SERIAL_READY.load(Ordering::Relaxed) {
         serial_init();
     }
-    for byte in text.bytes() {
-        write_byte(byte);
-    }
+    // SAFETY: COM1 line-status and data ports belong to the kernel console.
+    unsafe { super::transmit(text, || inb(COM1 + 5) & 0x20 != 0, |byte| outb(COM1, byte)) }
 }
 
 /// Poll COM1 once on a timer wake. IRQ4 stays masked.
@@ -261,23 +264,6 @@ fn serial_init() {
         outb(COM1 + 4, 0x0B);
     }
     SERIAL_READY.store(true, Ordering::Relaxed);
-}
-
-const UART_TX_SPIN_LIMIT: u32 = 100_000;
-
-fn write_byte(byte: u8) {
-    // SAFETY: COM1 line-status and data ports belong to the kernel console.
-    unsafe {
-        let mut remaining = UART_TX_SPIN_LIMIT;
-        while inb(COM1 + 5) & 0x20 == 0 {
-            if remaining == 0 {
-                return;
-            }
-            remaining -= 1;
-            core::hint::spin_loop();
-        }
-        outb(COM1, byte);
-    }
 }
 
 /// Contained halt used by the panic, exception, and watchdog paths.

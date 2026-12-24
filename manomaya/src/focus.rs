@@ -122,21 +122,34 @@ impl FocusTable {
     /// Direct overrides always win. Normal selections are FIFO within a band.
     /// Bound priority overtakes of the oldest waiter even under constant refill.
     pub fn pop_next(&mut self) -> Option<FocusEntry> {
+        self.pop_allowed(|_| true)
+    }
+
+    pub(crate) fn pop_allowed(
+        &mut self,
+        eligible: impl Fn(CadenceBand) -> bool,
+    ) -> Option<FocusEntry> {
         if let Some(ov) = self.override_slot.take() {
             return Some(ov);
         }
+        let entries = self
+            .normal
+            .iter()
+            .flatten()
+            .enumerate()
+            .filter(|(_, e)| eligible(e.band));
+        let oldest = entries.clone().next()?.0;
         let idx = if self.priority_picks >= MAX_PRIORITY_PICKS {
-            0
+            oldest
         } else {
-            self.normal
-                .iter()
-                .flatten()
-                .enumerate()
-                .min_by_key(|(_, entry)| entry.band)?
-                .0
+            entries.min_by_key(|(_, entry)| entry.band)?.0
         };
         let selected = self.normal[idx]?;
-        self.priority_picks = if idx == 0 { 0 } else { self.priority_picks + 1 };
+        self.priority_picks = if idx == oldest {
+            0
+        } else {
+            self.priority_picks + 1
+        };
         self.remove_at(idx);
         Some(selected)
     }
@@ -148,20 +161,32 @@ impl FocusTable {
 
     /// Clears all focus items owned by `entity`.
     pub fn clear_entity(&mut self, entity: EntityId) {
-        if self.override_slot.map(|e| e.entity) == Some(entity) {
-            self.override_slot = None;
-        }
+        self.cancel_pending(entity);
         if self.last_superseded.is_some_and(|e| e.entity == entity) {
             self.last_superseded = None;
+        }
+    }
+
+    /// Cancel queued work while retaining override history and the pulse budget.
+    pub(crate) fn cancel_pending(&mut self, entity: EntityId) -> usize {
+        let mut removed = 0;
+        if self
+            .override_slot
+            .is_some_and(|entry| entry.entity == entity)
+        {
+            self.override_slot = None;
+            removed += 1;
         }
         for idx in (0..NORMAL_FOCUS_SLOTS).rev() {
             if self.normal[idx].is_some_and(|entry| entry.entity == entity) {
                 self.remove_at(idx);
+                removed += 1;
                 if idx == 0 {
                     self.priority_picks = 0;
                 }
             }
         }
+        removed
     }
 }
 

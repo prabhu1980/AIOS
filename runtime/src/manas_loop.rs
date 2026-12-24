@@ -9,8 +9,8 @@ use aios_contracts::{
     IpcOp, RiskLevel, SensoryChannel, SensoryEvent, Signal, SignalKind, Vritti,
 };
 use aios_manomaya::{
-    EffectError, EffectOutcome, InMemoryJournal, IntentProposal, KarmendriyaPort, ManasEngine,
-    MemoryError, SamkalpaOutcome, SmrtiStore,
+    ApprovedIntent, EffectError, EffectOutcome, InMemoryJournal, IntentProposal, KarmendriyaPort,
+    ManasEngine, MemoryError, SamkalpaOutcome, SmrtiStore,
 };
 use aios_vijnanamaya::kala::StepClock;
 use aios_vijnanamaya::viveka::Work;
@@ -23,26 +23,82 @@ const M_CORE: EntityId = EntityId(710);
 const M_PEER: EntityId = EntityId(711);
 const M_CHILD: EntityId = EntityId(712);
 
-/// L1 assigns its own trace. Retain both identities until the peer sees this delivery.
+/// Completion is a transport observation. Only a verified, still-live delivery
+/// can be reconciled with its original intent.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Phase {
+    Requested,
+    Approved,
+    Issued,
+    Completed,
+    Verified,
+    Reconciled,
+    Failed,
+}
+
+/// Both endpoints and the L1 transport trace are independent of L3's trace.
+#[derive(Debug)]
 struct Delivery {
-    intent: u64,
-    trace: u64,
-    sender: EntityId,
+    request: IntentProposal,
     peer: EntityId,
-    band: CadenceBand,
-    word: u64,
+    endpoints: (CapabilityHandle, CapabilityHandle),
+    start: u64,
+    trace: Option<u64>,
+    phase: Phase,
 }
 
 impl Delivery {
-    fn matches(&self, received: Signal) -> bool {
-        received.flow.trace_id == self.trace
-            && received.flow.source_entity == self.sender
-            && received.destination == self.peer
-            && received.band() == self.band
-            && received.kind == SignalKind::Ipc(IpcOp::Ping)
-            && received.stream.is_none()
-            && received.word == self.word
+    fn requested(
+        request: IntentProposal,
+        peer: EntityId,
+        endpoints: (CapabilityHandle, CapabilityHandle),
+        start: u64,
+    ) -> Self {
+        Self {
+            request,
+            peer,
+            endpoints,
+            start,
+            trace: None,
+            phase: Phase::Requested,
+        }
+    }
+
+    fn approve(&mut self, token: ApprovedIntent) -> Result<(), EffectError> {
+        if self.phase != Phase::Requested
+            || token.is_constrained()
+            || *token.proposal() != self.request
+            || self.request.effector != EffectorKind::Vak
+        {
+            self.phase = Phase::Failed;
+            return Err(EffectError::PortRejected);
+        }
+        self.phase = Phase::Approved;
+        Ok(())
+    }
+
+    fn fresh(&self, now: u64) -> bool {
+        now >= self.start && now - self.start <= aios_manomaya::MAX_SMRTI_AGE_TICKS
+    }
+
+    fn complete(&mut self, received: Signal) -> Result<(), EffectError> {
+        if self.phase != Phase::Issued {
+            return Err(EffectError::PortRejected);
+        }
+        self.phase = Phase::Completed;
+        if Some(received.flow.trace_id) != self.trace
+            || received.flow.source_entity != self.request.entity
+            || received.destination != self.peer
+            || received.band() != self.request.band
+            || received.kind != SignalKind::Ipc(IpcOp::Ping)
+            || received.stream.is_some()
+            || received.word != self.request.word
+        {
+            self.phase = Phase::Failed;
+            return Err(EffectError::PortRejected);
+        }
+        self.phase = Phase::Verified;
+        Ok(())
     }
 }
 
@@ -54,7 +110,7 @@ struct BuddhiPort<'a, K: SeedKernel> {
     clock: &'a mut StepClock,
     cap_core: CapabilityHandle,
     peer: EntityId,
-    last_spoken: Option<Delivery>,
+    delivery: Option<Delivery>,
     last_routed: bool,
     spawned: Option<EntityId>,
 }
@@ -66,37 +122,56 @@ impl<K: SeedKernel> BuddhiPort<'_, K> {
         })
     }
 
-    fn issue(
-        &mut self,
-        entity: EntityId,
-        band: CadenceBand,
-        trace_id: u64,
-        word: u64,
-    ) -> Result<Delivery, EffectError> {
-        if !self.is_live(entity) || !self.is_live(self.peer) {
+    fn endpoints_match(&self, d: &Delivery) -> bool {
+        d.peer == self.peer
+            && self.is_live(d.request.entity)
+            && self.is_live(d.peer)
+            && self.buddhi.caller(d.request.entity).map(|c| c.1) == Some(d.endpoints.0)
+            && self.buddhi.caller(d.peer).map(|c| c.1) == Some(d.endpoints.1)
+    }
+
+    fn issue(&mut self, d: &mut Delivery) -> Result<(), EffectError> {
+        let p = d.request;
+        if d.phase != Phase::Approved || !self.endpoints_match(d) || d.endpoints.0 != self.cap_core
+        {
+            return Err(EffectError::PortRejected);
+        }
+        if !d.fresh(self.clock.now()) {
+            d.phase = Phase::Failed;
+            return Err(EffectError::Expired);
+        }
+        if p.cost != 1 {
             return Err(EffectError::PortRejected);
         }
         let msg = IpcMessage {
             capability: self.cap_core,
-            from: entity,
+            from: p.entity,
             to: self.peer,
             op: IpcOp::Ping,
-            flow: FlowMeta::new(band, trace_id, entity),
+            flow: FlowMeta::new(p.band, p.trace_id, p.entity),
             stream: None,
-            word,
+            word: p.word,
         };
         let trace = self
             .buddhi
             .spanda_send(self.kernel, msg, NonZeroU32::MIN)
             .map_err(|_| EffectError::PortRejected)?;
-        Ok(Delivery {
-            intent: trace_id,
-            trace,
-            sender: entity,
-            peer: self.peer,
-            band,
-            word,
-        })
+        d.trace = Some(trace);
+        d.phase = Phase::Issued;
+        Ok(())
+    }
+
+    fn reconcile(&self, d: &mut Delivery) -> Result<(), EffectError> {
+        if d.phase != Phase::Verified || !self.endpoints_match(d) {
+            d.phase = Phase::Failed;
+            return Err(EffectError::PortRejected);
+        }
+        if !d.fresh(self.clock.now()) {
+            d.phase = Phase::Failed;
+            return Err(EffectError::Expired);
+        }
+        d.phase = Phase::Reconciled;
+        Ok(())
     }
 }
 
@@ -108,20 +183,23 @@ impl<K: SeedKernel> KarmendriyaPort for BuddhiPort<'_, K> {
         trace_id: u64,
         word: u64,
     ) -> Result<(), EffectError> {
-        self.last_spoken = None;
+        let mut pending = self.delivery.take().ok_or(EffectError::PortRejected)?;
+        let p = pending.request;
+        if (entity, band, trace_id, word) != (p.entity, p.band, p.trace_id, p.word) {
+            return Err(EffectError::PortRejected);
+        }
         // The seed port is synchronous. Leave any older peer traffic untouched.
         if self.kernel.pending_len(self.peer) != 0 {
             return Err(EffectError::PortRejected);
         }
-        let pending = self.issue(entity, band, trace_id, word)?;
+        self.issue(&mut pending)?;
         let sig = self
             .buddhi
             .spanda_recv(self.kernel, self.peer)
             .map_err(|_| EffectError::PortRejected)?;
-        if !pending.matches(sig) {
-            return Err(EffectError::PortRejected);
-        }
-        self.last_spoken = Some(pending);
+        pending.complete(sig)?;
+        self.reconcile(&mut pending)?;
+        self.delivery = Some(pending);
         Ok(())
     }
 
@@ -310,25 +388,32 @@ fn run_inner<P: Platform, K: SeedKernel>(
         trace_id: percept.trace_id,
         word: percept.word,
     };
+    let Some((_, cap_peer)) = buddhi.caller(M_PEER) else {
+        return fail(platform, "manomaya failed: tvak peer");
+    };
+    let mut delivery = Delivery::requested(vak_prop, M_PEER, (cap_core, cap_peer), human.tick);
     let SamkalpaOutcome::Cleared(vak_approved) =
         manas.propose_from(buddhi, &percept, generation, clock.now(), vak_prop)
     else {
         return fail(platform, "manomaya failed: tvak discern");
     };
 
+    if delivery.approve(vak_approved).is_err() {
+        return fail(platform, "manomaya failed: tvak approval");
+    }
     let mut port = BuddhiPort {
         buddhi,
         kernel,
         clock: &mut clock,
         cap_core,
         peer: M_PEER,
-        last_spoken: None,
+        delivery: Some(delivery),
         last_routed: false,
         spawned: None,
     };
     if manas.execute_approved(vak_approved, &mut port, generation, human.tick, b"", None)
         != Ok(EffectOutcome::Spoken)
-        || port.last_spoken.map(|d| (d.intent, d.word)) != Some((human.trace_id, human.word))
+        || port.delivery.as_ref().map(|d| d.phase) != Some(Phase::Reconciled)
     {
         return fail(platform, "manomaya failed: vak execute");
     }
@@ -589,10 +674,132 @@ mod tests {
             clock: &mut clock,
             cap_core,
             peer: M_PEER,
-            last_spoken: None,
+            delivery: None,
             last_routed: false,
             spawned: None,
         });
+    }
+
+    #[test]
+    fn duplicate_route_rejection_leaves_the_older_attempt_queued() {
+        with_port(|port| {
+            let prior = Work {
+                entity: M_CORE,
+                band: CadenceBand::Vital,
+                trace_id: 14,
+                word: 77,
+                cost: NonZeroU32::MIN,
+            };
+            port.buddhi.submit_work(prior).unwrap();
+            assert!(port.route(M_CORE, CadenceBand::Vital, 14, 108).is_err());
+            assert!(!port.last_routed);
+            let report = port.buddhi.spanda_tick(port.kernel, port.clock).unwrap();
+            assert_eq!(report.work, Some(prior));
+        });
+    }
+
+    fn approved(
+        port: &BuddhiPort<'_, KernelAdapter<'_>>,
+        trace_id: u64,
+        band: CadenceBand,
+    ) -> Delivery {
+        let p = IntentProposal {
+            entity: M_CORE,
+            effector: EffectorKind::Vak,
+            band,
+            vritti: Vritti::Pramana,
+            source: EpistemicSource::Pratyaksha,
+            risk_override: None,
+            cost: 1,
+            trace_id,
+            word: 108,
+        };
+        let (_, peer) = port.buddhi.caller(M_PEER).unwrap();
+        let mut d = Delivery::requested(p, M_PEER, (port.cap_core, peer), port.clock.now());
+        let SamkalpaOutcome::Cleared(intent) = aios_manomaya::submit_to_gate(port.buddhi, p) else {
+            panic!("test gate refused delivery")
+        };
+        d.approve(intent).unwrap();
+        d
+    }
+
+    #[test]
+    fn real_reordered_peer_deliveries_reconcile_by_transport_trace() {
+        with_port(|port| {
+            let mut slow = approved(port, 91, CadenceBand::Vital);
+            let mut fast = approved(port, 92, CadenceBand::Reflex);
+            port.issue(&mut slow).unwrap();
+            port.issue(&mut fast).unwrap();
+            assert_ne!(slow.trace, fast.trace);
+            assert_eq!(slow.phase, Phase::Issued);
+            for pending in [&mut fast, &mut slow] {
+                let signal = port.buddhi.spanda_recv(port.kernel, M_PEER).unwrap();
+                assert_eq!(Some(signal.flow.trace_id), pending.trace);
+                pending.complete(signal).unwrap();
+                assert_eq!(pending.phase, Phase::Verified);
+                port.reconcile(pending).unwrap();
+                assert_eq!(pending.phase, Phase::Reconciled);
+                assert!(pending.complete(signal).is_err());
+            }
+        });
+    }
+
+    #[test]
+    fn equal_payload_and_endpoints_do_not_hide_a_wrong_receipt() {
+        with_port(|port| {
+            let mut older = approved(port, 21, CadenceBand::Vital);
+            let mut newer = approved(port, 22, CadenceBand::Vital);
+            port.issue(&mut older).unwrap();
+            port.issue(&mut newer).unwrap();
+            let first = port.buddhi.spanda_recv(port.kernel, M_PEER).unwrap();
+            assert_eq!(newer.complete(first), Err(EffectError::PortRejected));
+            assert_eq!(newer.phase, Phase::Failed);
+            older.complete(first).unwrap();
+            port.reconcile(&mut older).unwrap();
+            let second = port.buddhi.spanda_recv(port.kernel, M_PEER).unwrap();
+            assert!(newer.complete(second).is_err());
+        });
+    }
+
+    #[test]
+    fn busy_synchronous_peer_preserves_unrelated_traffic_and_credits() {
+        with_port(|port| {
+            let mut old = approved(port, 20, CadenceBand::Vital);
+            port.issue(&mut old).unwrap();
+            port.delivery = Some(approved(port, 21, CadenceBand::Vital));
+            let balance = port.buddhi.credits(M_CORE);
+            assert_eq!(
+                port.speak(M_CORE, CadenceBand::Vital, 21, 108),
+                Err(EffectError::PortRejected)
+            );
+            assert_eq!(port.buddhi.credits(M_CORE), balance);
+            assert_eq!(port.kernel.pending_len(M_PEER), 1);
+            old.complete(port.buddhi.spanda_recv(port.kernel, M_PEER).unwrap())
+                .unwrap();
+            port.reconcile(&mut old).unwrap();
+        });
+    }
+
+    #[test]
+    fn stale_or_retired_endpoint_cannot_reconcile_a_verified_delivery() {
+        for retire in [false, true] {
+            with_port(|port| {
+                let mut d = approved(port, 93, CadenceBand::Vital);
+                port.issue(&mut d).unwrap();
+                d.complete(port.buddhi.spanda_recv(port.kernel, M_PEER).unwrap())
+                    .unwrap();
+                if retire {
+                    assert!(port.kernel.revoke_entity(port.buddhi.authority(), M_PEER));
+                    port.buddhi.admit(port.kernel, M_PEER, 16).unwrap();
+                    assert_eq!(port.reconcile(&mut d), Err(EffectError::PortRejected));
+                } else {
+                    port.clock
+                        .set(d.start + aios_manomaya::MAX_SMRTI_AGE_TICKS + 1);
+                    assert_eq!(port.reconcile(&mut d), Err(EffectError::Expired));
+                }
+                assert_eq!(d.phase, Phase::Failed);
+            });
+        }
     }
 
     #[test]
