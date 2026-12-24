@@ -4,7 +4,12 @@ use aios_kernel::Kernel;
 use core::fmt::Write;
 
 impl Service {
-    pub(super) fn status(&self, k: &Kernel, out: &mut impl Write) -> Result<(), Error> {
+    pub(super) fn status(&mut self, k: &Kernel, out: &mut impl Write) -> Result<(), Error> {
+        #[cfg(not(target_os = "uefi"))]
+        let focused =
+            self.mind.focus().normal_count() + usize::from(self.mind.focus().has_override());
+        #[cfg(target_os = "uefi")]
+        let focused = usize::from(self.mind.busy()?);
         let samples = self.samples.unwrap_or_default();
         let queued: usize = [CLIENT, WORKER, PEER, BACKUP]
             .into_iter()
@@ -38,7 +43,7 @@ impl Service {
             self.generation,
             reason,
             self.missed,
-            self.mind.focus().normal_count() + usize::from(self.mind.focus().has_override()),
+            focused,
             samples.start,
             samples.captured,
             samples.late,

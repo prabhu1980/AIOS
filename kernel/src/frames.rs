@@ -394,6 +394,9 @@ impl Kernel {
         length: usize,
         direction: Direction,
     ) -> Result<Ticket, Failure> {
+        if self.gate.closed() {
+            return Err(Failure::Denied);
+        }
         if !(1..=PAGE_SIZE).contains(&length) {
             return Err(Failure::Bounds);
         }

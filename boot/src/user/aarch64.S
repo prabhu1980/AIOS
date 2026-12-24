@@ -125,3 +125,77 @@ aios_resume_image:
     .space 4096 - (. - aios_resume_image), 0
 .text
 .endif
+// Operator state lives in this domain's private stack. The entire input
+// boundary is one byte. Its output is one verb plus a 32-bit epoch.
+.section .rdata,"dr"
+.balign 16
+.global aios_control_images
+aios_control_images:
+    sub x1, sp, #16
+    cmp w0, #33
+    b.eq .Lreserved_command
+    cmp w0, #63
+    b.eq .Lreserved_command
+    ldrb w2, [x1]
+    cbnz w2, .Lreserved_digit
+    cmp w0, #82
+    b.eq .Lreserved_verb
+    cmp w0, #75
+    b.eq .Lreserved_verb
+    cmp w0, #43
+    b.ne .Lreserved_bad
+.Lreserved_verb:
+    strb w0, [x1]
+    mov w2, #8
+    strb w2, [x1,#1]
+    str wzr, [x1,#4]
+    b .Lreserved_wait_digit
+.Lreserved_digit:
+    sub w0, w0, #48
+    cmp w0, #9
+    b.ls .Lreserved_accumulate
+    sub w0, w0, #17
+    cmp w0, #5
+    b.hi .Lreserved_bad
+    add w0, w0, #10
+.Lreserved_accumulate:
+    ldr w3, [x1,#4]
+    orr w0, w0, w3, lsl #4
+    str w0, [x1,#4]
+    ldrb w3, [x1,#1]
+    subs w3, w3, #1
+    strb w3, [x1,#1]
+    b.ne .Lreserved_wait_digit
+    orr x0, x2, x0, lsl #8
+    b .Lreserved_command
+.Lreserved_bad:
+    mov w0, #88
+.Lreserved_command:
+    str xzr, [x1]
+    svc #2
+.Lreserved_wait_digit:
+    mov w0, wzr
+    svc #2
+    .space 256 - (. - aios_control_images), 0
+
+.Lreserved_fixed_recovery:
+    and w1, w0, #255
+    cmp w1, #82
+    b.eq .Lreserved_recover
+    cmp w1, #75
+    b.eq .Lreserved_settle
+    cmp w0, #299
+    b.eq .Lreserved_allow
+    b .Lreserved_deny
+.Lreserved_recover:
+    tbz w0, #8, .Lreserved_allow
+    b .Lreserved_deny
+.Lreserved_settle:
+    tbnz w0, #9, .Lreserved_allow
+.Lreserved_deny:
+    mov w1,wzr
+.Lreserved_allow:
+    mov w0, w1
+    svc #2
+    .space 256 - (. - .Lreserved_fixed_recovery), 0
+.text

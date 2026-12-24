@@ -7,7 +7,9 @@ use aios_kernel::{
     frames::{Failure, StageBuffer, StagingPort, StagingRight},
     CallerContext,
 };
-use aios_pranamaya::{Serial, SerialRegisters};
+#[cfg(not(target_os = "uefi"))]
+use aios_pranamaya::Serial;
+use aios_pranamaya::SerialRegisters;
 use aios_vijnanamaya::{
     console_grant::{ConsoleGrants, ConsolePolicy, RX_MAX, TX_MAX},
     ids,
@@ -31,12 +33,40 @@ pub(crate) struct Registry<P> {
     grants: ConsoleGrants,
 }
 
+#[cfg(target_os = "uefi")]
+mod remote;
+#[cfg(target_os = "uefi")]
+pub struct Console(Registry<remote::Remote>);
+#[cfg(not(target_os = "uefi"))]
 pub struct Console(Registry<Serial<Uart>>);
 
 impl Console {
+    /// Controlled byte sink for the delayed-confirmation test. It uses the
+    /// bound staging right without writing a command byte to the UART.
+    #[cfg(any(test, feature = "diagnostics"))]
+    pub(crate) fn hold_byte(
+        &self,
+        k: &mut aios_kernel::Kernel,
+        caller: CallerContext,
+        cap: aios_contracts::CapabilityHandle,
+        byte: u8,
+    ) -> Result<(aios_kernel::frames::Frame, aios_kernel::frames::Ticket), Failure> {
+        if !self.0.staging.matches(caller, cap) {
+            return Err(Failure::Denied);
+        }
+        let (frame, ticket) = k.staging_port().pin_byte(&self.0.staging, byte)?;
+        if k.transfer_out(ticket) != Ok(&[byte][..]) {
+            k.settle(ticket, None)?;
+            k.frame_release(caller, frame)?;
+            return Err(Failure::Bounds);
+        }
+        Ok((frame, ticket))
+    }
+
     pub(crate) fn start(
         policy: ConsolePolicy<'_, CallerContext, impl Copy>,
         staging: &mut Option<StagingRight>,
+        #[cfg(target_os = "uefi")] driver: aios_kernel::arch::Domain,
     ) -> Result<Self, DeviceError> {
         let ep = EndpointRef {
             id: ids::SERIAL,
@@ -45,6 +75,9 @@ impl Console {
             backend: Backend::Emulated,
         };
         let (client, cap) = policy.holder()?;
+        #[cfg(target_os = "uefi")]
+        let port = remote::Remote::attach(ep, client.entity(), cap.generation, driver)?;
+        #[cfg(not(target_os = "uefi"))]
         let port = Serial::attach(ep, client.entity(), cap.generation, Uart)?;
         Ok(Self(Registry::bind(policy, staging, port)?))
     }

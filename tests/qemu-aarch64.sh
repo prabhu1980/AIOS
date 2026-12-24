@@ -5,6 +5,15 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 source "$ROOT/tests/qemu-common.sh"
 cd "$ROOT"
 
+# serial_guest.py attaches two backends. Older virt boards expose the
+# second PL011 only in the secure world, even with two -serial options.
+version="$(qemu-system-aarch64 -version)"
+if [[ ! "$version" =~ version[[:space:]]+([0-9]+)\.([0-9]+) ]] ||
+   (( BASH_REMATCH[1] < 9 || (BASH_REMATCH[1] == 9 && BASH_REMATCH[2] < 1) )); then
+  echo "AIOS requires QEMU >= 9.1 for two non-secure PL011 UARTs on virt" >&2
+  exit 1
+fi
+
 OUT="$ROOT/tests/out"
 mkdir -p "$OUT"
 SUFFIX="$(run_suffix)"

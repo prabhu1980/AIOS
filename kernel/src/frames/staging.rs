@@ -64,6 +64,36 @@ impl Kernel {
 }
 
 impl StagingPort<'_> {
+    /// Diagnostics withhold confirmation after the transport takes one
+    /// byte. Reserve only the designated page and retain its real ticket.
+    #[cfg(any(test, feature = "diagnostics"))]
+    pub fn pin_byte(
+        self,
+        right: &StagingRight,
+        byte: u8,
+    ) -> Result<(super::Frame, super::Ticket), Failure> {
+        let k = self.0;
+        if k.gate.closed() {
+            return Err(Failure::Denied);
+        }
+        let owner = right.owner;
+        if k.pages.staging != Some(owner) || !k.check_capability(owner, right.cap, Rights::SEND) {
+            return Err(Failure::Stale);
+        }
+        if right.tx == 0 {
+            return Err(Failure::Bounds);
+        }
+        let frame = k.pages.allocate(owner, STAGING_SLOT..ORDINARY)?;
+        let result = k
+            .frame_write(owner, frame)
+            .map(|bytes| bytes[0] = byte)
+            .and_then(|()| k.pin(owner, frame, 1, Direction::ToDevice));
+        if result.is_err() {
+            k.frame_release(owner, frame)?;
+        }
+        result.map(|ticket| (frame, ticket))
+    }
+
     /// The inner result belongs to the synchronous transport. A transport
     /// failure still closes the ticket and releases the page. Only a confirmed
     /// inbound prefix can be copied into the caller's destination.
@@ -74,6 +104,9 @@ impl StagingPort<'_> {
         submit: impl FnOnce(StageBuffer<'_>) -> Result<usize, E>,
     ) -> Result<Result<usize, E>, Failure> {
         let k = self.0;
+        if k.gate.closed() {
+            return Err(Failure::Denied);
+        }
         let owner = right.owner;
         let (length, limit, direction, needed) = match &buffer {
             StageBuffer::Receive(bytes) => {
@@ -124,6 +157,28 @@ mod tests {
 
     fn unreachable_stage(_: StageBuffer<'_>) -> Result<usize, ()> {
         panic!("a refused transfer must not reach the adapter");
+    }
+
+    #[test]
+    fn delayed_confirmation_keeps_the_designated_page_until_settlement() {
+        let mut k = Kernel::new();
+        let creator = k.mint_vitality().unwrap();
+        let (client, cap) = k.admit(creator, EntityId(17)).unwrap();
+        let stage = k.delegate_staging(creator, client, cap, 1, 8).unwrap();
+        let (page, ticket) = k.staging_port().pin_byte(&stage, 42).unwrap();
+        assert_eq!(page.slot, STAGING_SLOT);
+        assert_eq!(k.transfer_out(ticket), Ok(&[42][..]));
+        assert_eq!(
+            k.staging_port().pin_byte(&stage, 43),
+            Err(Failure::Exhausted)
+        );
+        k.gate.stop();
+        assert_eq!(k.staging_port().pin_byte(&stage, 44), Err(Failure::Denied));
+        assert_eq!(k.frame_read(client, page), Err(Failure::Busy));
+        assert_eq!(k.settle(ticket, Some(1)), Ok(Settlement::Delivered(1)));
+        assert_eq!(k.settle(ticket, Some(1)), Err(Failure::Stale));
+        k.frame_release(client, page).unwrap();
+        assert_eq!((k.frames_in_use(), k.pinned()), (0, 0));
     }
 
     #[test]

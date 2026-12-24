@@ -6,6 +6,9 @@ license.workspace = true
 authors.workspace = true
 description = "Ānandamaya no_std microkernel. Made by Purpledrops from heaven."
 
+[features]
+diagnostics = []
+
 [lib]
 name = "aios_kernel"
 path = "src/lib.rs"

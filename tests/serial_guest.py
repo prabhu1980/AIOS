@@ -95,7 +95,7 @@ class Probe:
         proof = False
         exited = handoff = armed = grounded = calibrated = ready3 = processes = False
         units = 0
-        charged = False
+        charged = reserved = False
         while time.monotonic() < deadline:
             line = self.read(deadline - time.monotonic())
             check(not line.startswith(("Synchronous Exception at ", "ASSERT [")), f"firmware fault: {line}")
@@ -128,14 +128,14 @@ class Probe:
             elif line.startswith("MAP_POOL "):
                 check(counter and not pool and not contexts, "unexpected frame pool installation")
                 if self.args.diagnostics:
-                    m = re.fullmatch(r"MAP_POOL source=final ordinary=(\d+),(\d+),(\d+),(\d+) reserve=(\d+) skipped=(\d+) task_pages=30", line)
+                    m = re.fullmatch(r"MAP_POOL source=final ordinary=(\d+),(\d+),(\d+),(\d+) reserve=(\d+) skipped=(\d+) task_pages=80", line)
                     check(short and m, f"missing pool evidence: {line}")
                     *ordinary, reserve, skipped = map(int, m.groups())
                     pages = [reserve, skipped, *ordinary]
                     check(sorted(set(pages)) == pages and all(pa > 0 and pa % 4096 == 0 for pa in pages),
                           f"invalid frame selection: {line}")
                 else:
-                    check(line == "MAP_POOL source=final ordinary=4 reserve=1 task_pages=30", f"bad pool: {line}")
+                    check(line == "MAP_POOL source=final ordinary=4 reserve=1 task_pages=80", f"bad pool: {line}")
                 pool = True
             elif line.startswith("K7_REPLAY "):
                 check(self.args.diagnostics and pool and not replay and not contexts and
@@ -163,6 +163,10 @@ class Probe:
                       f"unexpected fault count or overrun: {line}")
                 processes = True
                 print(f"K3 {self.args.arch} {line}", flush=True)
+            elif line.startswith("RESERVED "):
+                check(ready3 and processes == self.args.diagnostics and not reserved and not contexts
+                      and line == "RESERVED slots=2", f"missing private control images: {line}")
+                reserved = True
             elif line.startswith("PROTECT "):
                 m = re.fullmatch(r"PROTECT slot=([01]) code=(\d+) address=(\d+) preempt=(\d+) peer=([01])", line)
                 check(m and replay and processes and self.args.diagnostics, "invalid protection evidence")
@@ -174,7 +178,7 @@ class Probe:
                 protected.add(slot)
                 print(f"K3 {self.args.arch} {line}", flush=True)
             elif line.startswith("CONTEXTS "):
-                check(grounded and pool and ready3 and processes == self.args.diagnostics and replay == self.args.diagnostics and not contexts and line == f"CONTEXTS arch={self.args.arch} slots=2", line)
+                check(grounded and pool and reserved and ready3 and processes == self.args.diagnostics and replay == self.args.diagnostics and not contexts and line == f"CONTEXTS arch={self.args.arch} slots=2", line)
                 contexts = True
             elif line.startswith("IRQ_PROOF "):
                 m = re.fullmatch(r"IRQ_PROOF captured=(\d+) late=(\d+) lost=0", line)
@@ -454,7 +458,7 @@ def main():
     command = args.qemu[1:] if args.qemu[:1] == ["--"] else args.qemu
     if not command or args.soak < 0 or (args.diagnostics and args.soak):
         parser.error("provide a QEMU command and use a nonnegative soak on normal images only")
-    command += ["-display", "none", "-serial", "stdio", "-monitor", "none", "-no-reboot"]
+    command += ["-display", "none", "-serial", "stdio", "-serial", os.environ.get("AIOS_SECOND_SERIAL", "null"), "-monitor", "none", "-no-reboot"]
     args.log.parent.mkdir(parents=True, exist_ok=True)
     lines = queue.Queue()
     with (args.log.open("wb", buffering=0) as log,

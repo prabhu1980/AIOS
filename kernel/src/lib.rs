@@ -13,6 +13,7 @@ pub mod caller;
 pub mod capability;
 pub mod core;
 pub mod frames;
+pub mod interlock;
 pub mod process;
 pub mod samples;
 pub mod serial;

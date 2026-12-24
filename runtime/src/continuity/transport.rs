@@ -84,7 +84,7 @@ pub(super) struct Port<'a> {
     target: EntityId,
     recipient: CallerContext,
     generation: u64,
-    issued: Option<Transfer>,
+    issued: Option<(Transfer, aios_kernel::interlock::Receipt)>,
 }
 
 pub(super) fn can_exchange(b: &Supervisor, k: &Kernel, id: EntityId) -> bool {
@@ -115,7 +115,7 @@ impl<'a> Port<'a> {
         }
     }
 
-    pub(super) fn into_transfer(self) -> Option<Transfer> {
+    pub(super) fn into_transfer(self) -> Option<(Transfer, aios_kernel::interlock::Receipt)> {
         self.issued
     }
 }
@@ -150,10 +150,17 @@ impl KarmendriyaPort for Port<'_> {
         if entity != CLIENT || band != BAND || self.issued.is_some() {
             return Err(EffectError::PortRejected);
         }
-        self.issued = Some(
+        // Reserve receipt storage before handoff. In this foreground the
+        // synchronous send either enqueues once or returns a definite refusal.
+        let permit = self.k.accept().ok_or(EffectError::PortRejected)?;
+        let Ok(transfer) =
             Transfer::issue(self.b, self.k, entity, self.target, IpcOp::Ping, word, seq)
-                .map_err(|_| EffectError::PortRejected)?,
-        );
+        else {
+            self.k.cancel_unissued(permit);
+            return Err(EffectError::PortRejected);
+        };
+        let receipt = self.k.issue(permit).ok_or(EffectError::PortRejected)?;
+        self.issued = Some((transfer, receipt));
         Ok(())
     }
     fn route(&mut self, _: EntityId, _: CadenceBand, _: u64, _: u64) -> Result<(), EffectError> {

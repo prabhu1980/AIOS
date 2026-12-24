@@ -6,13 +6,16 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use super::TaskExit;
 mod tasks;
-pub(super) use tasks::{prepare_tasks, process_run, reset_task, task_call, user_top};
+pub(super) use tasks::{domain_call, prepare_tasks, process_run, reset_task, task_call, user_top};
 pub use tasks::{writable_identity, TASK_PAGES};
 
 const UART_BASE: usize = 0x0900_0000;
 const UART_DR: usize = UART_BASE;
 const UART_FR: usize = UART_BASE + 0x18;
 const UART_RX_EMPTY: u32 = 1 << 4;
+const UART1: usize = 0x0904_0000;
+const UART1_FR: usize = UART1 + 0x18;
+const UART_TX_FULL: u32 = 1 << 5;
 
 const GICD_BASE: usize = 0x0800_0000;
 const GICD_CTLR: usize = GICD_BASE;
@@ -29,6 +32,7 @@ const GICC_EOIR: usize = GICC_BASE + 0x010;
 const PPI_VTIMER: u32 = 27;
 
 static SERIAL_READY: AtomicBool = AtomicBool::new(false);
+static CONTROL_READY: AtomicBool = AtomicBool::new(false);
 static TIMER_RELOAD: AtomicU64 = AtomicU64::new(625_000);
 
 global_asm!(
@@ -254,6 +258,51 @@ pub fn wake_armed() -> bool {
         asm!("mrs {}, daif", out(reg) daif, options(nomem, nostack, preserves_flags));
     }
     daif & (1 << 7) == 0
+}
+
+/// Requires QEMU virt >= 9.1, secure=off and an explicit second -serial.
+/// The ID check identifies a mapped device. It cannot probe absent MMIO.
+pub(super) fn control_init() -> bool {
+    if CONTROL_READY.load(Ordering::Relaxed) {
+        return true;
+    }
+    // SAFETY: this machine profile maps the second PL011 at UART1. Only the
+    // foreground touches it. Leave UART interrupts masked and poll the FIFO.
+    unsafe {
+        if read32(UART1 + 0xfe0) != 0x11 || read32(UART1 + 0xfe4) != 0x10 {
+            return false;
+        }
+        write32(UART1 + 0x30, 0); // disable while configuring
+        write32(UART1 + 0x38, 0); // IMSC
+        write32(UART1 + 0x44, 0x7ff); // ICR
+        write32(UART1 + 0x24, 13); // IBRD, 24 MHz reference, 115200 baud
+        write32(UART1 + 0x28, 1); // FBRD
+        write32(UART1 + 0x2c, 0x70); // 8N1, FIFOs enabled
+        write32(UART1 + 0x30, 0x301); // RXE, TXE, UARTEN
+    }
+    CONTROL_READY.store(true, Ordering::Relaxed);
+    true
+}
+
+pub(super) fn control_read() -> Option<u8> {
+    // SAFETY: read the reserved UART1 data register only when RXFE is clear.
+    unsafe {
+        if !CONTROL_READY.load(Ordering::Relaxed) || read32(UART1_FR) & UART_RX_EMPTY != 0 {
+            return None;
+        }
+        Some(read32(UART1) as u8)
+    }
+}
+
+pub(super) fn control_write(byte: u8) -> bool {
+    // SAFETY: write to the reserved UART1 only when there is FIFO space.
+    unsafe {
+        if !CONTROL_READY.load(Ordering::Relaxed) || read32(UART1_FR) & UART_TX_FULL != 0 {
+            return false;
+        }
+        write32(UART1, byte as u32);
+    }
+    true
 }
 
 fn serial_init() {

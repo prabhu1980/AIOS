@@ -7,7 +7,7 @@ authors.workspace = true
 description = "Retained AIOS supervisor, coordinating mind and diagnostic fixtures"
 
 [features]
-diagnostics = ["aios-vijnanamaya/simulation"]
+diagnostics = ["aios-vijnanamaya/simulation", "aios-kernel/diagnostics"]
 
 [lib]
 name = "aios_runtime"
@@ -21,4 +21,5 @@ aios-vijnanamaya = { path = "../vijnanamaya" }
 aios-manomaya = { path = "../manomaya" }
 
 [dev-dependencies]
+aios-kernel = { path = "../kernel", features = ["diagnostics"] }
 aios-vijnanamaya = { path = "../vijnanamaya", features = ["simulation"] }

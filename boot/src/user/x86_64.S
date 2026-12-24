@@ -168,3 +168,75 @@ aios_resume_image:
     .org aios_resume_image + 4096, 0xcc
 .text
 .endif
+// Separate private operator and recovery images. Decode a fixed eight-digit
+// epoch incrementally. An exclamation mark interrupts even a partial frame.
+.section .rdata,"dr"
+.balign 16
+.global aios_control_images
+aios_control_images:
+    cmp al, 33
+    je .Lreserved_command
+    cmp al, 63
+    je .Lreserved_command
+    cmp byte ptr [rsp-16], 0
+    jne .Lreserved_digit
+    cmp al, 82
+    je .Lreserved_verb
+    cmp al, 75
+    je .Lreserved_verb
+    cmp al, 43
+    jne .Lreserved_bad
+.Lreserved_verb:
+    mov [rsp-16], al
+    mov byte ptr [rsp-15], 8
+    mov dword ptr [rsp-12], 0
+    jmp .Lreserved_wait_digit
+.Lreserved_digit:
+    sub eax, 48
+    cmp eax, 9
+    jbe .Lreserved_accumulate
+    sub eax, 17
+    cmp eax, 5
+    ja .Lreserved_bad
+    add eax, 10
+.Lreserved_accumulate:
+    shl dword ptr [rsp-12], 4
+    or [rsp-12], eax
+    dec byte ptr [rsp-15]
+    jnz .Lreserved_wait_digit
+    mov eax, [rsp-12]
+    shl rax, 8
+    mov al, [rsp-16]
+    jmp .Lreserved_command
+.Lreserved_bad:
+    mov eax, 88
+.Lreserved_command:
+    mov qword ptr [rsp-16], 0
+    int 0x80
+.Lreserved_wait_digit:
+    xor eax, eax
+    int 0x80
+    .space 256 - (. - aios_control_images), 0xcc
+
+.Lreserved_fixed_recovery:
+    cmp al, 82
+    je .Lreserved_recover
+    cmp al, 75
+    je .Lreserved_settle
+    cmp eax, 299             // '+' and ready only
+    je .Lreserved_allow
+    jmp .Lreserved_deny
+.Lreserved_recover:
+    test eax, 256
+    jz .Lreserved_allow
+    jmp .Lreserved_deny
+.Lreserved_settle:
+    test eax, 512
+    jnz .Lreserved_allow
+.Lreserved_deny:
+    xor eax, eax
+.Lreserved_allow:
+    and eax, 255
+    int 0x80
+    .space 256 - (. - .Lreserved_fixed_recovery), 0xcc
+.text

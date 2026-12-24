@@ -52,7 +52,7 @@ for crate in "${pure_crates[@]}"; do
   pure_sources+=("$crate/src")
 done
 
-for module in core.rs capability.rs streams.rs caller.rs serial.rs time.rs vitality.rs vital_api.rs watchdog.rs samples.rs frames.rs frames/staging.rs arch/dispatch.rs process.rs; do
+for module in core.rs capability.rs streams.rs caller.rs serial.rs time.rs vitality.rs vital_api.rs watchdog.rs samples.rs frames.rs frames/staging.rs arch/dispatch.rs arch/dispatch/calls.rs interlock.rs process.rs; do
   if ! grep -q 'forbid(unsafe_code)' "kernel/src/$module"; then
     echo "kernel/src/$module must forbid unsafe" >&2
     exit 1

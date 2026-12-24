@@ -6,10 +6,11 @@ use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 mod tasks;
-pub(super) use tasks::{prepare_tasks, process_run, reset_task, task_call, user_top};
+pub(super) use tasks::{domain_call, prepare_tasks, process_run, reset_task, task_call, user_top};
 pub use tasks::{writable_identity, TASK_PAGES};
 
 const COM1: u16 = 0x3F8;
+const COM2: u16 = 0x2F8;
 const PIC1_CMD: u16 = 0x20;
 const PIC1_DATA: u16 = 0x21;
 const PIC2_CMD: u16 = 0xA0;
@@ -24,6 +25,7 @@ const IDT_ATTR_INT_GATE: u8 = 0x8E;
 const IRQ_TIMER_VEC: usize = 0x20;
 
 static SERIAL_READY: AtomicBool = AtomicBool::new(false);
+static CONTROL_READY: AtomicBool = AtomicBool::new(false);
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -232,6 +234,54 @@ pub fn wake_armed() -> bool {
         );
     }
     rflags & (1 << 9) != 0
+}
+
+/// Reserve Q35 COM2 once, without a loopback byte or an IRQ3 handler.
+pub(super) fn control_init() -> bool {
+    if CONTROL_READY.load(Ordering::Relaxed) {
+        return true;
+    }
+    // SAFETY: the foreground owns COM2. An absent ISA port cannot echo both
+    // scratch patterns. DLAB is clear before touching IER and on return.
+    unsafe {
+        for pattern in [0x55, 0xaa] {
+            outb(COM2 + 7, pattern);
+            if inb(COM2 + 7) != pattern {
+                return false;
+            }
+        }
+        outb(COM2 + 3, 0x03);
+        outb(COM2 + 1, 0);
+        outb(COM2 + 3, 0x83);
+        outb(COM2, 1); // divisor 1, 115200 baud
+        outb(COM2 + 1, 0);
+        outb(COM2 + 3, 0x03); // 8N1
+        outb(COM2 + 2, 0x07); // enable FIFO, clear both queues
+        outb(COM2 + 4, 0x03); // DTR and RTS, IRQ output off
+    }
+    CONTROL_READY.store(true, Ordering::Relaxed);
+    true
+}
+
+pub(super) fn control_read() -> Option<u8> {
+    // SAFETY: only the foreground consumes initialized COM2, once per poll.
+    unsafe {
+        if !CONTROL_READY.load(Ordering::Relaxed) || inb(COM2 + 5) & 1 == 0 {
+            return None;
+        }
+        Some(inb(COM2))
+    }
+}
+
+pub(super) fn control_write(byte: u8) -> bool {
+    // SAFETY: COM2 is reserved above. Return immediately if THR is busy.
+    unsafe {
+        if !CONTROL_READY.load(Ordering::Relaxed) || inb(COM2 + 5) & 0x20 == 0 {
+            return false;
+        }
+        outb(COM2, byte);
+    }
+    true
 }
 
 fn serial_init() {

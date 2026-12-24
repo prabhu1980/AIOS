@@ -14,6 +14,7 @@ ARCH = "kernel/src/arch/"
 ASSEMBLY = {ARCH + "x86_64/entry.S", ARCH + "aarch64/transition.S",
             "boot/src/user/x86_64.S", "boot/src/user/aarch64.S"}
 RAW_RUST = {
+    "boot/src/user/domain.rs",
     "boot/src/main.rs", "kernel/src/stillness.rs", ARCH + "mod.rs",
     ARCH + "x86_64.rs", ARCH + "x86_64/tasks.rs",
     ARCH + "aarch64.rs", ARCH + "aarch64/tasks.rs",
@@ -64,7 +65,10 @@ def load_sources(root):
     for member in PACKAGES:
         crate = root / member
         require(not crate.is_symlink(), f"linked package {member}")
-        require(not (crate / "build.rs").exists(), f"unreviewed build script in {member}")
+        if member == "boot":
+            add(crate / "build.rs")
+        else:
+            require(not (crate / "build.rs").exists(), f"unreviewed build script in {member}")
         add(crate / "Cargo.toml")
         stack = [crate / "src"]
         while stack:
@@ -81,6 +85,12 @@ def load_sources(root):
 
 
 def index(files):
+    require("boot/build.rs" in files, "missing reviewed build script")
+    require("#![forbid(unsafe_code)]" in files["boot/build.rs"].splitlines(),
+            "missing unsafe ban in boot/build.rs")
+    for name in files:
+        require(Path(name).name != "build.rs" or name == "boot/build.rs",
+                f"unreviewed build script {name}")
     for name in ASSEMBLY | RAW_RUST:
         require(name in files, f"missing reviewed machine interface {name}")
     for member in PACKAGES:
@@ -167,6 +177,11 @@ def self_test(files, expected):
     reject(name, files[name].replace("#![forbid(unsafe_code)]", ""), "missing unsafe ban")
     name = "kernel/src/watchdog.rs"
     reject(name, files[name].replace("= 330;", "= 331;", 1), "changed sha256")
+    reject("boot/build.rs", None, "missing reviewed build script")
+    reject("build.rs", "fn main() {}", "unreviewed build script")
+    reject("kernel/build.rs", "fn main() {}", "unreviewed build script")
+    reject("boot/build.rs", files["boot/build.rs"] + "\n", "changed sha256")
+    reject("boot/src/user/domain.rs", None, "missing reviewed machine interface")
 
 
 def main():
@@ -198,7 +213,7 @@ def main():
     print(f"privileged inventory PASS files={len(files)} raw_rust={len(RAW_RUST)} "
           f"assembly_files={len(ASSEMBLY)} indexed_lines_by_category={json.dumps(totals, sort_keys=True)}")
     if args.self_test:
-        print("inventory rejection fixtures PASS (8)")
+        print("inventory rejection fixtures PASS (13)")
 
 
 if __name__ == "__main__":

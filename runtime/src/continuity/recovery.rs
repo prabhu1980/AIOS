@@ -47,15 +47,21 @@ impl Service {
     }
 
     pub(super) fn recover(&mut self, k: &mut Kernel, out: &mut impl Write) -> Result<(), Error> {
-        if self.dispatch[1].fault().is_some() || !can_exchange(&self.b, k, PEER) {
-            // The old Q identity was already retired. Without an independent
-            // witness we cannot certify a replacement.
-            self.health = Health::Contained;
-            writeln!(out, "CONTAINED gen={} tick={}", self.generation, self.tick)?;
-            return Ok(());
-        }
-        if self.b.credits(PEER) == 0 {
-            return Ok(());
+        use aios_vijnanamaya::domain as msg;
+        let witness = self.dispatch[1].fault().is_none() && can_exchange(&self.b, k, PEER);
+        match self.policy.ask(msg::recovery(
+            self.policy.generation(),
+            witness,
+            self.b.credits(PEER),
+        ))? {
+            msg::CONTAIN => {
+                self.health = Health::Contained;
+                writeln!(out, "CONTAINED gen={} tick={}", self.generation, self.tick)?;
+                return Ok(());
+            }
+            msg::DEFER => return Ok(()),
+            msg::PROBE if witness => (),
+            _ => return Err(self.policy.refuse()),
         }
         match self
             .b

@@ -8,10 +8,18 @@ pub(super) enum Command {
     Resume,
     Status,
     Reject,
+    #[cfg(target_os = "uefi")]
+    Paused,
     #[cfg(any(test, feature = "diagnostics"))]
     Stall(bool),
 }
 
+#[cfg(target_os = "uefi")]
+mod remote;
+#[cfg(target_os = "uefi")]
+pub(super) use remote::Console;
+
+#[cfg(not(target_os = "uefi"))]
 #[derive(Default)]
 pub(super) struct Console {
     data: [u8; 9],
@@ -22,6 +30,7 @@ pub(super) struct Console {
     generation: u32,
 }
 
+#[cfg(not(target_os = "uefi"))]
 impl Console {
     pub(super) fn push(&mut self, byte: u8, now: u64, generation: u32) -> Option<Command> {
         if byte == b'!' {

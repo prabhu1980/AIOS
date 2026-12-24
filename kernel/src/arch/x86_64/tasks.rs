@@ -1,4 +1,4 @@
-//! Three independently resumable CPL3 slots for the single-CPU q35 handoff.
+//! Eight independently resettable CPL3 slots for the single-CPU q35 handoff.
 //! The page pool lives inside the loaded EFI image. Its low identity alias
 //! is kernel-only, as is the existing q35 identity mapping it shares.
 //! Each private CR3 maps one RX page, one RW/NX user stack page and a
@@ -69,6 +69,7 @@ const FRESH: u64 = 0;
 const EXITED: u64 = 1;
 const PREEMPTED: u64 = 2;
 const BLOCKED: u64 = 3;
+const DOMAIN_IDLE: u64 = 4;
 const CONSUMED: u64 = u64::MAX;
 
 impl Call {
@@ -112,11 +113,13 @@ impl Call {
     }
 }
 
-const SLOTS: usize = 3;
+const SLOTS: usize = 8;
+const WORKERS: usize = 2;
 const PAGE: usize = 4096;
 const USER_BASE: u64 = 1 << 39;
 const CODE: u64 = USER_BASE + PAGE as u64;
-const IRQ_PAGE: usize = 10;
+// Leave a guard above the last user stack and below the IRQ stack.
+const IRQ_PAGE: usize = stack_page(SLOTS - 1) + 2;
 const IRQ_PAGES: usize = 4;
 const IRQ_TOP: u64 = USER_BASE + ((IRQ_PAGE + IRQ_PAGES) * PAGE) as u64;
 const PRESENT: u64 = 1;
@@ -146,6 +149,11 @@ struct Pool {
 }
 
 pub const TASK_PAGES: usize = core::mem::size_of::<[Pool; SLOTS]>() / PAGE;
+
+const _: () = {
+    assert!(TASK_PAGES == 10 * SLOTS);
+    assert!(stack_page(0) > 2 && IRQ_PAGE + IRQ_PAGES < 512);
+};
 
 impl Pool {
     const ZERO: Self = Self {
@@ -247,7 +255,6 @@ fn prepare_pool(slot: usize, image: Image) -> bool {
         let identity = ptr::read_volatile((root & FRAME_MASK) as *const u64);
         let p = &mut (*STORAGE.pools.get())[slot];
         let frame = &mut (*STORAGE.frames.get())[slot];
-        *frame = Call::EMPTY;
         let size = core::mem::size_of_val(image);
         if size == 0
             || size > PAGE
@@ -258,6 +265,7 @@ fn prepare_pool(slot: usize, image: Image) -> bool {
             return false;
         }
         ptr::write_bytes(p, 0, 1);
+        *frame = Call::EMPTY;
         frame.extent = size as u64;
         frame.root = p.root.as_ptr() as u64;
         p.code[..size].copy_from_slice(image.as_flattened());
@@ -348,7 +356,7 @@ fn install_descriptors(cr4: u64) {
     }
 }
 
-/// Reserve all three spaces. The third stays dormant until an explicit reset.
+/// Reserve all private spaces. Only the two legacy images start installed.
 pub(in crate::arch) fn prepare_tasks(images: [Image; 2], image_page: impl Fn(u64) -> bool) -> bool {
     if !wake_armed() || crate::watchdog::irq_ticks() == 0 || BUSY.swap(true, Ordering::Acquire) {
         return false;
@@ -377,12 +385,11 @@ pub(in crate::arch) fn prepare_tasks(images: [Image; 2], image_page: impl Fn(u64
         let contexts = (first..end)
             .step_by(PAGE)
             .all(|pa| image_page(pa) && writable_identity(pa));
-        let contents = [images[0], images[1], images[0]];
         if supported
             && cr4 & (1 << 12) == 0
             && reserved
             && contexts
-            && contents
+            && images
                 .into_iter()
                 .enumerate()
                 .all(|(i, img)| prepare_pool(i, img))
@@ -412,7 +419,23 @@ pub(in crate::arch) fn reset_task(slot: usize, image: Image) -> bool {
 
 /// Legacy operations are one-shot even if their slice expires.
 pub(in crate::arch) fn task_call(slot: usize, offset: u64, input: u64) -> TaskExit {
-    match run(slot, Some((offset, input)), SLICE_TICKS, false) {
+    if slot >= WORKERS {
+        return TaskExit::Unavailable;
+    }
+    one_shot(slot, offset, input, SLICE_TICKS)
+}
+
+/// The caller selects an installed private image and an entry. Each
+/// invocation receives fresh registers. Only its stack persists until reset.
+pub(in crate::arch) fn domain_call(slot: usize, offset: u64, input: u64, slice: u8) -> TaskExit {
+    if !(WORKERS..SLOTS).contains(&slot) {
+        return TaskExit::Unavailable;
+    }
+    one_shot(slot, offset, input, slice)
+}
+
+fn one_shot(slot: usize, offset: u64, input: u64, slice: u8) -> TaskExit {
+    match run(slot, Some((offset, input)), slice, false) {
         ProcessStop::Exited(n) => TaskExit::Returned(n),
         ProcessStop::Preempted => TaskExit::Preempted,
         ProcessStop::Fault { code, address } => TaskExit::Fault { code, address },
@@ -457,15 +480,19 @@ fn dispatch(
         return ProcessStop::Unavailable;
     }
     let pending = matches!(frame.exit, PREEMPTED | BLOCKED);
+    let domain = !resumable && slot >= WORKERS;
     if let Some((offset, input)) = start {
         if pending
             || (resumable && frame.exit != FRESH)
+            || (domain && !matches!(frame.exit, FRESH | DOMAIN_IDLE))
             || offset >= frame.extent
             || offset % 16 != 0
         {
             return ProcessStop::Unavailable;
         }
-        p.stack.fill(0);
+        if !domain {
+            p.stack.fill(0);
+        }
         *frame = Call {
             root,
             extent: frame.extent,
@@ -503,7 +530,9 @@ fn dispatch(
         },
         _ => ProcessStop::Unavailable,
     };
-    if !resumable || !matches!(frame.exit, PREEMPTED | BLOCKED) {
+    if domain && frame.exit == EXITED {
+        frame.exit = DOMAIN_IDLE;
+    } else if !resumable || !matches!(frame.exit, PREEMPTED | BLOCKED) {
         frame.exit = CONSUMED;
     }
     result

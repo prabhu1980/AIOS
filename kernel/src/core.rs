@@ -24,6 +24,7 @@ const BAND_COUNT: usize = 4;
 
 /// Ānandamaya kernel state.
 pub struct Kernel {
+    pub(crate) gate: crate::interlock::Gate,
     pub(crate) pages: crate::frames::Pool,
     caps: CapabilityTable,
     streams: StreamPool,
@@ -40,6 +41,7 @@ impl Kernel {
     /// Fresh kernel.
     pub const fn new() -> Self {
         Self {
+            gate: crate::interlock::Gate::new(),
             caps: CapabilityTable::new(),
             pages: crate::frames::Pool::new(),
             streams: StreamPool::new(),
@@ -227,6 +229,9 @@ impl Kernel {
         caller: CallerContext,
         message: IpcMessage,
     ) -> Result<u64, RingError> {
+        if self.gate.closed() {
+            return Err(RingError::Denied);
+        }
         let holder = self.authorize(caller)?;
         if holder != message.from {
             return Err(RingError::Denied);

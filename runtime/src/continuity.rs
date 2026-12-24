@@ -4,12 +4,19 @@
 
 use crate::workloads::{TaskOp, Workers};
 use aios_contracts::{
-    BootSlot, CadenceBand, EffectorKind, EntityId, EpistemicSource, IpcOp, SensoryChannel,
-    SensoryEvent, SignalKind, SlotHealth,
+    BootSlot, CadenceBand, EffectorKind, EntityId, EpistemicSource, IpcOp, SignalKind, SlotHealth,
 };
+#[cfg(not(target_os = "uefi"))]
+use aios_contracts::{SensoryChannel, SensoryEvent};
 use aios_kernel::{CallerContext, Kernel, VitalityAuthority};
 use aios_manomaya::EffectScope;
-use aios_manomaya::{EffectError, EffectOutcome, IntentProposal, ManasEngine, SamkalpaOutcome};
+use aios_manomaya::IntentProposal;
+#[cfg(not(target_os = "uefi"))]
+use aios_manomaya::{EffectError, EffectOutcome, ManasEngine, SamkalpaOutcome};
+#[cfg(target_os = "uefi")]
+mod mind;
+#[cfg(target_os = "uefi")]
+mod protected;
 use aios_vijnanamaya::execution::Dispatch;
 use aios_vijnanamaya::{
     kala::SampledTick,
@@ -53,6 +60,10 @@ impl From<core::fmt::Error> for Error {
 }
 
 mod framing;
+mod policy;
+#[cfg(any(test, feature = "diagnostics"))]
+mod pressure;
+use aios_vijnanamaya::domain as msg;
 mod recovery;
 mod report;
 use framing::{Command, Console};
@@ -76,6 +87,9 @@ mod transport;
 use transport::{Port, Transfer};
 
 struct Pending {
+    #[cfg(target_os = "uefi")]
+    key: mind::Key,
+    receipt: aios_kernel::interlock::Receipt,
     seq: u64,
     decision: u64,
     generation: u32,
@@ -93,11 +107,25 @@ mod worker;
 use worker::{invoke, TaskFailure};
 
 pub struct Service {
+    #[cfg(any(test, feature = "diagnostics"))]
+    allocation: aios_kernel::frames::Allocation,
+    #[cfg(any(test, feature = "diagnostics"))]
+    pressure: Option<pressure::Pressure>,
+    #[cfg(any(test, feature = "diagnostics"))]
+    pressure_active: bool,
     workers: Workers,
+    policy: policy::Policy,
     b: Supervisor,
     staging: Option<aios_kernel::frames::StagingRight>,
+    #[cfg(not(target_os = "uefi"))]
     mind: ManasEngine,
+    #[cfg(target_os = "uefi")]
+    mind: mind::Mind,
+    #[cfg(all(target_os = "uefi", feature = "diagnostics"))]
+    old: Option<mind::Key>,
     console: Console,
+    #[cfg(target_os = "uefi")]
+    clear_pending: bool,
     worker: DiscernedEntity,
     dispatch: [Dispatch; 2],
     fallback: DiscernedEntity,
@@ -120,11 +148,30 @@ pub struct Service {
 }
 
 impl Service {
-    pub fn start(k: &mut Kernel) -> Result<Self, Error> {
-        use aios_vijnanamaya::console_grant::{RX_MAX, TX_MAX};
+    pub fn prepare(k: &mut Kernel) -> Result<VitalityAuthority, Error> {
         let creator = k.mint_vitality().ok_or(Error::Admission)?;
         #[cfg(all(feature = "diagnostics", target_os = "uefi"))]
         crate::qualification::retirement(k, creator).map_err(|_| Error::Evidence)?;
+        Ok(creator)
+    }
+    #[cfg(not(target_os = "uefi"))]
+    pub fn start(k: &mut Kernel) -> Result<Self, Error> {
+        let seed = Self::prepare(k)?;
+        Self::activate(k, seed, Workers::default())
+    }
+    pub fn activate(
+        k: &mut Kernel,
+        creator: VitalityAuthority,
+        workers: Workers,
+        #[cfg(target_os = "uefi")] slot: aios_kernel::arch::Domain,
+        #[cfg(target_os = "uefi")] mental: aios_kernel::arch::Domain,
+        #[cfg(target_os = "uefi")] rt: aios_kernel::arch::Domain,
+    ) -> Result<Self, Error> {
+        use aios_vijnanamaya::console_grant::{RX_MAX, TX_MAX};
+        let policy = policy::Policy::new(
+            #[cfg(target_os = "uefi")]
+            slot,
+        )?;
         let mut b = Supervisor::new(creator.lifecycle_only());
         for id in [CLIENT, WORKER, PEER] {
             b.admit(k, id, 64).map_err(|_| Error::Admission)?;
@@ -135,10 +182,29 @@ impl Service {
             .delegate_staging(creator, client, cap, RX_MAX, TX_MAX)
             .map_err(|_| Error::Device)?;
         Ok(Self {
-            workers: Workers::default(),
+            #[cfg(any(test, feature = "diagnostics"))]
+            allocation: k
+                .delegate_allocation(creator, client, 3)
+                .map_err(|_| Error::Admission)?,
+            #[cfg(any(test, feature = "diagnostics"))]
+            pressure: None,
+            #[cfg(any(test, feature = "diagnostics"))]
+            pressure_active: false,
+            workers,
+            policy,
             b,
             staging: Some(staging),
+            #[cfg(not(target_os = "uefi"))]
             mind: ManasEngine::new(),
+            #[cfg(target_os = "uefi")]
+            mind: mind::Mind::new(mental)?,
+            #[cfg(all(target_os = "uefi", feature = "diagnostics"))]
+            old: None,
+            #[cfg(target_os = "uefi")]
+            console: Console::new(rt)?,
+            #[cfg(target_os = "uefi")]
+            clear_pending: false,
+            #[cfg(not(target_os = "uefi"))]
             console: Console::default(),
             worker: DiscernedEntity::new(WORKER),
             dispatch: [Dispatch::new(WORKER), Dispatch::new(PEER)],
@@ -162,12 +228,6 @@ impl Service {
         })
     }
 
-    #[cfg(target_os = "uefi")]
-    pub fn install_workers(&mut self, bank: aios_kernel::arch::DispatchBank) -> &mut Workers {
-        self.workers = Workers::installed(bank);
-        &mut self.workers
-    }
-
     fn generation(&self, worker: EntityId) -> u32 {
         if worker == WORKER {
             self.generation
@@ -176,6 +236,7 @@ impl Service {
         }
     }
 
+    #[cfg(not(target_os = "uefi"))]
     fn issue(&mut self, k: &mut Kernel, target: EntityId, n: u32) -> Result<Pending, Error> {
         let (caller, _) = self.b.caller(target).ok_or(Error::Admission)?;
         // A declined attempt must never reuse evidence or count as accepted work.
@@ -262,10 +323,11 @@ impl Service {
         if action != EffectOutcome::Spoken {
             return Err(Error::Transport);
         }
-        let request = issued.ok_or(Error::Transport)?;
+        let (request, receipt) = issued.ok_or(Error::Transport)?;
         self.seq = seq;
         self.decisions = decision;
         Ok(Pending {
+            receipt,
             seq,
             caller,
             issued_at: self.tick,
@@ -323,7 +385,12 @@ impl Service {
         let (s, reply_trace) = match outcome {
             Ok(s) => s,
             Err(reason) => {
+                if !k.finish(p.receipt, false) {
+                    return Err(Error::Correlation);
+                }
                 self.failed += 1;
+                #[cfg(target_os = "uefi")]
+                self.remember(p.key, false);
                 writeln!(
                     out,
                     "FAILED lane={} input={} seq={} decision={} gen={} sent={} tick={} reason={}",
@@ -346,7 +413,12 @@ impl Service {
         {
             return Err(Error::Correlation);
         }
+        if !k.finish(p.receipt, true) {
+            return Err(Error::Correlation);
+        }
         self.completed += 1;
+        #[cfg(target_os = "uefi")]
+        self.remember(p.key, true);
         self.observed |= if target == WORKER { 1 } else { 2 };
         if self.observed == 3 {
             // Independent evidence of both services before any diagnostic fault.
@@ -376,15 +448,11 @@ impl Service {
         lane: u8,
         n: u32,
     ) -> Result<(), Error> {
-        if self.paused {
-            writeln!(out, "PAUSED")?;
-            return Ok(());
-        }
         // Only the diagnostic profile can select a fault after *both*
         // ordinary IPC admissions. The original client sequence is retained.
         #[cfg(any(test, feature = "diagnostics"))]
         let (lane, ops) = match lane {
-            b'F' | b'X' | b'T' if self.observed != 7 => {
+            b'F' | b'X' | b'T' if !self.paused && self.observed != 7 => {
                 writeln!(out, "REJECTED")?;
                 return Ok(());
             }
@@ -395,24 +463,24 @@ impl Service {
         };
         #[cfg(not(any(test, feature = "diagnostics")))]
         let ops = [TaskOp::Run; 2];
-        if (lane != b'P' && self.health != Health::Ready)
-            || (lane != b'Q' && self.dispatch[1].fault().is_some())
-        {
-            writeln!(out, "UNAVAILABLE")?;
-            return Ok(());
-        }
-        let count = if lane == b'B' { 2 } else { 1 };
-        if (lane != b'P' && !self.dispatch[0].permits(&self.b, self.generation))
-            || (lane != b'Q' && !self.dispatch[1].permits(&self.b, 1))
-            || self.mind.focus().normal_count() != 0
-            || self.mind.focus().has_override()
-            || self.b.credits(CLIENT) < count
-            || (lane != b'P' && self.b.credits(WORKER) == 0)
-            || (lane != b'Q' && self.b.credits(PEER) == 0)
-        {
-            writeln!(out, "DEFERRED")?;
-            return Ok(());
-        }
+        let lane = match self.select(lane)? {
+            msg::PAUSED => {
+                writeln!(out, "PAUSED")?;
+                return Ok(());
+            }
+            msg::UNAVAILABLE => {
+                writeln!(out, "UNAVAILABLE")?;
+                return Ok(());
+            }
+            msg::DEFER => {
+                writeln!(out, "DEFERRED")?;
+                return Ok(());
+            }
+            choice @ (msg::Q | msg::P | msg::B) if !self.paused && choice == u64::from(lane) => {
+                choice as u8
+            }
+            _ => return Err(self.policy.refuse()),
+        };
         let first = match self.issue(k, if lane == b'P' { PEER } else { WORKER }, n) {
             Ok(first) => first,
             Err(e) => return Self::refusal(out, e),
@@ -444,9 +512,17 @@ impl Service {
         Ok(())
     }
 
-    pub fn bind_console(&mut self) -> Result<crate::device_registry::Console, Error> {
-        crate::device_registry::Console::start(self.b.console_policy(CLIENT), &mut self.staging)
-            .map_err(|_| Error::Device)
+    pub fn bind_console(
+        &mut self,
+        #[cfg(target_os = "uefi")] driver: aios_kernel::arch::Domain,
+    ) -> Result<crate::device_registry::Console, Error> {
+        crate::device_registry::Console::start(
+            self.b.console_policy(CLIENT),
+            &mut self.staging,
+            #[cfg(target_os = "uefi")]
+            driver,
+        )
+        .map_err(|_| Error::Device)
     }
 
     /// A single bounded grant in each direction. The transport has no
@@ -461,6 +537,11 @@ impl Service {
         if now <= self.tick {
             return Err(Error::Time);
         }
+        #[cfg(target_os = "uefi")]
+        if self.clear_pending {
+            self.console.clear()?;
+            self.clear_pending = false;
+        }
         let mut input = [0; aios_vijnanamaya::console_grant::RX_MAX];
         let len = port
             .read(
@@ -470,9 +551,47 @@ impl Service {
                 &mut input,
             )
             .map_err(|_| Error::Device)?;
+        #[cfg(target_os = "uefi")]
+        let _raw = self.console.stage(&input[..len])?;
+        #[cfg(all(target_os = "uefi", feature = "diagnostics"))]
+        if let Some(raw @ b'j'..=b'v') = _raw {
+            self.withheld(now)?;
+            match raw {
+                b'j'..=b'l' => self.interrupt_policy(raw)?,
+                b'm'..=b't' => self.interrupt_mind(k, raw)?,
+                b'u' if self.console.interrupt(b'j') => {
+                    aios_kernel::serial::writeln("DOMAIN runtime offline")
+                }
+                b'v' if port.interrupt(b'j') => {
+                    aios_kernel::serial::writeln("DOMAIN driver offline")
+                }
+                _ => return Err(Error::Evidence),
+            }
+            return Ok(now);
+        }
+        #[cfg(all(target_os = "uefi", feature = "diagnostics"))]
+        if _raw == Some(b'~') {
+            self.withheld(now)?;
+            if self.select(b'B')? != msg::B
+                || !self.begin_pressure(k, port)
+                || !self.pressure_step()
+            {
+                return Err(Error::Evidence);
+            }
+            self.policy.suspend();
+            self.mind.slot.suspend();
+            self.pressure_active = true;
+            aios_kernel::serial::writeln("PRESSURE");
+            return Ok(now);
+        }
+        #[cfg(not(target_os = "uefi"))]
         let mut data = input[..len].iter().copied();
         let mut out = crate::device_registry::ResponseBuffer::new();
+        #[cfg(target_os = "uefi")]
+        self.pulse(k, now, &mut out)?;
+        #[cfg(not(target_os = "uefi"))]
         self.pulse(k, now, || data.next(), &mut out)?;
+        #[cfg(not(target_os = "uefi"))]
         if data.next().is_some() {
             return Err(Error::Transport);
         }
@@ -499,17 +618,28 @@ impl Service {
 
     fn control(&mut self, k: &mut Kernel, out: &mut impl Write, cmd: Command) -> Result<(), Error> {
         match cmd {
+            #[cfg(target_os = "uefi")]
+            Command::Paused => writeln!(out, "PAUSED")?,
             Command::Stop => {
-                self.paused = true;
+                #[cfg(not(target_os = "uefi"))]
+                {
+                    self.paused = true;
+                }
                 writeln!(out, "STOPPED")?;
             }
             Command::Resume => {
-                self.paused = false;
+                #[cfg(not(target_os = "uefi"))]
+                {
+                    self.paused = false;
+                }
                 writeln!(out, "RESUMED")?;
             }
             Command::Status => self.status(k, out)?,
             Command::Cancel => {
+                #[cfg(not(target_os = "uefi"))]
                 let cancelled = self.mind.cancel_pending(CLIENT);
+                #[cfg(target_os = "uefi")]
+                let cancelled = self.mind.cancel_pending()?;
                 writeln!(
                     out,
                     "CANCELLED pending={} issued={}",
@@ -537,15 +667,7 @@ impl Service {
         Ok(())
     }
 
-    /// One sampled IRQ wake. A complete frame uses at most two sends and two replies.
-    /// The caller only refreshes the watchdog after a successful foreground pulse.
-    pub fn pulse(
-        &mut self,
-        k: &mut Kernel,
-        now: u64,
-        mut read: impl FnMut() -> Option<u8>,
-        out: &mut impl Write,
-    ) -> Result<(), Error> {
+    fn advance_sample(&mut self, now: u64) -> Result<(), Error> {
         if now <= self.tick {
             return Err(Error::Time);
         }
@@ -564,11 +686,67 @@ impl Service {
         }
         self.tick = now;
         self.wakes += 1;
+        Ok(())
+    }
+
+    /// Drain clock samples without executing ordinary scheduling or device grants.
+    pub fn withheld(&mut self, now: u64) -> Result<(), Error> {
+        #[cfg(not(target_os = "uefi"))]
+        {
+            self.console = Console::default();
+        }
+        #[cfg(target_os = "uefi")]
+        {
+            self.clear_pending = true;
+        }
+        self.advance_sample(now)
+    }
+
+    #[cfg(all(feature = "diagnostics", target_os = "uefi"))]
+    pub fn clear_pressure(&mut self) {
+        self.pressure_active = false;
+    }
+
+    pub fn under_pressure(&self) -> bool {
+        #[cfg(any(test, feature = "diagnostics"))]
+        {
+            self.pressure.is_some() && self.pressure_active
+        }
+        #[cfg(not(any(test, feature = "diagnostics")))]
+        {
+            false
+        }
+    }
+
+    /// One sampled IRQ wake. A complete frame uses at most two sends and two replies.
+    /// The caller only refreshes the watchdog after a successful foreground pulse.
+    pub fn pulse(
+        &mut self,
+        k: &mut Kernel,
+        now: u64,
+        #[cfg(not(target_os = "uefi"))] mut read: impl FnMut() -> Option<u8>,
+        out: &mut impl Write,
+    ) -> Result<(), Error> {
+        self.advance_sample(now)?;
         let at = SampledTick(now);
-        for id in [CLIENT, PEER, WORKER] {
-            if (id == WORKER && self.health != Health::Ready)
-                || (id == PEER && self.dispatch[1].fault().is_some())
-            {
+        let mask = self.policy.ask(msg::heartbeat(
+            self.policy.generation(),
+            self.health == Health::Ready,
+            self.dispatch[1].fault().is_none(),
+        ))?;
+        if mask & msg::HB_CLIENT == 0
+            || mask & !7 != 0
+            || (mask & msg::HB_Q != 0 && self.health != Health::Ready)
+            || (mask & msg::HB_P != 0 && self.dispatch[1].fault().is_some())
+        {
+            return Err(self.policy.refuse());
+        }
+        for (id, bit) in [
+            (CLIENT, msg::HB_CLIENT),
+            (PEER, msg::HB_P),
+            (WORKER, msg::HB_Q),
+        ] {
+            if mask & bit == 0 {
                 continue;
             }
             // Idle tasks have no pending call. A recorded fault withholds
@@ -587,7 +765,10 @@ impl Service {
             .map_err(|_| Error::Supervisor)?;
         for id in state.expired.into_iter().flatten() {
             if id == PEER && self.dispatch[1].fault().is_some() {
+                #[cfg(not(target_os = "uefi"))]
                 self.mind.forget_entity(PEER);
+                #[cfg(target_os = "uefi")]
+                self.mind.forget(PEER, 1)?;
                 writeln!(out, "PEER_CONTAINED tick={}", now)?;
                 continue;
             }
@@ -605,7 +786,10 @@ impl Service {
             let Health::Withheld { fatal, earliest } = self.health else {
                 return Err(Error::Supervisor);
             };
+            #[cfg(not(target_os = "uefi"))]
             self.mind.forget_entity(WORKER);
+            #[cfg(target_os = "uefi")]
+            self.mind.forget(WORKER, self.generation)?;
             if self.dispatch[0]
                 .fault()
                 .is_none_or(|f| f.generation != self.generation || f.tick >= now)
@@ -626,6 +810,15 @@ impl Service {
         if matches!(self.health,Health::Recovering{earliest} if now>=earliest) {
             self.recover(k, out)?;
         }
+        #[cfg(target_os = "uefi")]
+        {
+            let (cmd, paused) = self.console.decode(now, self.generation)?;
+            self.paused = paused;
+            if let Some(cmd) = cmd {
+                return self.control(k, out, cmd);
+            }
+        }
+        #[cfg(not(target_os = "uefi"))]
         for _ in 0..16 {
             let Some(byte) = read() else { break };
             if let Some(cmd) = self.console.push(byte, now, self.generation) {
@@ -633,6 +826,7 @@ impl Service {
             }
         }
         self.quiet += 1;
+        #[cfg(not(target_os = "uefi"))]
         if !self.paused
             && self.mind.focus().normal_count() == 0
             && !self.mind.focus().has_override()

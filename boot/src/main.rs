@@ -6,6 +6,8 @@
 #![cfg_attr(target_os = "uefi", no_main)]
 
 #[cfg(target_os = "uefi")]
+mod control;
+#[cfg(target_os = "uefi")]
 mod execution;
 #[cfg(target_os = "uefi")]
 mod uefi_boot {
@@ -33,6 +35,7 @@ mod uefi_boot {
     core::arch::global_asm!(include_str!("user/aarch64.S"), diagnostics=const cfg!(feature="diagnostics") as u8);
     const ENTRIES: usize = if cfg!(feature = "diagnostics") { 4 } else { 1 };
     extern "C" {
+        static aios_control_images: [[[u8; 16]; 16]; 2];
         static aios_user_images: [[[u8; 16]; ENTRIES]; 2];
         #[cfg(feature = "diagnostics")]
         static aios_resume_image: [[u8; 16]; 256];
@@ -285,14 +288,27 @@ mod uefi_boot {
         .map_err(|_| "output")
     }
 
+    const fn page(bytes: &[u8; 4096]) -> [[u8; 16]; 256] {
+        let mut result = [[0; 16]; 256];
+        let mut i = 0;
+        while i < 4096 {
+            result[i / 16][i % 16] = bytes[i];
+            i += 1;
+        }
+        result
+    }
+    static L3: [[u8; 16]; 256] = page(include_bytes!(concat!(env!("OUT_DIR"), "/l3.bin")));
+    static RT: [[u8; 16]; 256] = page(include_bytes!(concat!(env!("OUT_DIR"), "/rt.bin")));
+    static L4: [[u8; 16]; 256] = page(include_bytes!(concat!(env!("OUT_DIR"), "/l4.bin")));
+    static L2: [[u8; 16]; 256] = page(include_bytes!(concat!(env!("OUT_DIR"), "/l2.bin")));
+
     /// Isolate setup checks from the two live workers. The timer and page
     /// mappings here are exactly the ones used after readiness.
     fn prepare_contexts(
         console: &mut impl Write,
-        service: &mut Service,
         map: &MemoryMap<'_>,
         clock: time::Calibration,
-    ) -> bool {
+    ) -> Option<(arch::Reserved, aios_runtime::workloads::Workers)> {
         use crate::execution;
         use aios_runtime::workloads::TaskOp;
         use arch::{ProcessBank, TaskExit};
@@ -301,15 +317,13 @@ mod uefi_boot {
             execution::QUANTUM,
             execution::PERIOD,
         ) else {
-            return false;
+            return None;
         };
         // SAFETY: the selected assembly supplies exactly two immutable images.
         // Each image contains ENTRIES aligned 16-byte blocks in read-only data.
         let images = unsafe { &aios_user_images };
         let code: [arch::Image; 2] = [&images[0], &images[1]];
-        let Some(mut bank) = ProcessBank::install(code, limit, |pa| map.image_page(pa)) else {
-            return false;
-        };
+        let mut bank = ProcessBank::install(code, limit, |pa| map.image_page(pa))?;
         #[cfg(feature = "diagnostics")]
         // SAFETY: each diagnostic assembler emits an immutable page of 256 blocks.
         let fixture = unsafe { &aios_resume_image };
@@ -322,42 +336,46 @@ mod uefi_boot {
             fixture,
         ) {
             let _ = writeln!(console, "K3_REJECT {reason:?}");
-            return false;
+            return None;
         }
-        let Some(mut bank) = bank.into_workers() else {
-            return false;
-        };
+        // SAFETY: each assembler emits two aligned 256-byte images.
+        let private = unsafe { &aios_control_images };
+        let (mut bank, mut reserved) = bank.into_workers([&private[0], &private[1]])?;
+        if reserved.decode(b'?') != Some(63) {
+            return None;
+        }
+        writeln!(console, "RESERVED slots=2").ok()?;
         if bank.call(0, ENTRIES, 0) != TaskExit::Unavailable
             || ProcessBank::install(code, limit, |pa| map.image_page(pa)).is_some()
         {
-            return false;
+            return None;
         }
-        let workers = service.install_workers(bank);
+        let mut workers = aios_runtime::workloads::Workers::installed(bank);
         if workers.call(2, TaskOp::Run, 0) != TaskExit::Unavailable {
-            return false;
+            return None;
         }
         for i in 0..2 {
             if !workers.reset(i) {
-                return false;
+                return None;
             }
             let n = time::ticks() & 0xffff_ffff;
             if workers.call(i, TaskOp::Run, n) != TaskExit::Returned(n + 1 + i as u64) {
-                return false;
+                return None;
             }
             #[cfg(feature = "diagnostics")]
             {
                 let TaskExit::Fault { code, address } = workers.call(i, TaskOp::Probe, 0) else {
-                    return false;
+                    return None;
                 };
                 let peer = 1 - i;
                 if workers.call(peer, TaskOp::Run, n) != TaskExit::Returned(n + 1 + peer as u64)
                     || !workers.reset(i)
                 {
-                    return false;
+                    return None;
                 }
                 let t = time::irq_ticks();
                 if workers.call(i, TaskOp::Overrun, 0) != TaskExit::Preempted {
-                    return false;
+                    return None;
                 }
                 let elapsed = time::irq_ticks() - t;
                 if !(2..=10).contains(&elapsed)
@@ -365,7 +383,7 @@ mod uefi_boot {
                         != TaskExit::Returned(n + 2 + peer as u64)
                     || !workers.reset(i)
                 {
-                    return false;
+                    return None;
                 }
                 if writeln!(
                     console,
@@ -374,12 +392,13 @@ mod uefi_boot {
                 )
                 .is_err()
                 {
-                    return false;
+                    return None;
                 }
                 watchdog::pet();
             }
         }
-        writeln!(console, "CONTEXTS arch={} slots=2", arch::name()).is_ok()
+        writeln!(console, "CONTEXTS arch={} slots=2", arch::name()).ok()?;
+        Some((reserved, workers))
     }
 
     fn fail_boot() -> ! {
@@ -548,16 +567,33 @@ mod uefi_boot {
             let _ = writeln!(console, "baremetal failed: map {}", reason);
             fail_boot()
         }
-        let Ok(mut service) = Service::start(kernel) else {
+        let Ok(seed) = Service::prepare(kernel) else {
             serial::writeln("baremetal failed: service admission");
             fail_boot()
         };
         #[cfg(feature="diagnostics")]
         serial::writeln("K7_REPLAY revoked=1 held=1 scrubbed=1 duplicate=refused reserve=intact frames=0 pinned=0");
-        if !prepare_contexts(&mut console, &mut service, &memory, clock) {
+        let Some((mut reserved, workers)) = prepare_contexts(&mut console, &memory, clock) else {
             serial::writeln("baremetal failed: protected context");
             fail_boot()
-        }
+        };
+        let Some(policy) = reserved.install(4, &L2, clock) else {
+            serial::writeln("baremetal failed: policy slot");
+            fail_boot()
+        };
+        let (Some(mind), Some(rt), Some(driver)) = (
+            reserved.install(5, &L3, clock),
+            reserved.install(6, &RT, clock),
+            reserved.install(7, &L4, clock),
+        ) else {
+            serial::writeln("baremetal failed: missing domain");
+            fail_boot()
+        };
+        let Ok(mut service) = Service::activate(kernel, seed, workers, policy, mind, rt) else {
+            serial::writeln("baremetal failed: policy admission");
+            fail_boot()
+        };
+        let mut control = crate::control::Control::new(reserved, clock);
         #[cfg(feature = "diagnostics")]
         {
             // Real interrupt timestamps must survive a deliberately late reader.
@@ -590,7 +626,7 @@ mod uefi_boot {
             kala.sample() - start_tick,
             time::ticks().wrapping_sub(start_counter)
         );
-        let Ok(mut device) = service.bind_console() else {
+        let Ok(mut device) = service.bind_console(driver) else {
             serial::writeln("baremetal failed: serial grant");
             fail_boot()
         };
@@ -611,10 +647,17 @@ mod uefi_boot {
             if now == observed {
                 continue;
             }
+            // Reserved work precedes each ordinary pulse, including a worker timeout.
+            if control.poll(kernel, &mut service, &mut device, now) {
+                observed = now;
+                watchdog::pet();
+                continue;
+            }
             // Wait beyond the last I/O grant. The next foreground drain still
             // reads all intervening IRQ stamps including a preempted task's.
             observed = match service.pulse_console(kernel, now, &mut device, || kala.sample()) {
                 Ok(last) => last,
+                Err(_) if service.offline() || device.offline() => now,
                 Err(reason) => {
                     let _ = writeln!(console, "baremetal failed: foreground {:?}", reason);
                     fail_boot();

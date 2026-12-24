@@ -11,6 +11,21 @@ fn step(service: &mut Service, k: &mut Kernel, input: &str) -> String {
 }
 
 #[test]
+fn no_mailbox_send_without_room_for_its_receipt() {
+    let mut k = Kernel::new();
+    let mut s = Service::start(&mut k).unwrap();
+    let a = k.accept().unwrap();
+    let b = k.accept().unwrap();
+    let before = k.counts();
+    s.tick = 1;
+    assert!(s.issue(&mut k, WORKER, 7).is_err());
+    assert_eq!(k.counts(), before);
+    assert_eq!((k.pending_len(WORKER), s.seq), (0, 0));
+    assert!(k.cancel_unissued(a) && k.cancel_unissued(b));
+    assert!(step(&mut s, &mut k, "Q00000007\n").contains("output=8 seq=1"));
+    assert_eq!((k.counts().issued, k.counts().pending()), (1, 0));
+}
+#[test]
 fn revoked_reply_right_rejects_only_that_attempt_and_settles_its_sibling() {
     let mut k = Kernel::new();
     let mut s = Service::start(&mut k).unwrap();

@@ -11,6 +11,10 @@ use super::x86_64 as target;
 #[cfg(target_os = "uefi")]
 use super::TaskExit;
 
+mod calls;
+#[cfg(target_os = "uefi")]
+pub use calls::Domain;
+
 struct Layout {
     images: [Image; 2],
 }
@@ -77,8 +81,74 @@ impl ProcessBank {
         })
     }
     /// One-way handoff. A failed boot must never release a live bank.
-    pub fn into_workers(self) -> Option<DispatchBank> {
-        self.table.is_drained().then_some(DispatchBank(self.layout))
+    pub fn into_workers(self, control: [Image; 2]) -> Option<(DispatchBank, Reserved)> {
+        if !self.table.is_drained() {
+            return None;
+        }
+        let layout = Layout::checked(control)?;
+        if !target::reset_task(2, control[0])
+            || !target::reset_task(3, control[1])
+            || !target::control_init()
+        {
+            return None;
+        }
+        Some((DispatchBank(self.layout), Reserved(layout, 0)))
+    }
+}
+
+/// Reserved private pages and transport. Ordinary workers never get this right.
+#[cfg(target_os = "uefi")]
+pub struct Reserved(Layout, u8);
+
+#[cfg(target_os = "uefi")]
+impl Reserved {
+    pub fn read(&self) -> Option<u8> {
+        target::control_read()
+    }
+    pub fn write(&self, byte: u8) -> bool {
+        target::control_write(byte)
+    }
+    pub fn decode(&mut self, byte: u8) -> Option<u64> {
+        match target::domain_call(2, 0, byte.into(), 2) {
+            TaskExit::Returned(v) if v >> 40 == 0 => Some(v),
+            _ => {
+                target::reset_task(2, self.0.images[0]);
+                None
+            }
+        }
+    }
+    pub fn stop(&self, k: &mut crate::Kernel) {
+        k.gate.stop();
+    }
+    /// Separate image evaluates recovery and reopening. Commit still checks
+    /// the epoch and any unresolved issue against the kernel's own record.
+    pub fn decide(
+        &mut self,
+        k: &mut crate::Kernel,
+        op: u8,
+        epoch: u32,
+        ready: bool,
+        held: bool,
+    ) -> bool {
+        let c = k.counts();
+        if !c.stopped || c.epoch != epoch || epoch == 0 {
+            return false;
+        }
+        let flags = u64::from(ready) | (u64::from(held) << 1) | (u64::from(c.pending() != 0) << 2);
+        let input = (flags << 8) | u64::from(op);
+        match target::domain_call(3, 0, input, 2) {
+            TaskExit::Returned(v) if v == u64::from(op) => match op {
+                b'+' => k.gate.resume(epoch, ready && !held),
+                b'R' => !ready,
+                b'K' => held,
+                _ => false,
+            },
+            TaskExit::Returned(_) => false,
+            _ => {
+                target::reset_task(3, self.0.images[1]);
+                false
+            }
+        }
     }
 }
 

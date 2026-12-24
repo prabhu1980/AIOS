@@ -3,6 +3,9 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+pub mod domain;
+
+#[cfg(not(target_os = "uefi"))]
 use aios_contracts::{
     device::{
         DeviceError, DeviceKind, DeviceOp, DevicePortV1, DeviceReceipt, DeviceRequest, EndpointRef,
@@ -16,6 +19,8 @@ pub trait SerialRegisters {
     fn transmit(&mut self, ascii: &str) -> bool;
 }
 
+// Host-only reference adapter. UEFI requires the independently installed page.
+#[cfg(not(target_os = "uefi"))]
 pub struct Serial<R> {
     endpoint: EndpointRef,
     client: EntityId,
@@ -23,6 +28,7 @@ pub struct Serial<R> {
     registers: R,
     last_request: u64,
 }
+#[cfg(not(target_os = "uefi"))]
 impl<R: SerialRegisters> Serial<R> {
     pub fn attach(
         endpoint: EndpointRef,
@@ -43,6 +49,7 @@ impl<R: SerialRegisters> Serial<R> {
     }
 }
 
+#[cfg(not(target_os = "uefi"))]
 impl<R: SerialRegisters> DevicePortV1 for Serial<R> {
     fn endpoint(&self) -> EndpointRef {
         self.endpoint

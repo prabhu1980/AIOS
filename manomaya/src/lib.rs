@@ -11,6 +11,7 @@
 #![forbid(unsafe_code)]
 
 mod approval;
+pub mod domain;
 pub mod effector;
 pub mod focus;
 pub mod guna;

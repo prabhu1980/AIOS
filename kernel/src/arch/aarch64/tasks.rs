@@ -1,4 +1,4 @@
-//! Three bounded EL0 contexts for single-CPU QEMU virt after ExitBootServices.
+//! Eight bounded EL0 contexts for single-CPU QEMU virt after ExitBootServices.
 //!
 //! Each slot owns ten image-resident 4 KiB frames. Its TTBR0 maps only
 //! four pages: private user RX and RW/NX stack, privileged RX trampoline
@@ -21,8 +21,12 @@ extern "C" {
 
 const PAGE: u64 = 4096;
 const CODE: u64 = 0x1_0000;
-const SLOTS: usize = 3;
-const STACK: [u64; SLOTS] = [0x2_0000, 0x2_4000, 0x2_8000];
+const SLOTS: usize = 8;
+const WORKERS: usize = 2;
+
+const fn stack_base(index: usize) -> u64 {
+    0x2_0000 + index as u64 * (4 * PAGE)
+}
 
 // transition.S byte offsets divided by eight. EL1 scratch occupies words
 // 0..32. Only the frame's own slot can restore its saved EL0 registers.
@@ -40,6 +44,7 @@ const FRESH: u64 = 0;
 const BLOCKED: u64 = 1;
 const PREEMPTED: u64 = 2;
 const TERMINAL: u64 = 3;
+const DOMAIN_IDLE: u64 = 4;
 const EL0T: u64 = 0x340; // IRQ enabled, D/A/F masked
 const NZCV: u64 = 0xf000_0000;
 const SLICE: u64 = 2;
@@ -88,6 +93,13 @@ struct Slot {
 
 pub const TASK_PAGES: usize = core::mem::size_of::<[Slot; SLOTS]>() / PAGE as usize;
 
+const _: () = {
+    assert!(TASK_PAGES == 10 * SLOTS);
+    // All user leaves and their unmapped neighbours share the low L3 table.
+    assert!(stack_base(0) >= CODE + 2 * PAGE);
+    assert!(stack_base(SLOTS - 1) + 2 * PAGE <= 512 * PAGE);
+};
+
 impl Slot {
     const EMPTY: Self = Self {
         root: Page::EMPTY,
@@ -100,7 +112,7 @@ impl Slot {
         frame: Page::EMPTY,
     };
 
-    fn build(&mut self, index: usize, vector: u64, image: Image) {
+    fn build(&mut self, index: usize, vector: u64) {
         let frame = self.frame.pa();
         self.root.0[0] = self.l1.pa() | TABLE;
         for i in 0..2 {
@@ -108,7 +120,7 @@ impl Slot {
         }
         self.l2[0].0[0] = self.user.pa() | TABLE;
         self.user.0[leaf(CODE)] = self.code.pa() | NORMAL | USER | RO | PXN;
-        self.user.0[leaf(STACK[index])] = self.stack.pa() | NORMAL | USER | UXN | PXN;
+        self.user.0[leaf(stack_base(index))] = self.stack.pa() | NORMAL | USER | UXN | PXN;
 
         // The frame and vectors can straddle a 2 MiB boundary.
         let vector_block = block(vector);
@@ -118,7 +130,6 @@ impl Slot {
         self.l2[1].0[frame_block] = self.privileged[second].pa() | TABLE;
         self.privileged[0].0[leaf(vector)] = vector | NORMAL | RO | UXN;
         self.privileged[second].0[leaf(frame)] = frame | NORMAL | PXN | UXN;
-        self.reset(image);
     }
 
     fn reset(&mut self, image: Image) {
@@ -146,9 +157,12 @@ impl Slot {
         }
     }
 
-    fn start(&mut self, index: usize, offset: u64, input: u64) -> bool {
+    fn start(&mut self, index: usize, offset: u64, input: u64, domain: bool) -> bool {
         let f = &mut self.frame.0;
-        if f[PHASE] != FRESH || offset % 16 != 0 || offset >= f[EXTENT] {
+        if !(f[PHASE] == FRESH || (domain && f[PHASE] == DOMAIN_IDLE))
+            || offset % 16 != 0
+            || offset >= f[EXTENT]
+        {
             return false;
         }
         f[X0] = input;
@@ -163,7 +177,7 @@ impl Slot {
         (CODE..CODE + f[EXTENT]).contains(&f[PC])
             && f[PC] & 3 == 0
             && f[PSTATE] & !NZCV == EL0T
-            && (STACK[index] + 16..=user_top(index)).contains(&f[SP])
+            && (stack_base(index) + 16..=user_top(index)).contains(&f[SP])
             && f[SP] & 15 == 0
     }
 
@@ -186,38 +200,57 @@ impl Slot {
         (f[ESR], address)
     }
 
-    fn run(&mut self, index: usize, offset: u64, input: u64) -> TaskExit {
-        if !self.start(index, offset, input) {
+    // The saved ELR points immediately *after* the SVC. The final word
+    // of the image can be an exit instruction, never a continuation PC.
+    fn valid_exit(&self, index: usize, domain: bool) -> bool {
+        let f = &self.frame.0;
+        f[ESR] >> 26 == 0x15
+            && f[PSTATE] & !NZCV == EL0T
+            && f[SP] == user_top(index)
+            && if domain {
+                f[ESR] & 0xffff == 2
+                    && f[PC] & 3 == 0
+                    && (CODE + 4..=CODE + f[EXTENT]).contains(&f[PC])
+            } else {
+                f[ESR] & 0xffff == 0 && f[PC] == CODE + 16
+            }
+    }
+
+    fn run(&mut self, index: usize, offset: u64, input: u64, slice: u64) -> TaskExit {
+        let domain = index >= WORKERS;
+        if !self.start(index, offset, input, domain) {
             return TaskExit::Unavailable;
         }
-        self.enter(SLICE);
+        self.enter(slice);
         let f = &self.frame.0;
         let result = match f[REASON] {
             2 => TaskExit::Preempted,
-            1 if f[ESR] >> 26 == 0x15
-                && f[ESR] & 0xffff == 0
-                && f[PC] == CODE + 16
-                && f[SP] == user_top(index) =>
-            {
-                TaskExit::Returned(f[X0])
-            }
+            1 if self.valid_exit(index, domain) => TaskExit::Returned(f[X0]),
             1 => {
                 let (code, address) = self.fault();
                 TaskExit::Fault { code, address }
             }
             _ => TaskExit::Unavailable,
         };
-        // A legacy call is always one-shot, even when interrupted.
+        // End the invocation even on expiry. A successful domain keeps
+        // its private stack only. Reset is required after any partial call.
         let extent = f[EXTENT];
         self.frame.scrub();
         self.frame.0[EXTENT] = extent;
+        if domain {
+            self.frame.0[PHASE] = if matches!(result, TaskExit::Returned(_)) {
+                DOMAIN_IDLE
+            } else {
+                TERMINAL
+            };
+        }
         result
     }
 
     fn process(&mut self, index: usize, start: Option<(u64, u64)>, slice: u8) -> ProcessStop {
         match start {
             Some((offset, input)) => {
-                if !self.start(index, offset, input) {
+                if !self.start(index, offset, input, false) {
                     return ProcessStop::Unavailable;
                 }
             }
@@ -247,10 +280,8 @@ impl Slot {
                 return ProcessStop::Blocked(value);
             }
             // Only the exact worker return site supports the original ABI.
-            (1, 0x15, 0) if f[PC] == CODE + 16 && f[SP] == user_top(index) => {
-                ProcessStop::Exited(value)
-            }
-            (1, 0x15, 2) if f[SP] == user_top(index) => ProcessStop::Exited(value),
+            (1, 0x15, 0) if self.valid_exit(index, false) => ProcessStop::Exited(value),
+            (1, 0x15, 2) if self.valid_exit(index, true) => ProcessStop::Exited(value),
             (1, _, _) => {
                 let (code, address) = self.fault();
                 ProcessStop::Fault { code, address }
@@ -264,7 +295,7 @@ impl Slot {
 }
 
 pub(in crate::arch) fn user_top(index: usize) -> u64 {
-    STACK[index] + PAGE
+    stack_base(index) + PAGE
 }
 
 fn block(va: u64) -> usize {
@@ -343,7 +374,11 @@ fn with_slots<T>(f: impl FnOnce(&mut [Slot; SLOTS]) -> T) -> Option<T> {
 
 /// Install all private roots only after the kernel timer is known live.
 pub(in crate::arch) fn prepare_tasks(images: [Image; 2], image_page: impl Fn(u64) -> bool) -> bool {
-    if !supported() {
+    if !supported()
+        || images
+            .iter()
+            .any(|image| image.is_empty() || core::mem::size_of_val(*image) > PAGE as usize)
+    {
         return false;
     }
     with_slots(|slots| {
@@ -374,11 +409,10 @@ pub(in crate::arch) fn prepare_tasks(images: [Image; 2], image_page: impl Fn(u64
             }
         }
         for (index, slot) in slots.iter_mut().enumerate() {
-            slot.build(
-                index,
-                start,
-                images.get(index).copied().unwrap_or(images[0]),
-            );
+            slot.build(index, start);
+            if let Some(image) = images.get(index) {
+                slot.reset(image);
+            }
         }
         READY.store(true, Ordering::Release);
         true
@@ -400,10 +434,24 @@ pub(in crate::arch) fn reset_task(index: usize, image: Image) -> bool {
 
 /// Invoke one EL0 worker with a bounded timer quantum.
 pub(in crate::arch) fn task_call(index: usize, offset: u64, input: u64) -> TaskExit {
-    if index >= 2 || !READY.load(Ordering::Acquire) || !supported() {
+    if index >= WORKERS || !READY.load(Ordering::Acquire) || !supported() {
         return TaskExit::Unavailable;
     }
-    with_slots(|slots| slots[index].run(index, offset, input)).unwrap_or(TaskExit::Unavailable)
+    with_slots(|slots| slots[index].run(index, offset, input, SLICE))
+        .unwrap_or(TaskExit::Unavailable)
+}
+
+/// Invoke a private image with a fresh register frame and its existing stack.
+pub(in crate::arch) fn domain_call(slot: usize, offset: u64, input: u64, slice: u8) -> TaskExit {
+    if !(WORKERS..SLOTS).contains(&slot)
+        || !(1..=3).contains(&slice)
+        || !READY.load(Ordering::Acquire)
+        || !supported()
+    {
+        return TaskExit::Unavailable;
+    }
+    with_slots(|slots| slots[slot].run(slot, offset, input, u64::from(slice)))
+        .unwrap_or(TaskExit::Unavailable)
 }
 
 /// The checked dispatcher owns the slot lifetime and wake policy.
