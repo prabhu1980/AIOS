@@ -100,7 +100,7 @@ impl Kernel {
         self.holders[index] = Some(entity);
         self.next_seal = seal + 1;
         self.seals[index] = seal;
-        Some((CallerContext::mint(entity, seal), endpoint))
+        Some((CallerContext::mint(entity, seal, index), endpoint))
     }
 
     /// Dissolves an admitted entity: capabilities, streams, mailbox, and holder slot.
@@ -191,20 +191,24 @@ impl Kernel {
     }
 
     fn authorize(&self, caller: CallerContext) -> Result<EntityId, RingError> {
-        let Some(index) = self.holder_index(caller.entity()) else {
-            return Err(RingError::Denied);
-        };
-        if self.seals[index] == 0 || self.seals[index] != caller.seal() {
+        // The slot is a lookup hint only. Revalidate the live incarnation
+        // and its opaque entity on every operation, including after reuse.
+        let index = caller.slot();
+        if index >= MAX_HOLDERS
+            || self.holders[index] != Some(caller.entity())
+            || self.seals[index] == 0
+            || self.seals[index] != caller.seal()
+        {
             return Err(RingError::Denied);
         }
         Ok(caller.entity())
     }
 
-    /// Next trace id.
-    pub(crate) fn alloc_trace(&mut self) -> u64 {
+    /// Stop accepting new sends before an identifier could be repeated.
+    fn alloc_trace(&mut self) -> Result<u64, RingError> {
         let id = self.next_trace;
-        self.next_trace = self.next_trace.saturating_add(1);
-        id
+        self.next_trace = id.checked_add(1).ok_or(RingError::Full)?;
+        Ok(id)
     }
 
     /// Ring for a band inside `entity`'s isolated mailbox.
@@ -237,7 +241,7 @@ impl Kernel {
         if self.mailboxes[dest_index][band_index].len() >= RING_DEPTH {
             return Err(RingError::Full);
         }
-        let trace = self.alloc_trace();
+        let trace = self.alloc_trace()?;
         let mut flow = FlowMeta::new(message.flow.cadence_band, trace, holder);
         flow.backpressure = backpressure;
         let mut outbound = message;
@@ -269,7 +273,7 @@ impl Kernel {
         if !self.caps.check(holder, capability, Rights::RECV) {
             return Err(RingError::Denied);
         }
-        let index = self.holder_index(holder).ok_or(RingError::Denied)?;
+        let index = caller.slot();
         let band_idx = band as usize;
         if self.nonempty[index] & (1 << band_idx) == 0 {
             return Err(RingError::Empty);
@@ -293,7 +297,7 @@ impl Kernel {
         if !self.caps.check(holder, capability, Rights::RECV) {
             return Err(RingError::Denied);
         }
-        let index = self.holder_index(holder).ok_or(RingError::Denied)?;
+        let index = caller.slot();
         let mask = self.nonempty[index];
         if mask == 0 {
             return Err(RingError::Empty);
@@ -674,11 +678,56 @@ mod tests {
     }
 
     #[test]
+    fn exhausted_trace_space_never_credits_a_second_send() {
+        let (mut k, key) = armed();
+        let (a, ac) = k.admit(key, CORE).unwrap();
+        let (b, bc) = k.admit(key, SAMPLE).unwrap();
+        k.next_trace = u64::MAX - 1;
+        let msg = ping(CORE, ac, SAMPLE, CadenceBand::Vital, 9);
+        assert_eq!(k.ipc_send(a, msg), Ok(u64::MAX - 1));
+        assert_eq!(k.ipc_send(a, msg), Err(RingError::Full));
+        assert_eq!(k.ipc_recv(b, bc).unwrap().flow.trace_id, u64::MAX - 1);
+        assert_eq!(k.ipc_send(a, msg), Err(RingError::Full));
+        assert_eq!(k.pending_len(SAMPLE), 0);
+    }
+
+    #[test]
+    fn cached_mailbox_location_is_valid_only_for_the_current_occupant_and_seal() {
+        let mut k = Kernel::new();
+        let key = k.mint_vitality().unwrap();
+        let mut peers = [None; MAX_HOLDERS];
+        for (i, slot) in peers.iter_mut().enumerate() {
+            *slot = Some(k.admit(key, EntityId(100 + i as u64)).unwrap().0);
+        }
+        for (i, entry) in peers.into_iter().enumerate().rev() {
+            let old = entry.unwrap();
+            assert_eq!(old.slot(), i);
+            assert!(k.revoke_entity(key, old.entity()));
+            let (other, cap) = k.admit(key, EntityId(200 + i as u64)).unwrap();
+            assert_eq!(other.slot(), i);
+            for stale in [
+                old,
+                crate::caller::CallerContext::mint(old.entity(), other.seal(), i),
+                crate::caller::CallerContext::mint(other.entity(), other.seal(), MAX_HOLDERS),
+            ] {
+                assert_eq!(k.ipc_recv(stale, cap), Err(RingError::Denied));
+                assert_eq!(
+                    k.ipc_recv_band(stale, cap, CadenceBand::Vital),
+                    Err(RingError::Denied)
+                );
+            }
+            let (new, cap) = k.admit(key, other.entity()).unwrap();
+            assert_eq!(k.ipc_recv(other, cap), Err(RingError::Denied));
+            assert_eq!(k.ipc_recv(new, cap), Err(RingError::Empty));
+        }
+    }
+
+    #[test]
     fn forged_caller_is_rejected() {
         let (mut kernel, authority) = armed();
         let (_core, core_cap) = kernel.admit(authority, CORE).unwrap();
         let (sample, sample_cap) = kernel.admit(authority, SAMPLE).unwrap();
-        let forged = crate::caller::CallerContext::mint(CORE, 0);
+        let forged = crate::caller::CallerContext::mint(CORE, 0, 0);
         let message = IpcMessage {
             capability: core_cap,
             from: CORE,

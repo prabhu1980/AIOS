@@ -2,27 +2,21 @@
 //!
 //! `push` and `pop` take `&mut self`, so the queue is exclusive and serialized.
 //! Multi-core lock-free concurrency arrives in later cycles.
-//! Slots are `Option<Signal>` so this module stays in safe Rust.
+//! Each slot is an aligned record with an explicit occupancy flag.
 
 use crate::cadence::CadenceBand;
 use crate::capability::{CapabilityHandle, Rights};
 use crate::entity::EntityId;
 use crate::flow::{Backpressure, FlowMeta};
-use crate::ipc::IpcOp;
 use crate::signal::{Signal, SignalKind};
 use crate::stream::SignalHandle;
 
 const FLAG_OCCUPIED: u8 = 1 << 0;
 const FLAG_HAS_STREAM: u8 = 1 << 1;
 
-const KIND_IPC: u8 = 0;
-const KIND_FAULT: u8 = 1;
-const KIND_HEARTBEAT: u8 = 2;
-const KIND_STREAM_READY: u8 = 3;
-
 /// Exact 64-byte cache-line-sized ring slot (zero heap, zero `Option` padding).
 #[derive(Clone, Copy)]
-#[repr(C)]
+#[repr(C, align(64))]
 struct RingSlot {
     trace_id: u64,
     source_entity: u64,
@@ -33,41 +27,15 @@ struct RingSlot {
     stream_cap_slot: u32,
     stream_cap_rights: u8,
     stream_slot: u8,
-    cadence_band: u8,
-    backpressure: u8,
-    kind_tag: u8,
-    ipc_op: u8,
+    // Private in-memory records only. Preserve the typed discriminants.
+    cadence_band: CadenceBand,
+    backpressure: Backpressure,
+    kind: SignalKind,
     flags: u8,
     _reserved: [u8; 5],
 }
 
 const _: () = assert!(core::mem::size_of::<RingSlot>() == 64);
-
-const BANDS: [Option<CadenceBand>; 4] = [
-    Some(CadenceBand::Reflex),
-    Some(CadenceBand::Vital),
-    Some(CadenceBand::Intelligence),
-    Some(CadenceBand::Background),
-];
-
-const BACKPRESSURES: [Backpressure; 4] = [
-    Backpressure::Clear,
-    Backpressure::Rising,
-    Backpressure::Saturated,
-    Backpressure::Clear,
-];
-
-const IPC_OPS: [Option<IpcOp>; 9] = [
-    None,
-    Some(IpcOp::Ping),
-    Some(IpcOp::Pong),
-    Some(IpcOp::PublishIntrospection),
-    Some(IpcOp::PersistRecord),
-    Some(IpcOp::InjectFault),
-    Some(IpcOp::HealthCheck),
-    Some(IpcOp::HealthOk),
-    Some(IpcOp::Restart),
-];
 
 impl RingSlot {
     const EMPTY: Self = Self {
@@ -80,22 +48,15 @@ impl RingSlot {
         stream_cap_slot: 0,
         stream_cap_rights: 0,
         stream_slot: 0,
-        cadence_band: 0,
-        backpressure: 0,
-        kind_tag: 0,
-        ipc_op: 0,
+        cadence_band: CadenceBand::Reflex,
+        backpressure: Backpressure::Clear,
+        kind: SignalKind::Heartbeat,
         flags: 0,
         _reserved: [0; 5],
     };
 
     #[inline(always)]
     const fn encode(signal: Signal) -> Self {
-        let (kind_tag, ipc_op) = match signal.kind {
-            SignalKind::Ipc(op) => (KIND_IPC, op as u8),
-            SignalKind::Fault => (KIND_FAULT, 0),
-            SignalKind::Heartbeat => (KIND_HEARTBEAT, 0),
-            SignalKind::StreamReady => (KIND_STREAM_READY, 0),
-        };
         let (stream_cap_slot, stream_cap_gen, stream_cap_rights, stream_slot, stream_gen, flags) =
             match signal.stream {
                 Some(handle) => (
@@ -118,10 +79,9 @@ impl RingSlot {
             stream_cap_slot,
             stream_cap_rights,
             stream_slot,
-            cadence_band: signal.flow.cadence_band as u8,
-            backpressure: signal.flow.backpressure as u8,
-            kind_tag,
-            ipc_op,
+            cadence_band: signal.flow.cadence_band,
+            backpressure: signal.flow.backpressure,
+            kind: signal.kind,
             flags,
             _reserved: [0; 5],
         }
@@ -132,26 +92,6 @@ impl RingSlot {
         if self.flags & FLAG_OCCUPIED == 0 {
             return None;
         }
-        let cadence_band = match BANDS[(self.cadence_band & 3) as usize] {
-            Some(band) => band,
-            None => return None,
-        };
-        let backpressure = BACKPRESSURES[(self.backpressure & 3) as usize];
-        let kind = match self.kind_tag {
-            KIND_IPC => {
-                if self.ipc_op as usize >= IPC_OPS.len() {
-                    return None;
-                }
-                match IPC_OPS[self.ipc_op as usize] {
-                    Some(op) => SignalKind::Ipc(op),
-                    None => return None,
-                }
-            }
-            KIND_FAULT => SignalKind::Fault,
-            KIND_HEARTBEAT => SignalKind::Heartbeat,
-            KIND_STREAM_READY => SignalKind::StreamReady,
-            _ => return None,
-        };
         let stream = if self.flags & FLAG_HAS_STREAM != 0 {
             Some(SignalHandle::new(
                 CapabilityHandle::new(
@@ -165,9 +105,13 @@ impl RingSlot {
         } else {
             None
         };
-        let mut flow = FlowMeta::new(cadence_band, self.trace_id, EntityId(self.source_entity));
-        flow.backpressure = backpressure;
-        let mut signal = Signal::new(flow, EntityId(self.destination), kind, self.word);
+        let mut flow = FlowMeta::new(
+            self.cadence_band,
+            self.trace_id,
+            EntityId(self.source_entity),
+        );
+        flow.backpressure = self.backpressure;
+        let mut signal = Signal::new(flow, EntityId(self.destination), self.kind, self.word);
         signal.stream = stream;
         Some(signal)
     }
@@ -319,6 +263,37 @@ mod tests {
     }
 
     #[test]
+    fn typed_slots_retain_all_signal_kinds_and_bands_across_wrap() {
+        let mut ring = SignalRing::<2>::new();
+        for kind in [
+            SignalKind::Heartbeat,
+            SignalKind::Fault,
+            SignalKind::StreamReady,
+            SignalKind::Ipc(IpcOp::Restart),
+        ] {
+            for band in [
+                CadenceBand::Reflex,
+                CadenceBand::Vital,
+                CadenceBand::Intelligence,
+                CadenceBand::Background,
+            ] {
+                for pressure in [
+                    Backpressure::Clear,
+                    Backpressure::Rising,
+                    Backpressure::Saturated,
+                ] {
+                    let mut msg = ping(123);
+                    msg.kind = kind;
+                    msg.flow.cadence_band = band;
+                    msg.flow.backpressure = pressure;
+                    ring.push(msg).unwrap();
+                    assert_eq!(ring.pop(), Ok(msg));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn high_volume_round_trip() {
         let mut ring = SignalRing::<16>::new();
         for i in 0..10_000u64 {
@@ -350,5 +325,6 @@ mod tests {
         assert_eq!(got.stream, Some(handle));
         assert_eq!(got.flow.backpressure, Backpressure::Rising);
         assert_eq!(core::mem::size_of::<super::RingSlot>(), 64);
+        assert_eq!(core::mem::align_of::<super::RingSlot>(), 64);
     }
 }

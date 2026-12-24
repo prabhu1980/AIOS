@@ -11,6 +11,7 @@ use aios_contracts::EntityId;
 pub struct CallerContext {
     entity: EntityId,
     seal: u64,
+    slot: usize,
 }
 
 impl CallerContext {
@@ -19,8 +20,12 @@ impl CallerContext {
         self.entity
     }
 
-    pub(crate) const fn mint(entity: EntityId, seal: u64) -> Self {
-        Self { entity, seal }
+    pub(crate) const fn mint(entity: EntityId, seal: u64, slot: usize) -> Self {
+        Self { entity, seal, slot }
+    }
+
+    pub(crate) const fn slot(self) -> usize {
+        self.slot
     }
 
     pub(crate) const fn seal(self) -> u64 {
