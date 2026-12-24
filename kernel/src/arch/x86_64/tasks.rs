@@ -25,7 +25,7 @@ extern "win64" {
 }
 
 // Layout shared with entry.S. The register array in pop order and the
-// five IRETQ words are one contiguous, supervisor-only return frame.
+// five IRETQ words are one contiguous, CPL0-only return frame.
 #[repr(C, align(16))]
 struct Call {
     root: u64,
