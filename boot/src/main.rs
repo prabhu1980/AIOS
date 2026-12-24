@@ -502,6 +502,18 @@ mod uefi_boot {
             serial::writeln("AIOS_CYCLE3_COMPLETE");
         }
         serial::writeln("AIOS_CYCLE35_GROUNDED");
+        let Some(clock) =
+            aios_kernel::samples::calibrate(start_tick + 1, start_tick + GROUNDING_IRQ_BEATS)
+        else {
+            serial::writeln("baremetal failed: clock calibration");
+            fail_boot()
+        };
+        let _ = writeln!(
+            console,
+            "K2_CLOCK intervals={} counter_per_irq={} target_hz=100",
+            GROUNDING_IRQ_BEATS - 1,
+            clock.per_irq()
+        );
         if let Err(reason) = install_frames(kernel, &memory, &mut console) {
             let _ = writeln!(console, "baremetal failed: map {}", reason);
             fail_boot()

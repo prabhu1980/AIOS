@@ -45,6 +45,24 @@ pub(crate) fn capture(tick: u64, counter: u64) {
     LOG.put(tick, counter)
 }
 
+/// Sample only stamped interrupt edges, excluding the partial first period.
+pub fn calibrate(first: u64, last: u64) -> Option<crate::time::Calibration> {
+    let span = last.checked_sub(first)?;
+    if !(8..CAPACITY as u64).contains(&span) {
+        return None;
+    }
+    let start = LOG.read(first)?;
+    let mut prev = start;
+    for tick in first + 1..=last {
+        let next = LOG.read(tick)?;
+        if next <= prev {
+            return None;
+        }
+        prev = next;
+    }
+    crate::time::Calibration::observed(start, prev, span)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CaptureError {
     Regressed,

@@ -91,7 +91,7 @@ class Probe:
         deadline = time.monotonic() + (60 if self.args.arch == "aarch64" else 40)
         protected = set()
         contexts = port = False
-        pool = short = replay = False
+        pool = short = replay = counter = False
         proof = False
         exited = handoff = armed = grounded = calibrated = False
         while time.monotonic() < deadline:
@@ -114,12 +114,16 @@ class Probe:
             elif line == "AIOS_CYCLE35_GROUNDED":
                 check(armed and not grounded, "missing IRQ wake or duplicate grounding")
                 grounded = True
+            elif line.startswith("K2_CLOCK "):
+                m = re.fullmatch(r"K2_CLOCK intervals=10 counter_per_irq=([1-9]\d*) target_hz=100", line)
+                check(grounded and not counter and m, f"invalid K2 clock: {line}")
+                counter = True
             elif line.startswith("MAP_SHORT "):
                 check(self.args.diagnostics and grounded and not short and not pool
                       and line == "MAP_SHORT offered=4 required=5 rejected=1", f"invalid shortage test: {line}")
                 short = True
             elif line.startswith("MAP_POOL "):
-                check(grounded and not pool and not contexts, "unexpected frame pool installation")
+                check(counter and not pool and not contexts, "unexpected frame pool installation")
                 if self.args.diagnostics:
                     m = re.fullmatch(r"MAP_POOL source=final ordinary=(\d+),(\d+),(\d+),(\d+) reserve=(\d+) skipped=(\d+) task_pages=20", line)
                     check(short and m, f"missing pool evidence: {line}")

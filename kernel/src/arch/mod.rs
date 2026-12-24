@@ -1,5 +1,7 @@
 //! Architecture HAL seams.
 
+pub use crate::process::ProcessStop;
+
 #[cfg(all(target_arch = "aarch64", target_os = "uefi"))]
 mod aarch64;
 #[cfg(not(target_os = "uefi"))]
