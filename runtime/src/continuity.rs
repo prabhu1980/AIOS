@@ -3,25 +3,22 @@
 //! transform a number. Operator controls are handled outside the ordinary focus queue.
 
 use aios_contracts::{
-    BootSlot, CadenceBand, EffectorKind, EntityId, EpistemicSource, FlowMeta, IpcMessage, IpcOp,
-    LadderOutcome, SensoryChannel, SensoryEvent, Signal, SignalKind, SlotHealth,
+    BootSlot, CadenceBand, EffectorKind, EntityId, EpistemicSource, IpcOp, LadderOutcome,
+    SensoryChannel, SensoryEvent, SignalKind, SlotHealth,
 };
-use aios_contracts::{DiscernmentGate, DiscernmentVerdict};
 use aios_kernel::{
     arch::{self, TaskExit, TaskOp},
     CallerContext, Kernel, VitalityAuthority,
 };
 use aios_manomaya::EffectScope;
-use aios_manomaya::{
-    EffectError, EffectOutcome, IntentProposal, KarmendriyaPort, ManasEngine, SamkalpaOutcome,
-};
+use aios_manomaya::{EffectError, EffectOutcome, IntentProposal, ManasEngine, SamkalpaOutcome};
 use aios_vijnanamaya::execution::{Dispatch, FaultRecord};
 use aios_vijnanamaya::{
     kala::SampledTick,
     niscaya::{DiscernedEntity, FaultKind},
     BuddhiEngine,
 };
-use core::{fmt::Write, num::NonZeroU32};
+use core::fmt::Write;
 
 type Supervisor = BuddhiEngine<CallerContext, VitalityAuthority>;
 const CLIENT: EntityId = EntityId(800);
@@ -75,127 +72,8 @@ enum Health {
     Contained,
 }
 
-#[derive(Clone, Copy)]
-struct Transfer {
-    from: EntityId,
-    to: EntityId,
-    op: IpcOp,
-    word: u64,
-    trace: u64,
-}
-
-impl Transfer {
-    fn issue(
-        b: &mut Supervisor,
-        k: &mut Kernel,
-        from: EntityId,
-        to: EntityId,
-        op: IpcOp,
-        word: u64,
-        seq: u64,
-    ) -> Result<Self, Error> {
-        let (_, capability) = b.caller(from).ok_or(Error::Admission)?;
-        let msg = IpcMessage {
-            capability,
-            from,
-            to,
-            op,
-            flow: FlowMeta::new(BAND, seq, from),
-            stream: None,
-            word,
-        };
-        // L1 assigns the actual mailbox trace independently of the decision number.
-        let trace = b
-            .spanda_send(k, msg, NonZeroU32::MIN)
-            .map_err(|_| Error::Transport)?;
-        Ok(Self {
-            from,
-            to,
-            op,
-            word,
-            trace,
-        })
-    }
-    fn verify(self, s: Signal) -> Result<Signal, Error> {
-        if s.flow.source_entity != self.from
-            || s.destination != self.to
-            || s.kind != SignalKind::Ipc(self.op)
-            || s.flow.trace_id != self.trace
-            || s.flow.cadence_band != BAND
-            || s.word != self.word
-            || s.stream.is_some()
-        {
-            return Err(Error::Correlation);
-        }
-        Ok(s)
-    }
-    fn receive(self, b: &mut Supervisor, k: &mut Kernel) -> Result<Signal, Error> {
-        self.verify(b.spanda_recv(k, self.to).map_err(|_| Error::Transport)?)
-    }
-}
-
-struct Port<'a> {
-    b: &'a mut Supervisor,
-    k: &'a mut Kernel,
-    target: EntityId,
-    recipient: CallerContext,
-    generation: u64,
-    issued: Option<Transfer>,
-}
-
-fn can_exchange(b: &Supervisor, k: &Kernel, id: EntityId) -> bool {
-    b.caller(id).is_some_and(|(caller, cap)| {
-        k.check_capability(
-            caller,
-            cap,
-            aios_contracts::Rights::SEND.union(aios_contracts::Rights::RECV),
-        )
-    })
-}
-
-impl KarmendriyaPort for Port<'_> {
-    fn recheck(&self, p: &IntentProposal, scope: &EffectScope) -> DiscernmentVerdict {
-        if p.entity != CLIENT
-            || p.effector != EffectorKind::Vak
-            || p.cost != 1
-            || p.band != BAND
-            || self.issued.is_some()
-            || scope.subject_generation != 1
-            || scope.target != self.target
-            || scope.target_generation != self.generation
-            || self.b.caller(self.target).map(|v| v.0) != Some(self.recipient)
-            || !can_exchange(self.b, self.k, self.target)
-            || !can_exchange(self.b, self.k, CLIENT)
-            || self.b.is_quarantined(self.target)
-            || self.b.awaiting_probe(self.target)
-        {
-            return DiscernmentVerdict::Veto;
-        }
-        self.b.discern(&p.as_request())
-    }
-    fn speak(
-        &mut self,
-        entity: EntityId,
-        band: CadenceBand,
-        seq: u64,
-        word: u64,
-    ) -> Result<(), EffectError> {
-        if entity != CLIENT || band != BAND || self.issued.is_some() {
-            return Err(EffectError::PortRejected);
-        }
-        self.issued = Some(
-            Transfer::issue(self.b, self.k, entity, self.target, IpcOp::Ping, word, seq)
-                .map_err(|_| EffectError::PortRejected)?,
-        );
-        Ok(())
-    }
-    fn route(&mut self, _: EntityId, _: CadenceBand, _: u64, _: u64) -> Result<(), EffectError> {
-        Err(EffectError::PortRejected)
-    }
-    fn spawn(&mut self, _: EntityId, _: u64) -> Result<EntityId, EffectError> {
-        Err(EffectError::PortRejected)
-    }
-}
+mod transport;
+use transport::{can_exchange, Port, Transfer};
 
 struct Pending {
     seq: u64,
@@ -420,14 +298,7 @@ impl Service {
             self.mind.cancel_approval(CLIENT, 1, trace);
             return Err(Error::Evidence);
         }
-        let mut port = Port {
-            b: &mut self.b,
-            k,
-            target,
-            recipient: caller,
-            generation,
-            issued: None,
-        };
+        let mut port = Port::new(&mut self.b, k, target, caller, generation);
         let action = self
             .mind
             .execute_approved(approved, &mut port, 1, self.tick, &[], None)
@@ -439,13 +310,14 @@ impl Service {
                 EffectError::Constrained => Error::Preview,
                 _ => Error::Transport,
             })?;
-        if action == EffectOutcome::ConstrainedPreview && port.issued.is_none() {
+        let issued = port.into_transfer();
+        if action == EffectOutcome::ConstrainedPreview && issued.is_none() {
             return Err(Error::Preview);
         }
         if action != EffectOutcome::Spoken {
             return Err(Error::Transport);
         }
-        let request = port.issued.ok_or(Error::Transport)?;
+        let request = issued.ok_or(Error::Transport)?;
         self.seq = seq;
         self.decisions = decision;
         Ok(Pending {
@@ -520,13 +392,13 @@ impl Service {
         // Keep a wrong or expired completion out of the success path even if the
         // two calls have identical destinations and payloads. Only same-pulse
         // responses are supported by this cooperative console.
-        if reply.request_trace != p.request.trace
+        if reply.request_trace != p.request.trace()
             || !k.caller_is_live(p.caller)
-            || self.generation(p.request.to) != p.generation
+            || self.generation(p.request.destination()) != p.generation
         {
             return Err(Error::Correlation);
         }
-        let target = p.request.to;
+        let target = p.request.destination();
         let lane = if target == WORKER { 'Q' } else { 'P' };
         // A correctly correlated Pong must be drained even when its
         // original foreground pulse has elapsed. Never drain a foreign reply.
@@ -534,7 +406,7 @@ impl Service {
             Ok(t) => {
                 let s = t.receive(&mut self.b, k)?;
                 if self.tick == p.issued_at {
-                    Ok((s, t.trace))
+                    Ok((s, t.trace()))
                 } else {
                     Err(TaskFailure::Late)
                 }
@@ -549,11 +421,11 @@ impl Service {
                     out,
                     "FAILED lane={} input={} seq={} decision={} gen={} sent={} tick={} reason={}",
                     lane,
-                    p.request.word,
+                    p.request.word(),
                     p.seq,
                     p.decision,
                     p.generation,
-                    p.request.trace,
+                    p.request.trace(),
                     self.tick,
                     reason.reason()
                 )?;
@@ -562,7 +434,7 @@ impl Service {
         };
         if s.flow.source_entity != target
             || s.destination != CLIENT
-            || s.word != p.request.word + if target == WORKER { 1 } else { 2 }
+            || s.word != p.request.word() + if target == WORKER { 1 } else { 2 }
             || s.kind != SignalKind::Ipc(IpcOp::Pong)
         {
             return Err(Error::Correlation);
@@ -578,12 +450,12 @@ impl Service {
             out,
             "REPLY lane={} input={} output={} seq={} decision={} gen={} sent={} recv={} tick={}",
             lane,
-            p.request.word,
+            p.request.word(),
             s.word,
             p.seq,
             p.decision,
             p.generation,
-            p.request.trace,
+            p.request.trace(),
             reply_trace,
             self.tick
         )?;
@@ -709,7 +581,7 @@ impl Service {
                 let reply = pong.receive(&mut self.b, k)?;
                 if !self
                     .b
-                    .confirm_restart(k, &mut self.worker, reply, pong.trace, challenge + 1)
+                    .confirm_restart(k, &mut self.worker, reply, pong.trace(), challenge + 1)
                     || self.worker.generation() <= self.generation
                 {
                     return self.retire_probe(out, TaskFailure::Invalid);
