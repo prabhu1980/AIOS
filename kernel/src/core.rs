@@ -24,6 +24,7 @@ const BAND_COUNT: usize = 4;
 
 /// Ānandamaya kernel state.
 pub struct Kernel {
+    pub(crate) pages: crate::frames::Pool,
     caps: CapabilityTable,
     streams: StreamPool,
     holders: [Option<EntityId>; MAX_HOLDERS],
@@ -41,6 +42,7 @@ impl Kernel {
     pub const fn new() -> Self {
         Self {
             caps: CapabilityTable::new(),
+            pages: crate::frames::Pool::new(),
             streams: StreamPool::new(),
             holders: [None; MAX_HOLDERS],
             mailboxes: [const { [const { SignalRing::new() }; BAND_COUNT] }; MAX_HOLDERS],
@@ -62,7 +64,7 @@ impl Kernel {
         Some(self.vitality)
     }
 
-    fn authorize_vitality(&self, authority: VitalityAuthority) -> bool {
+    pub(crate) fn authorize_vitality(&self, authority: VitalityAuthority) -> bool {
         self.vitality_minted && authority.seal() == self.vitality.seal()
     }
 
@@ -372,6 +374,7 @@ impl Kernel {
         entity: EntityId,
         keep_endpoint: Option<CapabilityHandle>,
     ) {
+        self.pages.retire(entity);
         self.streams.release_owned_by(&mut self.caps, entity);
         if let Some(keep) = keep_endpoint {
             self.caps

@@ -1,0 +1,416 @@
+//! Small, page-aligned pool reserved in the boot image. Access is mediated by
+//! scoped slices. A retiring page stays charged until the last transfer settles.
+#![forbid(unsafe_code)]
+
+use crate::{CallerContext, Kernel, VitalityAuthority};
+use aios_contracts::EntityId;
+
+pub const PAGE_SIZE: usize = 4096;
+pub const ORDINARY: usize = 4;
+const TOTAL: usize = ORDINARY + 1;
+const READERS: usize = 3;
+
+#[repr(align(4096))]
+struct Page([u8; PAGE_SIZE]);
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Frame {
+    slot: usize,
+    generation: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Ticket {
+    frame: Frame,
+    transfer: u64,
+    length: usize,
+    direction: Direction,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Direction {
+    ToDevice,
+    FromDevice,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Failure {
+    Exhausted,
+    Stale,
+    Denied,
+    Busy,
+    Bounds,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Settlement {
+    Delivered,
+    Retired,
+    Cancelled,
+}
+
+#[derive(Clone, Copy)]
+struct State {
+    generation: u64,
+    owner: Option<CallerContext>,
+    readers: [Option<CallerContext>; READERS],
+    active: Option<Ticket>,
+    issued: bool,
+}
+
+pub(crate) struct Pool {
+    slots: [State; TOTAL],
+    next: u64,
+    bytes: [Page; TOTAL],
+}
+
+impl Pool {
+    pub(crate) const fn new() -> Self {
+        Self {
+            slots: [State {
+                generation: 0,
+                owner: None,
+                readers: [None; READERS],
+                active: None,
+                issued: false,
+            }; TOTAL],
+            next: 1,
+            bytes: [const { Page([0; PAGE_SIZE]) }; TOTAL],
+        }
+    }
+    fn allocate(&mut self, owner: CallerContext, reserve: bool) -> Result<Frame, Failure> {
+        let range = if reserve {
+            ORDINARY..TOTAL
+        } else {
+            0..ORDINARY
+        };
+        for slot in range {
+            let s = &mut self.slots[slot];
+            if s.owner.is_none() && s.active.is_none() && s.generation < u64::MAX {
+                s.generation += 1;
+                s.owner = Some(owner);
+                return Ok(Frame {
+                    slot,
+                    generation: s.generation,
+                });
+            }
+        }
+        Err(Failure::Exhausted)
+    }
+
+    fn get(&mut self, frame: Frame) -> Result<&mut State, Failure> {
+        self.slots
+            .get_mut(frame.slot)
+            .filter(|s| s.generation == frame.generation)
+            .ok_or(Failure::Stale)
+    }
+
+    fn retire_slot(&mut self, index: usize) {
+        let s = &mut self.slots[index];
+        s.owner = None;
+        s.readers.fill(None);
+        if s.active.is_none() {
+            self.bytes[index].0.fill(0)
+        }
+    }
+
+    pub(crate) fn retire(&mut self, id: EntityId) {
+        for slot in 0..TOTAL {
+            let s = &mut self.slots[slot];
+            if s.owner.is_some_and(|o| o.entity() == id) {
+                self.retire_slot(slot);
+            } else {
+                for r in &mut s.readers {
+                    if r.is_some_and(|c| c.entity() == id) {
+                        *r = None;
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl Kernel {
+    pub fn frames_in_use(&self) -> usize {
+        self.pages
+            .slots
+            .iter()
+            .filter(|s| s.owner.is_some() || s.active.is_some())
+            .count()
+    }
+    pub fn pinned(&self) -> usize {
+        self.pages
+            .slots
+            .iter()
+            .filter(|s| s.active.is_some())
+            .count()
+    }
+
+    pub fn frame_allocate(&mut self, owner: CallerContext) -> Result<Frame, Failure> {
+        if !self.caller_is_live(owner) {
+            return Err(Failure::Stale);
+        }
+        self.pages.allocate(owner, false)
+    }
+
+    pub fn frame_reserved(
+        &mut self,
+        authority: VitalityAuthority,
+        owner: CallerContext,
+    ) -> Result<Frame, Failure> {
+        if !self.authorize_vitality(authority) || !self.caller_is_live(owner) {
+            return Err(Failure::Denied);
+        }
+        self.pages.allocate(owner, true)
+    }
+
+    fn owned(&mut self, caller: CallerContext, frame: Frame) -> Result<&mut State, Failure> {
+        if !self.caller_is_live(caller) {
+            return Err(Failure::Stale);
+        }
+        let s = self.pages.get(frame)?;
+        if s.owner != Some(caller) {
+            return Err(Failure::Denied);
+        }
+        Ok(s)
+    }
+
+    pub fn frame_share(
+        &mut self,
+        owner: CallerContext,
+        frame: Frame,
+        reader: CallerContext,
+    ) -> Result<(), Failure> {
+        if !self.caller_is_live(reader) || owner == reader {
+            return Err(Failure::Denied);
+        }
+        let s = self.owned(owner, frame)?;
+        if s.active.is_some() {
+            return Err(Failure::Busy);
+        }
+        if !s.readers.contains(&Some(reader)) {
+            *s.readers
+                .iter_mut()
+                .find(|x| x.is_none())
+                .ok_or(Failure::Exhausted)? = Some(reader);
+        }
+        Ok(())
+    }
+
+    pub fn frame_unshare(
+        &mut self,
+        owner: CallerContext,
+        frame: Frame,
+        reader: CallerContext,
+    ) -> Result<(), Failure> {
+        let s = self.owned(owner, frame)?;
+        *s.readers
+            .iter_mut()
+            .find(|x| **x == Some(reader))
+            .ok_or(Failure::Denied)? = None;
+        Ok(())
+    }
+
+    pub fn frame_read(&self, who: CallerContext, frame: Frame) -> Result<&[u8], Failure> {
+        if !self.caller_is_live(who) {
+            return Err(Failure::Stale);
+        }
+        let s = &self.pages.slots[frame.slot];
+        if s.generation != frame.generation {
+            return Err(Failure::Stale);
+        }
+        if s.active.is_some() {
+            return Err(Failure::Busy);
+        }
+        if s.owner == Some(who) || s.readers.contains(&Some(who)) {
+            Ok(&self.pages.bytes[frame.slot].0)
+        } else {
+            Err(Failure::Denied)
+        }
+    }
+
+    pub fn frame_write(
+        &mut self,
+        owner: CallerContext,
+        frame: Frame,
+    ) -> Result<&mut [u8], Failure> {
+        let s = self.owned(owner, frame)?;
+        if s.active.is_some() || s.readers.iter().any(Option::is_some) {
+            return Err(Failure::Busy);
+        }
+        Ok(&mut self.pages.bytes[frame.slot].0)
+    }
+
+    pub fn frame_release(&mut self, owner: CallerContext, frame: Frame) -> Result<(), Failure> {
+        self.owned(owner, frame)?;
+        self.pages.retire_slot(frame.slot);
+        Ok(())
+    }
+
+    pub fn pin(
+        &mut self,
+        owner: CallerContext,
+        frame: Frame,
+        length: usize,
+        direction: Direction,
+    ) -> Result<Ticket, Failure> {
+        if !(1..=PAGE_SIZE).contains(&length) {
+            return Err(Failure::Bounds);
+        }
+        self.frame_write(owner, frame)?;
+        let transfer = self.pages.next;
+        self.pages.next = transfer.checked_add(1).ok_or(Failure::Exhausted)?;
+        let ticket = Ticket {
+            frame,
+            transfer,
+            length,
+            direction,
+        };
+        let s = self.pages.get(frame)?;
+        s.active = Some(ticket);
+        s.issued = false;
+        Ok(ticket)
+    }
+
+    fn claim(&mut self, ticket: Ticket, direction: Direction) -> Result<usize, Failure> {
+        let s = self.pages.get(ticket.frame)?;
+        if s.owner.is_none() || s.active != Some(ticket) || s.issued {
+            return Err(Failure::Stale);
+        }
+        if ticket.direction != direction {
+            return Err(Failure::Denied);
+        }
+        s.issued = true;
+        Ok(ticket.frame.slot)
+    }
+
+    pub fn transfer_out(&mut self, ticket: Ticket) -> Result<&[u8], Failure> {
+        let slot = self.claim(ticket, Direction::ToDevice)?;
+        Ok(&self.pages.bytes[slot].0[..ticket.length])
+    }
+
+    pub fn transfer_in(&mut self, ticket: Ticket) -> Result<&mut [u8], Failure> {
+        let slot = self.claim(ticket, Direction::FromDevice)?;
+        Ok(&mut self.pages.bytes[slot].0[..ticket.length])
+    }
+
+    /// The trusted transport settles only after the borrow ends or the
+    /// endpoint has acknowledged quiescence. No bus master is granted a page.
+    pub fn settle(&mut self, ticket: Ticket) -> Result<Settlement, Failure> {
+        let s = self.pages.get(ticket.frame)?;
+        if s.active != Some(ticket) {
+            return Err(Failure::Stale);
+        }
+        s.active = None;
+        let issued = core::mem::take(&mut s.issued);
+        if s.owner.is_none() {
+            self.pages.bytes[ticket.frame.slot].0.fill(0);
+            Ok(Settlement::Retired)
+        } else if issued {
+            Ok(Settlement::Delivered)
+        } else {
+            Ok(Settlement::Cancelled)
+        }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reader_grants_end_before_write_and_cannot_follow_reused_identity() {
+        let mut k = Kernel::new();
+        let a = k.mint_vitality().unwrap();
+        let (owner, _) = k.admit(a, EntityId(100)).unwrap();
+        let (r, _) = k.admit(a, EntityId(101)).unwrap();
+        let f = k.frame_allocate(owner).unwrap();
+        let bytes = k.frame_write(owner, f).unwrap();
+        assert_eq!(bytes.as_ptr() as usize % PAGE_SIZE, 0);
+        bytes[0] = 42;
+        k.frame_share(owner, f, r).unwrap();
+        assert_eq!(k.frame_read(r, f).unwrap()[0], 42);
+        assert_eq!(k.frame_write(r, f), Err(Failure::Denied));
+        assert_eq!(k.frame_write(owner, f), Err(Failure::Busy));
+        assert_eq!(
+            k.pin(owner, f, 1, Direction::FromDevice),
+            Err(Failure::Busy)
+        );
+        k.frame_unshare(owner, f, r).unwrap();
+        assert_eq!(k.frame_read(r, f), Err(Failure::Denied));
+        k.frame_share(owner, f, r).unwrap();
+        let (new, _) = k.admit(a, r.entity()).unwrap();
+        assert_eq!(k.frame_read(new, f), Err(Failure::Denied));
+        assert_eq!(k.frame_read(r, f), Err(Failure::Stale));
+        k.frame_write(owner, f).unwrap()[0] = 3;
+        k.frame_release(owner, f).unwrap();
+        assert_eq!(k.frames_in_use(), 0);
+    }
+
+    #[test]
+    fn exhaustion_preserves_reserve_and_a_retiring_transfer_never_aliases() {
+        let mut k = Kernel::new();
+        let a = k.mint_vitality().unwrap();
+        let (mut peer, _) = k.admit(a, EntityId(200)).unwrap();
+        for _ in 0..256 {
+            let (o, _) = k.admit(a, EntityId(201)).unwrap();
+            let f = k.frame_allocate(o).unwrap();
+            for _ in 1..ORDINARY {
+                k.frame_allocate(peer).unwrap();
+            }
+            assert_eq!(k.frame_allocate(o), Err(Failure::Exhausted));
+            let reserve = k.frame_reserved(a, peer).unwrap();
+            assert_eq!(k.frame_reserved(a, peer), Err(Failure::Exhausted));
+            let ticket = k.pin(o, f, 16, Direction::FromDevice).unwrap();
+            assert_eq!(k.transfer_out(ticket), Err(Failure::Denied));
+            k.transfer_in(ticket).unwrap().fill(0xA5);
+            assert_eq!(k.transfer_in(ticket), Err(Failure::Stale));
+            assert_eq!(k.frame_read(o, f), Err(Failure::Busy));
+            assert!(k.revoke_entity(a, o.entity()));
+            assert_eq!(k.pinned(), 1);
+            assert_eq!(k.frames_in_use(), TOTAL);
+            assert_eq!(k.frame_allocate(peer), Err(Failure::Exhausted));
+            assert_eq!(k.settle(ticket), Ok(Settlement::Retired));
+            let g = k.frame_allocate(peer).unwrap();
+            assert_eq!(g.slot, f.slot);
+            assert_ne!(g.generation, f.generation);
+            assert!(k.frame_read(peer, g).unwrap().iter().all(|x| *x == 0));
+            let newer = k.pin(peer, g, 8, Direction::ToDevice).unwrap();
+            assert_eq!(k.settle(ticket), Err(Failure::Stale));
+            assert_eq!(k.transfer_out(newer).unwrap().len(), 8);
+            assert_eq!(k.settle(newer), Ok(Settlement::Delivered));
+            k.frame_release(peer, reserve).unwrap();
+            assert_eq!(k.pinned(), 0);
+            assert!(k.revoke_entity(a, peer.entity()));
+            assert_eq!(
+                (
+                    k.frames_in_use(),
+                    k.holder_slots_in_use(),
+                    k.capability_slots_in_use()
+                ),
+                (0, 0, 0)
+            );
+            let (next, _) = k.admit(a, EntityId(200)).unwrap();
+            assert_ne!(next, peer);
+            peer = next;
+        }
+    }
+
+    #[test]
+    fn invalid_bounds_and_late_cancellation_have_no_effect() {
+        let mut k = Kernel::new();
+        let a = k.mint_vitality().unwrap();
+        let (o, _) = k.admit(a, EntityId(13)).unwrap();
+        let f = k.frame_allocate(o).unwrap();
+        for n in [0, PAGE_SIZE + 1, usize::MAX] {
+            assert_eq!(k.pin(o, f, n, Direction::ToDevice), Err(Failure::Bounds));
+        }
+        let t = k.pin(o, f, 1, Direction::ToDevice).unwrap();
+        assert_eq!(k.settle(t), Ok(Settlement::Cancelled));
+        let t2 = k.pin(o, f, 1, Direction::ToDevice).unwrap();
+        assert_eq!(k.settle(t), Err(Failure::Stale));
+        k.frame_release(o, f).unwrap();
+        assert_eq!(k.transfer_out(t2), Err(Failure::Stale));
+        assert_eq!(k.settle(t2), Ok(Settlement::Retired));
+        assert_eq!(k.frames_in_use(), 0);
+    }
+}

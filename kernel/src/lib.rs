@@ -12,6 +12,7 @@ pub mod arch;
 pub mod caller;
 pub mod capability;
 pub mod core;
+pub mod frames;
 pub mod samples;
 pub mod serial;
 pub mod stillness;
