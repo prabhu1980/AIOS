@@ -31,7 +31,7 @@ RULES = {
     "mapping": r"\b(?:root|l1|l2|l3|leaf|privileged|idt|gdt|tss|prepare_pool|install_descriptors|identity|switch_root|aios_aa64_enter|aios_task_enter)\b",
     "dispatch": r"\b(?:prepare_tasks|reset_task|task_call|TaskOp|DispatchBank|Workers|install_workers|user_stack_top|account_tick|aios_aa64_task_tick|aios_x86_64_timer_handler)\b",
     "time": r"\b(?:on_timer_irq|arm_timer_irq|irq_ticks|read_ticks|wait_after|wake_armed|exception_level|idle_once|enter_stillness|halt|watchdog::\w+|time::ticks)\b",
-    "authority": r"\b(?:VitalityAuthority|CallerContext|mint_vitality|authorize_vitality|authority|admit|revoke_entity|revoke_capability|check_capability|caller_is_live|grant_endpoint|quarantine|release_both)\b",
+    "authority": r"\b(?:VitalityAuthority|CallerContext|mint_vitality|authorize_vitality|authority|delegate_allocation|delegate_reserve|delegate_staging|StagingPort|StagingRight|staging_port|admit|revoke_entity|revoke_capability|check_capability|caller_is_live|grant_endpoint|quarantine|release_both)\b",
     "ipc": r"\b(?:ipc_send|ipc_recv|ipc_recv_band|spanda_send|spanda_recv|grant_stream_read|alloc_stream|stream_read|stream_write|stream_with_mut|release_stream)\b",
     "memory": r"\b(?:frame_\w+|pin|transfer_in|transfer_out|settle|retire_slot)\b",
     "device": r"\b(?:serial::\w+|serial_\w+|DeviceRequest|ConsoleGrants|submit_authorized|bind_endpoint|unbind_endpoint|bind_console|pulse_console)\b",

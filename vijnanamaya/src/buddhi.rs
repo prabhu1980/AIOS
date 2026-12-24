@@ -175,11 +175,6 @@ impl<C: Copy, A: Copy> BuddhiEngine<C, A> {
             && !self.vairagya.is_admission_frozen()
     }
 
-    /// Authority held by this supervisor.
-    pub const fn authority(&self) -> A {
-        self.authority
-    }
-
     /// Records a live caller. Ordinary circulation reuses this token.
     pub fn remember(&mut self, entity: EntityId, caller: C, capability: CapabilityHandle) -> bool {
         if let Some(bound) = self

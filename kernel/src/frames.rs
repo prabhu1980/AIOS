@@ -4,14 +4,28 @@
 
 use crate::{CallerContext, Kernel, VitalityAuthority};
 use aios_contracts::EntityId;
+use core::ops::Range;
+
+mod staging;
+pub use staging::{StageBuffer, StagingPort, StagingRight};
 
 pub const PAGE_SIZE: usize = 4096;
 pub const ORDINARY: usize = 4;
+const STAGING_SLOT: usize = ORDINARY - 1;
 const TOTAL: usize = ORDINARY + 1;
 const READERS: usize = 3;
 
 #[repr(align(4096))]
 struct Page([u8; PAGE_SIZE]);
+
+/// Startup delegates allocation, never a frame or the right to use another
+/// caller's memory. Repeated grants to one owner share the same live charge.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Allocation {
+    owner: CallerContext,
+    limit: usize,
+    reserved: bool,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Frame {
@@ -22,6 +36,7 @@ pub struct Frame {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Ticket {
     frame: Frame,
+    owner: CallerContext,
     transfer: u64,
     length: usize,
     direction: Direction,
@@ -65,6 +80,7 @@ struct State {
 
 pub(crate) struct Pool {
     slots: [State; TOTAL],
+    staging: Option<CallerContext>,
     next: u64,
     bytes: [Page; TOTAL],
 }
@@ -79,16 +95,12 @@ impl Pool {
                 active: None,
                 issued: false,
             }; TOTAL],
+            staging: None,
             next: 1,
             bytes: [const { Page([0; PAGE_SIZE]) }; TOTAL],
         }
     }
-    fn allocate(&mut self, owner: CallerContext, reserve: bool) -> Result<Frame, Failure> {
-        let range = if reserve {
-            ORDINARY..TOTAL
-        } else {
-            0..ORDINARY
-        };
+    fn allocate(&mut self, owner: CallerContext, range: Range<usize>) -> Result<Frame, Failure> {
         for slot in range {
             let s = &mut self.slots[slot];
             if s.owner.is_none() && s.active.is_none() && s.generation < u64::MAX {
@@ -120,6 +132,9 @@ impl Pool {
     }
 
     pub(crate) fn retire(&mut self, id: EntityId) {
+        if self.staging.is_some_and(|owner| owner.entity() == id) {
+            self.staging = None;
+        }
         for slot in 0..TOTAL {
             let s = &mut self.slots[slot];
             if s.owner.is_some_and(|o| o.entity() == id) {
@@ -151,22 +166,65 @@ impl Kernel {
             .count()
     }
 
-    pub fn frame_allocate(&mut self, owner: CallerContext) -> Result<Frame, Failure> {
-        if !self.caller_is_live(owner) {
-            return Err(Failure::Stale);
-        }
-        self.pages.allocate(owner, false)
-    }
-
-    pub fn frame_reserved(
-        &mut self,
+    /// Issue an ordinary page allowance to one live incarnation.
+    pub fn delegate_allocation(
+        &self,
         authority: VitalityAuthority,
         owner: CallerContext,
-    ) -> Result<Frame, Failure> {
+        limit: usize,
+    ) -> Result<Allocation, Failure> {
         if !self.authorize_vitality(authority) || !self.caller_is_live(owner) {
             return Err(Failure::Denied);
         }
-        self.pages.allocate(owner, true)
+        if !(1..=ORDINARY).contains(&limit) {
+            return Err(Failure::Bounds);
+        }
+        Ok(Allocation {
+            owner,
+            limit,
+            reserved: false,
+        })
+    }
+
+    /// Startup alone can delegate the independent reserve.
+    pub fn delegate_reserve(
+        &self,
+        authority: VitalityAuthority,
+        owner: CallerContext,
+    ) -> Result<Allocation, Failure> {
+        if !self.authorize_vitality(authority) || !self.caller_is_live(owner) {
+            return Err(Failure::Denied);
+        }
+        Ok(Allocation {
+            owner,
+            limit: 1,
+            reserved: true,
+        })
+    }
+
+    /// Allocate only within a delegated bank. A retired page with a pending
+    /// ticket remains charged until settlement, even after frame_release.
+    pub fn frame_allocate(&mut self, right: &Allocation) -> Result<Frame, Failure> {
+        if !self.caller_is_live(right.owner) {
+            return Err(Failure::Stale);
+        }
+        let range = if right.reserved {
+            ORDINARY..TOTAL
+        } else if self.pages.staging.is_some() {
+            0..STAGING_SLOT
+        } else {
+            0..ORDINARY
+        };
+        let used = self.pages.slots[range.clone()]
+            .iter()
+            .filter(|s| {
+                s.owner == Some(right.owner) || s.active.is_some_and(|t| t.owner == right.owner)
+            })
+            .count();
+        if used >= right.limit {
+            return Err(Failure::Exhausted);
+        }
+        self.pages.allocate(right.owner, range)
     }
 
     fn owned(&mut self, caller: CallerContext, frame: Frame) -> Result<&mut State, Failure> {
@@ -267,6 +325,7 @@ impl Kernel {
         self.pages.next = transfer.checked_add(1).ok_or(Failure::Exhausted)?;
         let ticket = Ticket {
             frame,
+            owner,
             transfer,
             length,
             direction,
@@ -345,12 +404,54 @@ mod tests {
     use super::*;
 
     #[test]
+    fn allocation_budget_survives_regrant_and_late_completion_but_not_retirement() {
+        let mut k = Kernel::new();
+        let creator = k.mint_vitality().unwrap();
+        let (owner, _) = k.admit(creator, EntityId(100)).unwrap();
+        let (peer, _) = k.admit(creator, EntityId(101)).unwrap();
+        for invalid in [0, ORDINARY + 1, usize::MAX] {
+            assert_eq!(
+                k.delegate_allocation(creator, owner, invalid),
+                Err(Failure::Bounds)
+            );
+        }
+        let wrong = VitalityAuthority::mint(0);
+        assert_eq!(k.delegate_allocation(wrong, owner, 1), Err(Failure::Denied));
+        assert_eq!(k.delegate_reserve(wrong, owner), Err(Failure::Denied));
+
+        let pages = k.delegate_allocation(creator, owner, 1).unwrap();
+        let again = k.delegate_allocation(creator, owner, 1).unwrap();
+        let spare = k.delegate_reserve(creator, peer).unwrap();
+        let f = k.frame_allocate(&pages).unwrap();
+        assert!(f.slot < ORDINARY);
+        assert_eq!(k.frame_allocate(&again), Err(Failure::Exhausted));
+        let reserved = k.frame_allocate(&spare).unwrap();
+        assert_eq!(reserved.slot, ORDINARY);
+        assert_eq!(k.frame_write(owner, reserved), Err(Failure::Denied));
+        assert_eq!(k.frame_write(peer, f), Err(Failure::Denied));
+        let t = k.pin(owner, f, 1, Direction::ToDevice).unwrap();
+        k.frame_release(owner, f).unwrap();
+        assert_eq!(k.frame_allocate(&pages), Err(Failure::Exhausted));
+        assert_eq!(k.settle(t, None), Ok(Settlement::Retired));
+        let fresh = k.frame_allocate(&pages).unwrap();
+        assert_ne!(fresh, f);
+        assert!(k.revoke_entity(creator, owner.entity()));
+        assert!(k.revoke_entity(creator, peer.entity()));
+        k.admit(creator, owner.entity()).unwrap();
+        k.admit(creator, peer.entity()).unwrap();
+        assert_eq!(k.frame_allocate(&pages), Err(Failure::Stale));
+        assert_eq!(k.frame_allocate(&spare), Err(Failure::Stale));
+        assert_eq!((k.frames_in_use(), k.pinned()), (0, 0));
+    }
+
+    #[test]
     fn reader_grants_end_before_write_and_cannot_follow_reused_identity() {
         let mut k = Kernel::new();
         let a = k.mint_vitality().unwrap();
         let (owner, _) = k.admit(a, EntityId(100)).unwrap();
         let (r, _) = k.admit(a, EntityId(101)).unwrap();
-        let f = k.frame_allocate(owner).unwrap();
+        let pages = k.delegate_allocation(a, owner, 1).unwrap();
+        let f = k.frame_allocate(&pages).unwrap();
         let bytes = k.frame_write(owner, f).unwrap();
         assert_eq!(bytes.as_ptr() as usize % PAGE_SIZE, 0);
         bytes[0] = 42;
@@ -380,13 +481,16 @@ mod tests {
         let (mut peer, _) = k.admit(a, EntityId(200)).unwrap();
         for _ in 0..256 {
             let (o, _) = k.admit(a, EntityId(201)).unwrap();
-            let f = k.frame_allocate(o).unwrap();
+            let pages = k.delegate_allocation(a, o, ORDINARY).unwrap();
+            let other = k.delegate_allocation(a, peer, ORDINARY).unwrap();
+            let protected = k.delegate_reserve(a, peer).unwrap();
+            let f = k.frame_allocate(&pages).unwrap();
             for _ in 1..ORDINARY {
-                k.frame_allocate(peer).unwrap();
+                k.frame_allocate(&other).unwrap();
             }
-            assert_eq!(k.frame_allocate(o), Err(Failure::Exhausted));
-            let reserve = k.frame_reserved(a, peer).unwrap();
-            assert_eq!(k.frame_reserved(a, peer), Err(Failure::Exhausted));
+            assert_eq!(k.frame_allocate(&pages), Err(Failure::Exhausted));
+            let reserve = k.frame_allocate(&protected).unwrap();
+            assert_eq!(k.frame_allocate(&protected), Err(Failure::Exhausted));
             let ticket = k.pin(o, f, 16, Direction::FromDevice).unwrap();
             assert_eq!(k.transfer_out(ticket), Err(Failure::Denied));
             k.transfer_in(ticket).unwrap().fill(0xA5);
@@ -395,9 +499,9 @@ mod tests {
             assert!(k.revoke_entity(a, o.entity()));
             assert_eq!(k.pinned(), 1);
             assert_eq!(k.frames_in_use(), TOTAL);
-            assert_eq!(k.frame_allocate(peer), Err(Failure::Exhausted));
+            assert_eq!(k.frame_allocate(&other), Err(Failure::Exhausted));
             assert_eq!(k.settle(ticket, Some(16)), Ok(Settlement::Retired));
-            let g = k.frame_allocate(peer).unwrap();
+            let g = k.frame_allocate(&other).unwrap();
             assert_eq!(g.slot, f.slot);
             assert_ne!(g.generation, f.generation);
             assert!(k.frame_read(peer, g).unwrap().iter().all(|x| *x == 0));
@@ -427,7 +531,8 @@ mod tests {
         let mut k = Kernel::new();
         let a = k.mint_vitality().unwrap();
         let (o, _) = k.admit(a, EntityId(13)).unwrap();
-        let f = k.frame_allocate(o).unwrap();
+        let pages = k.delegate_allocation(a, o, 1).unwrap();
+        let f = k.frame_allocate(&pages).unwrap();
         for (bound, n) in [(8, 3), (8, 0), (8, 8), (PAGE_SIZE, PAGE_SIZE)] {
             k.frame_write(o, f).unwrap().fill(0xA5);
             let t = k.pin(o, f, bound, Direction::FromDevice).unwrap();
@@ -449,7 +554,8 @@ mod tests {
         let mut k = Kernel::new();
         let a = k.mint_vitality().unwrap();
         let (o, _) = k.admit(a, EntityId(13)).unwrap();
-        let f = k.frame_allocate(o).unwrap();
+        let pages = k.delegate_allocation(a, o, 1).unwrap();
+        let f = k.frame_allocate(&pages).unwrap();
         for completed in [None, Some(9), Some(usize::MAX)] {
             k.frame_write(o, f).unwrap().fill(0xA5);
             let t = k.pin(o, f, 8, Direction::FromDevice).unwrap();
@@ -466,7 +572,7 @@ mod tests {
         k.transfer_in(t).unwrap().fill(0xA5);
         k.frame_release(o, f).unwrap();
         assert_eq!(k.settle(t, None), Ok(Settlement::Retired));
-        let next = k.frame_allocate(o).unwrap();
+        let next = k.frame_allocate(&pages).unwrap();
         assert_eq!(next.slot, f.slot);
         assert_ne!(next.generation, f.generation);
         assert!(k.frame_read(o, next).unwrap().iter().all(|&x| x == 0));
@@ -477,7 +583,8 @@ mod tests {
         let mut k = Kernel::new();
         let a = k.mint_vitality().unwrap();
         let (o, _) = k.admit(a, EntityId(13)).unwrap();
-        let f = k.frame_allocate(o).unwrap();
+        let pages = k.delegate_allocation(a, o, 1).unwrap();
+        let f = k.frame_allocate(&pages).unwrap();
         k.frame_write(o, f).unwrap().fill(0xA5);
         let unissued = k.pin(o, f, 8, Direction::ToDevice).unwrap();
         assert_eq!(k.settle(unissued, Some(8)), Ok(Settlement::Aborted));
@@ -495,7 +602,8 @@ mod tests {
         let mut k = Kernel::new();
         let a = k.mint_vitality().unwrap();
         let (o, _) = k.admit(a, EntityId(13)).unwrap();
-        let f = k.frame_allocate(o).unwrap();
+        let pages = k.delegate_allocation(a, o, 1).unwrap();
+        let f = k.frame_allocate(&pages).unwrap();
         for n in [0, PAGE_SIZE + 1, usize::MAX] {
             assert_eq!(k.pin(o, f, n, Direction::ToDevice), Err(Failure::Bounds));
         }

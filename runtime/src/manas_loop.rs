@@ -753,6 +753,12 @@ mod tests {
     use aios_kernel::Kernel;
 
     fn with_port(check: impl FnOnce(&mut BuddhiPort<'_, KernelAdapter<'_>>)) {
+        with_creation(|port, _| check(port))
+    }
+
+    fn with_creation(
+        check: impl FnOnce(&mut BuddhiPort<'_, KernelAdapter<'_>>, aios_kernel::VitalityAuthority),
+    ) {
         let mut raw = Kernel::new();
         let authority = raw.mint_vitality().unwrap();
         let mut kernel = KernelAdapter::new(&mut raw);
@@ -760,22 +766,25 @@ mod tests {
         let (_, cap_core) = buddhi.admit(&mut kernel, M_CORE, 16).unwrap();
         buddhi.admit(&mut kernel, M_PEER, 16).unwrap();
         let mut clock = StepClock::new(1);
-        check(&mut BuddhiPort {
-            buddhi: &mut buddhi,
-            kernel: &mut kernel,
-            clock: &mut clock,
-            cap_core,
-            peer: M_PEER,
-            delivery: None,
-            last_routed: false,
-            spawned: None,
-        });
+        check(
+            &mut BuddhiPort {
+                buddhi: &mut buddhi,
+                kernel: &mut kernel,
+                clock: &mut clock,
+                cap_core,
+                peer: M_PEER,
+                delivery: None,
+                last_routed: false,
+                spawned: None,
+            },
+            authority,
+        );
     }
 
     #[test]
     fn issued_write_rechecks_live_l1_binding_and_l2_budget_before_journaling() {
         for revoke in [true, false] {
-            with_port(|port| {
+            with_creation(|port, authority| {
                 let mut manas = ManasEngine::new();
                 let mut journal = InMemoryJournal::<1>::new();
                 let now = port.clock.now();
@@ -801,7 +810,7 @@ mod tests {
                     panic!("initial grant")
                 };
                 let expected = if revoke {
-                    assert!(port.kernel.revoke_entity(port.buddhi.authority(), M_CORE));
+                    assert!(port.kernel.revoke_entity(authority, M_CORE));
                     EffectError::Vetoed
                 } else {
                     let drain = IpcMessage {
@@ -946,13 +955,13 @@ mod tests {
     #[test]
     fn stale_or_retired_endpoint_cannot_reconcile_a_verified_delivery() {
         for retire in [false, true] {
-            with_port(|port| {
+            with_creation(|port, authority| {
                 let mut d = approved(port, 93, CadenceBand::Vital);
                 port.issue(&mut d).unwrap();
                 d.complete(port.buddhi.spanda_recv(port.kernel, M_PEER).unwrap())
                     .unwrap();
                 if retire {
-                    assert!(port.kernel.revoke_entity(port.buddhi.authority(), M_PEER));
+                    assert!(port.kernel.revoke_entity(authority, M_PEER));
                     port.buddhi.admit(port.kernel, M_PEER, 16).unwrap();
                     assert_eq!(port.reconcile(&mut d), Err(EffectError::PortRejected));
                 } else {

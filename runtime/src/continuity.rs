@@ -95,6 +95,7 @@ use worker::{invoke, TaskFailure};
 pub struct Service {
     workers: Workers,
     b: Supervisor,
+    staging: Option<aios_kernel::frames::StagingRight>,
     mind: ManasEngine,
     console: Console,
     worker: DiscernedEntity,
@@ -120,13 +121,21 @@ pub struct Service {
 
 impl Service {
     pub fn start(k: &mut Kernel) -> Result<Self, Error> {
-        let mut b = Supervisor::new(k.mint_vitality().ok_or(Error::Admission)?);
+        use aios_vijnanamaya::console_grant::{RX_MAX, TX_MAX};
+        let creator = k.mint_vitality().ok_or(Error::Admission)?;
+        let mut b = Supervisor::new(creator);
         for id in [CLIENT, WORKER, PEER] {
             b.admit(k, id, 64).map_err(|_| Error::Admission)?;
         }
+        // Delegate metadata only. The first staging page is accessed after handoff.
+        let (client, cap) = b.caller(CLIENT).ok_or(Error::Admission)?;
+        let staging = k
+            .delegate_staging(creator, client, cap, RX_MAX, TX_MAX)
+            .map_err(|_| Error::Device)?;
         Ok(Self {
             workers: Workers::default(),
             b,
+            staging: Some(staging),
             mind: ManasEngine::new(),
             console: Console::default(),
             worker: DiscernedEntity::new(WORKER),
@@ -434,8 +443,8 @@ impl Service {
     }
 
     pub fn bind_console(&mut self) -> Result<crate::device_registry::Console, Error> {
-        let (client, _) = self.b.caller(CLIENT).ok_or(Error::Admission)?;
-        crate::device_registry::Console::start(&mut self.b, client).map_err(|_| Error::Device)
+        crate::device_registry::Console::start(self.b.console_policy(CLIENT), &mut self.staging)
+            .map_err(|_| Error::Device)
     }
 
     /// A single bounded grant in each direction. The transport has no
@@ -452,7 +461,12 @@ impl Service {
         }
         let mut input = [0; aios_vijnanamaya::console_grant::RX_MAX];
         let len = port
-            .read(&self.b, k, now, &mut input)
+            .read(
+                self.b.console_policy(CLIENT),
+                k.staging_port(),
+                now,
+                &mut input,
+            )
             .map_err(|_| Error::Device)?;
         let mut data = input[..len].iter().copied();
         let mut out = crate::device_registry::ResponseBuffer::new();
@@ -460,8 +474,14 @@ impl Service {
         if data.next().is_some() {
             return Err(Error::Transport);
         }
-        port.write(&self.b, k, now, sample, out.bytes())
-            .map_err(|_| Error::Output)
+        port.write(
+            self.b.console_policy(CLIENT),
+            k.staging_port(),
+            now,
+            sample,
+            out.bytes(),
+        )
+        .map_err(|_| Error::Output)
     }
 
     /// Begin at the post-handoff boundary. Only IRQ-backed service may use

@@ -9,6 +9,56 @@ use aios_contracts::{
 pub const RX_MAX: usize = 16;
 pub const TX_MAX: usize = 768;
 
+/// A single-subject console view. The holder can neither obtain lifecycle
+/// authority nor modify admission, recovery, cost or direction policy.
+pub struct ConsolePolicy<'a, C: Copy, A: Copy> {
+    engine: &'a mut BuddhiEngine<C, A>,
+    subject: EntityId,
+}
+
+impl<C: Copy, A: Copy> BuddhiEngine<C, A> {
+    pub fn console_policy(&mut self, subject: EntityId) -> ConsolePolicy<'_, C, A> {
+        ConsolePolicy {
+            engine: self,
+            subject,
+        }
+    }
+}
+
+impl<C: Copy, A: Copy> ConsolePolicy<'_, C, A> {
+    pub fn holder(&self) -> Result<(C, CapabilityHandle), DeviceError> {
+        self.engine.caller(self.subject).ok_or(DeviceError::Stale)
+    }
+
+    pub fn bind(self, endpoint: EndpointRef) -> Result<ConsoleGrants, DeviceError> {
+        if endpoint.kind != DeviceKind::Serial
+            || endpoint.backend != Backend::Emulated
+            || self.engine.endpoint(DeviceKind::Serial).is_some()
+            || binding(self.engine, self.subject).is_none()
+        {
+            return Err(DeviceError::Denied);
+        }
+        self.engine.bind_endpoint(endpoint)?;
+        ConsoleGrants::bind(self.engine, self.subject)
+    }
+
+    pub fn issue<'a>(
+        self,
+        grants: &mut ConsoleGrants,
+        endpoint: EndpointRef,
+        op: DeviceOp,
+        now: u64,
+        bytes: &'a [u8],
+    ) -> Result<(DeviceRequest, &'a [u8]), DeviceError> {
+        if self.subject != grants.subject {
+            return Err(DeviceError::Denied);
+        }
+        grants
+            .grant(self.engine, op, now, bytes)?
+            .consume(self.engine, endpoint, now)
+    }
+}
+
 pub struct ConsoleGrants {
     last: u64,
     used: u8,
@@ -131,7 +181,8 @@ mod tests {
     fn readmission_invalidates_the_old_console_binding_and_unissued_permit() {
         for change_slot in [false, true] {
             let mut k = Kernel::new();
-            let mut b = BuddhiEngine::new(k.mint_vitality().unwrap());
+            let creator = k.mint_vitality().unwrap();
+            let mut b = BuddhiEngine::new(creator);
             let client = EntityId(800);
             let ep = EndpointRef {
                 id: crate::ids::SERIAL,
@@ -147,7 +198,7 @@ mod tests {
             let (_, original) = b.admit(&mut k, client, 1).unwrap();
             let mut grants = ConsoleGrants::bind(&b, client).unwrap();
             let held = grants.grant(&b, DeviceOp::Write, 1, b"old").unwrap();
-            assert!(k.revoke_entity(b.authority(), client));
+            assert!(k.revoke_entity(creator, client));
             if change_slot {
                 b.admit(&mut k, EntityId(801), 1).unwrap();
             }
