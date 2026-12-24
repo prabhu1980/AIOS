@@ -206,7 +206,7 @@ class Probe:
         else:
             self.reply(lane, n, expected)
 
-    def status(self, paused=False, holders=3):
+    def status(self, paused=False, holders=3, peer_retired=False):
         self.send("?")
         line = self.read()
         match = STATUS.fullmatch(line)
@@ -224,7 +224,7 @@ class Probe:
         check(tick >= self.tick and quiet >= self.quiet and wakes >= self.wakes,
               f"progress counters regressed: {line}")
         check(stop == paused and gen == self.generation, f"wrong state: {line}")
-        reason = "contained" if holders == 2 else "ok" if gen == 1 else "restarted"
+        reason = "contained" if holders == 2 and not peer_retired else "ok" if gen == 1 else "restarted"
         check(match[13] == reason and credits <= 64, f"invalid service status: {line}")
         check((h, caps, streams, queued, pending) == (holders, holders, 0, 0, 0),
               f"resources did not return to baseline: {line}")
@@ -328,8 +328,30 @@ class Probe:
                       f"tick={self.tick} replies={len(self.sequences)}", flush=True)
                 next_report += 60
 
+    def peer_overrun(self):
+        self.request("B")
+        self.status()
+        n = self.challenge("T")
+        p_sent = self.failure("P", n, 4, "preempted")
+        q_sent, q_recv = self.reply("Q", n, 3)
+        check(q_sent < p_sent < q_recv, "both admissions must precede a reply")
+        retired = re.fullmatch(r"PEER_CONTAINED tick=(\d+)", self.read())
+        check(retired and int(retired[1]) > self.tick, "missing retirement")
+        self.challenge("P")
+        self.expect("UNAVAILABLE")
+        self.request("Q")
+        self.send("!")
+        self.expect("STOPPED")
+        self.send("R")
+        self.expect("RESUMED")
+        self.status(holders=2, peer_retired=True)
+        return (f"K3 PEER PASS arch={self.args.arch} build={self.args.build} "
+                f"replies=4 failed=1 tick={self.tick} captured={self.captured} late={self.missed} lost=0")
+
     def run(self):
         self.start()
+        if self.args.peer_overrun:
+            return self.peer_overrun()
         start = time.monotonic()
         self.send("Q000000000")
         self.expect("REJECTED")
@@ -372,9 +394,12 @@ def main():
     parser.add_argument("--log", type=Path, required=True)
     parser.add_argument("--build", required=True)
     parser.add_argument("--diagnostics", action="store_true")
+    parser.add_argument("--peer-overrun", action="store_true")
     parser.add_argument("--soak", type=int, default=os.getenv("AIOS_SOAK_SECONDS", "0"))
     parser.add_argument("qemu", nargs=argparse.REMAINDER)
     args = parser.parse_args()
+    if args.peer_overrun and not args.diagnostics:
+        parser.error("peer overrun requires diagnostics")
     command = args.qemu[1:] if args.qemu[:1] == ["--"] else args.qemu
     if not command or args.soak < 0 or (args.diagnostics and args.soak):
         parser.error("provide a QEMU command and use a nonnegative soak on normal images only")

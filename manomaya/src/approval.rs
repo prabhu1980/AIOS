@@ -33,7 +33,7 @@ impl EffectScope {
         let local =
             self.target == proposal.entity && self.target_generation == self.subject_generation;
         match proposal.effector {
-            EffectorKind::Vak => true, // The live port resolves the peer at issue.
+            EffectorKind::Vak => bytes.is_empty(), // The live speech port sends only the word.
             EffectorKind::Pani => local,
             EffectorKind::Pada => local && bytes.is_empty(),
             EffectorKind::Payu if proposal.word == 0 => local && bytes.is_empty(),

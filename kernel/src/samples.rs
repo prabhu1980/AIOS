@@ -108,10 +108,12 @@ mod tests {
     fn eight_isolated_delays_and_wrap_retain_every_interrupt_once() {
         let log = Log::new();
         let mut cursor = Cursor::after(0);
-        let delays = [70453, 70826, 71852, 72500, 73668, 75024, 80063, 80778];
+        // 3.6 only recorded the next status at each increase. Model a delayed
+        // drain one tick before each observation. Exact old IRQ times are unknown.
+        let observations = [70453, 70826, 71852, 72212, 73668, 75024, 80063, 80778];
         for t in 1..=84861 {
             log.put(t, t * 100);
-            if !delays.contains(&t) {
+            if !observations.contains(&(t + 1)) {
                 assert!(cursor.drain_from(&log, t).is_ok());
                 assert_eq!(cursor.drain_from(&log, t), Ok(0));
             }

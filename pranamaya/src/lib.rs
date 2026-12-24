@@ -19,6 +19,7 @@ pub trait SerialRegisters {
 pub struct Serial<R> {
     endpoint: EndpointRef,
     client: EntityId,
+    generation: u64,
     registers: R,
     last_request: u64,
 }
@@ -26,14 +27,16 @@ impl<R: SerialRegisters> Serial<R> {
     pub fn attach(
         endpoint: EndpointRef,
         client: EntityId,
+        generation: u64,
         registers: R,
     ) -> Result<Self, DeviceError> {
-        if endpoint.kind != DeviceKind::Serial || endpoint.generation == 0 {
+        if endpoint.kind != DeviceKind::Serial || endpoint.generation == 0 || generation == 0 {
             return Err(DeviceError::Invalid);
         }
         Ok(Self {
             endpoint,
             client,
+            generation,
             registers,
             last_request: 0,
         })
@@ -53,7 +56,7 @@ impl<R: SerialRegisters> DevicePortV1 for Serial<R> {
         req.validate(self.endpoint, data.len(), now)?;
         if data.len() != req.len
             || req.subject != self.client
-            || req.subject_generation != 1
+            || req.subject_generation != self.generation
             || req.attempt != 1
             || req.cost as usize != req.len
             || req.request_id <= self.last_request
@@ -123,6 +126,7 @@ mod tests {
             Serial::attach(
                 ep,
                 client,
+                1,
                 Stub {
                     bytes: b"a!R\n",
                     writes: 0,
@@ -184,6 +188,10 @@ mod tests {
                 ..r
             },
             DeviceRequest { attempt: 2, ..r },
+            DeviceRequest {
+                subject_generation: 2,
+                ..r
+            },
             DeviceRequest { cost: 5, ..r },
             DeviceRequest {
                 endpoint: EndpointRef {

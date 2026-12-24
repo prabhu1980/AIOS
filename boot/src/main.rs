@@ -429,11 +429,15 @@ mod uefi_boot {
             if now == observed {
                 continue;
             }
-            observed = now;
-            if let Err(reason) = service.pulse_console(kernel, now, &mut device) {
-                let _ = writeln!(console, "baremetal failed: foreground {:?}", reason);
-                fail_boot();
-            }
+            // Wait beyond the last I/O grant. The next foreground drain still
+            // reads all intervening IRQ stamps including a preempted task's.
+            observed = match service.pulse_console(kernel, now, &mut device, || kala.sample()) {
+                Ok(last) => last,
+                Err(reason) => {
+                    let _ = writeln!(console, "baremetal failed: foreground {:?}", reason);
+                    fail_boot();
+                }
+            };
             watchdog::pet();
         }
     }

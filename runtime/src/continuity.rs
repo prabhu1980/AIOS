@@ -220,6 +220,16 @@ struct Port<'a> {
     issued: Option<Transfer>,
 }
 
+fn can_exchange(b: &Supervisor, k: &Kernel, id: EntityId) -> bool {
+    b.caller(id).is_some_and(|(caller, cap)| {
+        k.check_capability(
+            caller,
+            cap,
+            aios_contracts::Rights::SEND.union(aios_contracts::Rights::RECV),
+        )
+    })
+}
+
 impl KarmendriyaPort for Port<'_> {
     fn recheck(&self, p: &IntentProposal, scope: &EffectScope) -> DiscernmentVerdict {
         if p.entity != CLIENT
@@ -230,16 +240,9 @@ impl KarmendriyaPort for Port<'_> {
             || scope.subject_generation != 1
             || scope.target != self.target
             || scope.target_generation != self.generation
-            || ![self.target, CLIENT].into_iter().all(|id| {
-                self.b.caller(id).is_some_and(|(caller, cap)| {
-                    (id != self.target || caller == self.recipient)
-                        && self.k.check_capability(
-                            caller,
-                            cap,
-                            aios_contracts::Rights::SEND.union(aios_contracts::Rights::RECV),
-                        )
-                })
-            })
+            || self.b.caller(self.target).map(|v| v.0) != Some(self.recipient)
+            || !can_exchange(self.b, self.k, self.target)
+            || !can_exchange(self.b, self.k, CLIENT)
             || self.b.is_quarantined(self.target)
             || self.b.awaiting_probe(self.target)
         {
@@ -740,7 +743,7 @@ impl Service {
     }
 
     fn recover(&mut self, k: &mut Kernel, out: &mut impl Write) -> Result<(), Error> {
-        if self.dispatch[1].fault().is_some() {
+        if self.dispatch[1].fault().is_some() || !can_exchange(&self.b, k, PEER) {
             // The old Q identity was already retired. Without an independent
             // witness we cannot certify a replacement.
             self.health = Health::Contained;
@@ -816,7 +819,8 @@ impl Service {
         k: &mut Kernel,
         now: u64,
         port: &mut crate::device_registry::Console,
-    ) -> Result<(), Error> {
+        sample: impl FnOnce() -> u64,
+    ) -> Result<u64, Error> {
         if now <= self.tick {
             return Err(Error::Time);
         }
@@ -830,7 +834,7 @@ impl Service {
         if data.next().is_some() {
             return Err(Error::Transport);
         }
-        port.write(&self.b, k, now, out.bytes())
+        port.write(&self.b, k, now, sample, out.bytes())
             .map_err(|_| Error::Output)
     }
 
@@ -1089,6 +1093,24 @@ mod tests {
         );
         assert!(step(&mut s, &mut k, "Q00000007\n").contains("output=8 seq=2 decision=2"));
         assert!(step(&mut s, &mut k, "?\n").contains("frames=0 pinned=0"));
+    }
+
+    #[test]
+    fn revoked_witness_cannot_certify_a_replacement_or_halt_control() {
+        let mut k = Kernel::new();
+        let mut s = Service::start(&mut k).unwrap();
+        step(&mut s, &mut k, "B00000007\n");
+        let (caller, cap) = s.b.caller(PEER).unwrap();
+        assert!(k.revoke_capability(caller, cap));
+        assert!(step(&mut s, &mut k, "F\n").starts_with("STALLED"));
+        let mut log = String::new();
+        for _ in 0..45 {
+            log.push_str(&step(&mut s, &mut k, ""));
+        }
+        assert!(log.contains("CONTAINED gen=1") && !log.contains("RECOVERED"));
+        assert!(s.b.caller(WORKER).is_none() && !k.is_admitted(WORKER));
+        assert_eq!(step(&mut s, &mut k, "!"), "STOPPED\n");
+        assert!(step(&mut s, &mut k, "\n?\n").contains("paused=1"));
     }
 
     #[test]

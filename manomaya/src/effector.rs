@@ -348,6 +348,18 @@ mod tests {
     }
 
     #[test]
+    fn word_only_speech_rejects_an_unused_attachment() {
+        let mut mind = ManasEngine::new();
+        let gate = FixedGate(DiscernmentVerdict::Approve);
+        let p = prop(EffectorKind::Vak, 5);
+        assert_eq!(
+            mind.propose_scoped(&gate, 1, p, LOCAL, b"ignored"),
+            SamkalpaOutcome::Vetoed
+        );
+        let _approved = cleared(mind.propose_scoped(&gate, 1, p, LOCAL, &[]));
+    }
+
+    #[test]
     fn mutation_requires_exact_input_and_current_subject_and_target() {
         let gate = FixedGate(DiscernmentVerdict::Approve);
         let p = prop(EffectorKind::Pani, 0);

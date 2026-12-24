@@ -36,3 +36,25 @@ The [3.5R gate](https://github.com/prabhu1980/AIOS/actions/runs/51526133178) rep
 - **Control.** The chariot distinction in Kaṭha Upaniṣad 1.3.3–6 informed the separation of attention, decision and action. An explicit stop bypasses ordinary deliberation, incomplete input is discarded and resumption requires another frame. Test once with all eleven ordinary focus slots occupied.
 
 These mappings are design interpretations. Release decisions depend on executable observations. The prototype reports queue delay and elapsed IRQ progress. Preemptive task isolation, independent hardware watchdogs, per-task CPU time, physical power consumption, persistent data, distinct bootable rollback images and board qualification remain open. The next stage must preserve this test set.
+
+## 3.7 · Protection and accountability
+
+Compare to integrated 3.6 at `575a96ef`. The engineering changes preserve separate responsibility and a shared trail of observations. Gītā 18.30 informs the distinction among a proposal, permission, execution and verified completion. Gītā 18.20 and Praśna Upaniṣad 3.4 inform the common request history across distinct roles. Kaṭha Upaniṣad 1.3.3–6 informs the separate operator stop path.
+
+| Step | Change | Evidence to require |
+| --- | --- | --- |
+| Interrupts | A 512-entry single-writer log stores each delivered IRQ sequence and sampled counter. A guarded idle transition checks the last observation. | Reproduce eight isolated delays, force a batch of at least nine actual interrupts on both guests, reject overflow and never fabricate extra work. |
+| K4 | Four ordinary aligned pages and a recovery page. Readers share, writers need exclusivity. Pinned pages stay unavailable for reuse until the transfer settles. | Exhaust, retire, refuse stale transfers, scrub, reuse, then check frame and pin counts. |
+| K3 | Two fixed address spaces with guarded stacks, exception return and timer preemption. L2 selects eligible dispatches. A trusted runtime mediates calls and replies. | Verify peer isolation, exception code and location, independent peer service, recovery with a new generation, failed probe retirement and the other lane overrunning. |
+| D6 | One pending approval per subject with immutable evidence, operation, cost, target generation, payload and deadline. | Check all five effectors against changed verdicts on the host. Exercise word-only Vāk on the live guest. A refusal cannot count as accepted work or abandon its sibling. |
+| L4 P0 | The emulated COM1 or PL011 endpoint receives one bounded read and write window per clock sample through a scoped register interface. | Test grants after readmission, partial transfer cleanup, a fresh transmit sample after preemption, and normal operation through the serial registry. |
+| Joint audit | Recheck the witness's actual IPC rights before starting recovery. | With no eligible witness, contain the failure and retain operator control. Count every admitted request exactly once, including exceptions. |
+
+Qualification requires both CPU targets, a clean build, all 3.5R and 3.6 controls, a matched host IPC comparison and extended mixed trials. See [the test procedure](TESTING_AND_QEMU.md). The local comparison uses a 5% guard on the median paired change in raw IPC time including p99 batch means. The host measures the IPC path only.
+
+### Boundaries of the evidence
+
+- User computations are fixed, one-shot calls. Preemption ends the call. The supervisor is protected from the workers and remains privileged alongside the kernel. General resumable processes and a separately isolated supervisor process remain open.
+- The page pools are reserved in the image. They do not manage all physical RAM. Pinned-transfer settlement models a quiesced device. The live serial port is polled, with no DMA or bus mastering. L4 runs as trusted safe Rust with a narrow interface. Further driver isolation and the rest of Prāṇamaya remain open.
+- Deadlines use sampled ticks. The dispatch budget measures delivered interrupts. A transmit grant is timed at issue. Neither this grant nor a UART write proves end-to-end delivery to a physical user. The original eight delays can only be located within 3.6 status intervals.
+- Q has a bounded restart path. P can be retired independently while Q continues. A general restart policy, persistent storage, SMP, physical timing, independent watchdog hardware and boot rollback remain outside this stage.

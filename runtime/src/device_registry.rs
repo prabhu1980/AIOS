@@ -43,7 +43,8 @@ impl Console {
             kind: DeviceKind::Serial,
             backend: Backend::Emulated,
         };
-        let port = Serial::attach(ep, client.entity(), Uart)?;
+        let (_, cap) = b.caller(client.entity()).ok_or(DeviceError::Denied)?;
+        let port = Serial::attach(ep, client.entity(), cap.generation, Uart)?;
         Ok(Self(Registry::bind(b, client, port)?))
     }
 
@@ -60,13 +61,20 @@ impl Console {
         &mut self,
         b: &Supervisor,
         k: &mut Kernel,
-        now: u64,
+        read_at: u64,
+        sample: impl FnOnce() -> u64,
         text: &[u8],
-    ) -> Result<(), DeviceError> {
-        if !text.is_empty() {
-            self.0.transfer(b, k, now, None, text)?;
+    ) -> Result<u64, DeviceError> {
+        if text.is_empty() {
+            return Ok(read_at);
         }
-        Ok(())
+        // Processing can consume several real IRQs. Authorize TX at issue.
+        let now = sample();
+        if now < read_at {
+            return Err(DeviceError::Expired);
+        }
+        self.0.transfer(b, k, now, None, text)?;
+        Ok(now)
     }
 }
 
@@ -99,9 +107,17 @@ impl<P: DevicePortV1> Registry<P> {
             DeviceOp::Write
         };
         let grant = self.grants.grant(b, op, now, tx)?;
-        if !k.caller_is_live(self.live)
-            || b.caller(self.live.entity()).map(|v| v.0) != Some(self.live)
-        {
+        if !b.caller(self.live.entity()).is_some_and(|(caller, cap)| {
+            caller == self.live
+                && k.check_capability(
+                    caller,
+                    cap,
+                    match op {
+                        DeviceOp::Read => aios_contracts::Rights::RECV,
+                        DeviceOp::Write => aios_contracts::Rights::SEND,
+                    },
+                )
+        }) {
             return Err(DeviceError::Stale);
         }
         let (request, expected) = grant.consume(b, self.port.endpoint(), now)?;
@@ -204,6 +220,59 @@ mod tests {
     }
 
     #[test]
+    fn fresh_tx_after_preemption_uses_the_new_window_without_replaying_io() {
+        let mut k = Kernel::new();
+        let mut b = Supervisor::new(k.mint_vitality().unwrap());
+        let (c, cap) = b.admit(&mut k, EntityId(800), 1).unwrap();
+        let mut console = Console::start(&mut b, c).unwrap();
+        let mut rx = [0; RX_MAX];
+        assert_eq!(console.read(&b, &mut k, 7, &mut rx), Ok(0));
+        assert_eq!(console.write(&b, &mut k, 7, || 10, b"ok"), Ok(10));
+        assert_eq!(
+            console.write(&b, &mut k, 7, || 10, b"again"),
+            Err(DeviceError::Busy)
+        );
+        assert_eq!(
+            console.write(&b, &mut k, 7, || 6, b"old"),
+            Err(DeviceError::Expired)
+        );
+        assert!(k.revoke_capability(c, cap));
+        assert_eq!(
+            console.write(&b, &mut k, 11, || 11, b"late"),
+            Err(DeviceError::Stale)
+        );
+        assert_eq!((k.frames_in_use(), k.pinned()), (0, 0));
+    }
+
+    #[test]
+    fn rebind_routes_only_the_new_client_to_the_replacement_serial_port() {
+        let mut k = Kernel::new();
+        let mut b = Supervisor::new(k.mint_vitality().unwrap());
+        let client = EntityId(800);
+        let (c, cap) = b.admit(&mut k, client, 1).unwrap();
+        let mut first = Console::start(&mut b, c).unwrap();
+        let ep = b.endpoint(DeviceKind::Serial).unwrap();
+        assert!(k.revoke_entity(b.authority(), client));
+        let (new, fresh) = b.admit(&mut k, client, 1).unwrap();
+        assert_ne!(fresh.generation, cap.generation);
+        assert_eq!(
+            first.write(&b, &mut k, 1, || 1, b"old"),
+            Err(DeviceError::Stale)
+        );
+        assert!(b.unbind_endpoint(ep));
+        let new_ep = EndpointRef {
+            generation: 2,
+            ..ep
+        };
+        let p = Serial::attach(new_ep, client, fresh.generation, Echo(true)).unwrap();
+        let mut registry = Registry::bind(&mut b, new, p).unwrap();
+        let mut rx = [0; RX_MAX];
+        assert_eq!(registry.transfer(&b, &mut k, 2, Some(&mut rx), &[]), Ok(1));
+        assert_eq!(registry.transfer(&b, &mut k, 2, None, b"new"), Ok(3));
+        assert_eq!((k.frames_in_use(), k.pinned()), (0, 0));
+    }
+
+    #[test]
     fn j5_uart_reserve_survives_ordinary_exhaustion_and_rejects_retired_client() {
         let mut k = Kernel::new();
         let mut b = Supervisor::new(k.mint_vitality().unwrap());
@@ -214,7 +283,7 @@ mod tests {
             kind: DeviceKind::Serial,
             backend: Backend::Emulated,
         };
-        let p = Serial::attach(ep, c.entity(), Echo(true)).unwrap();
+        let p = Serial::attach(ep, c.entity(), 1, Echo(true)).unwrap();
         let mut registry = Registry::bind(&mut b, c, p).unwrap();
         for _ in 0..aios_kernel::frames::ORDINARY {
             k.frame_allocate(c).unwrap();
@@ -247,10 +316,10 @@ mod tests {
             kind: DeviceKind::Serial,
             backend: Backend::Simulation,
         };
-        let sim = Serial::attach(ep, c.entity(), Echo(false)).unwrap();
+        let sim = Serial::attach(ep, c.entity(), 1, Echo(false)).unwrap();
         assert!(Registry::bind(&mut b, c, sim).is_err());
         ep.backend = Backend::Emulated;
-        let p = Serial::attach(ep, c.entity(), Echo(false)).unwrap();
+        let p = Serial::attach(ep, c.entity(), 1, Echo(false)).unwrap();
         let mut registry = Registry::bind(&mut b, c, p).unwrap();
         assert_eq!(
             registry.transfer(&b, &mut k, 2, None, b"fail"),

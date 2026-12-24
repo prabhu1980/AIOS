@@ -1,6 +1,6 @@
 # AIOS
 
-Experimental Rust operating system with a policy-free kernel, a supervisor and a coordinating mind. Cycle 3.6 is a single-core UEFI prototype for two QEMU machines.
+Experimental Rust operating system with a policy-free kernel, a supervisor and a coordinating mind. Cycle 3.7 is a single-core UEFI prototype for two QEMU machines. Two short-lived user contexts run under a trusted supervisor.
 
 Made by Purpledrops from heaven.
 
@@ -13,10 +13,10 @@ AIOS grows **inside-out** through five Pañca Kośa layers. The core stays still
 | L1 | **Ānandamaya** | Ultra-minimal `no_std` microkernel and UEFI A/B boot stub (*Śiva / Hiraṇyagarbha*). Non-aliasing `u64` capability handles, sealed caller identity, isolated `12×4×16` cadence rings, zero-copy `stream_with_mut`, monotonic time, and true idle stillness (`HLT` / `WFI`). |
 | L2 | **Vijñānamaya** | Intuition & discernment sheath (*Śakti / Buddhi* over pure `Ojas` energy): `Pramāṇa`, `Vairāgya`, `Viveka`, `Pratyakṣa`, `Niścaya` 5-rung recovery, 5-fold `Pratibhā` reflexes, and fail-closed `DiscernmentGate`. Implemented in `vijnanamaya/`. |
 | L3 | **Manomaya** | Coordinating mind and memory: Tri-Guṇa governor, 5 *Jñānendriyas* & 5 *Karmendriyas*, 5 *Citta-vṛttis*, `11+1` *Ekāgratā* focus table, type-sealed `ApprovedIntent`, four in-memory *Smṛti* classes, and checksummed `MemoryJournal`. Implemented in `manomaya/`. |
-| L4 | **Prāṇamaya** | Outer energy / real hardware driver expansion maturing alongside Cycles 3.5–5 (`Ojas` core energy mechanics live inside L2 today). |
+| L4 | **Prāṇamaya** | P0 serial transport over scoped, polled UART access in QEMU. L2 budgets each direction. L1 retains the hardware access and frame pool. |
 | L5 | **Annamaya** | Outer world: human shell, compositor, daily apps, opt-in networks, direct human override. Planned for Cycle 5. |
 
-L1 carries no UI, model weights or user records. L1–L3 each depend only on `aios-contracts` in production. The architecture HAL and UEFI entry use low-level unsafe operations. The kernel logic modules, contracts, L2, L3 and runtime forbid unsafe code.
+L1 carries no UI, model weights or user records. L1–L4 each depend only on `aios-contracts` in production. The architecture HAL and UEFI entry use low-level unsafe operations. The kernel logic modules, contracts, L2, L3, L4 and runtime forbid unsafe code.
 
 See [engineering evidence](docs/STAGES.md) for active gates. Memory and slot verdicts are in RAM. The two EFI paths currently contain the same image.
 
@@ -44,6 +44,7 @@ The Rust toolchain is pinned in `rust-toolchain.toml`. Pure logic crates forbid 
 | 3.5 | 0.3.5 | Bare-metal grounding (`ExitBootServices`, IDT/PIC/PIT, `VBAR_EL1`/GICv2/CNTV, watchdog, live `KalaClock` & `stillness::run_cycle`) + *Viparyaya* containment & *Satyam* coherence |
 | 3.5R | 0.3.5-r.1 | Reproduce nine gaps and separate component, pair and integrated tests |
 | 3.6 | 0.3.6 | Retained supervisor and mind, live console, matched IPC receipts, elapsed budgets and recovery probes |
+| 3.7 | 0.3.7 | Protected workers, interrupt accounting, bounded frame ownership, one-use effect approvals and the first L4 serial port |
 | 4 | 0.4 | VirtIO/NVMe drivers, disk-backed *Smṛti*, attestation, SMP, self-coding |
 | 5 | 0.5 | Annamaya shell, compositor, daily apps |
 
@@ -56,6 +57,7 @@ boot/         UEFI A/B boot stub, ExitBootServices, live stillness::run_cycle
 kernel/       L1 Ānandamaya microkernel, HAL interrupts/timers, watchdog, stillness
 vijnanamaya/  L2 Buddhi intuition, discernment, supervision, and 5-rung ascent
 manomaya/     L3 Tri-Guṇa mind, 5+5 Indriyas, focus table, 4-class Smṛti & effector
+pranamaya/    L4 P0 bounded serial adapter
 runtime/      Seed entities, HardwareKalaClock, storage, console, live Cycle 2 & 3 loops
 tests/        Host, lint, boundary, toolchain, and headless QEMU runners
 ```

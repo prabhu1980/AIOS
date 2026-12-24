@@ -124,6 +124,11 @@ run_guest() {
   fi
   if [[ "${AIOS_DIAGNOSTICS:-0}" == 1 ]]; then
     require_markers "$log"
+    local peer_log="${log%.log}-peer.log"
+    python3 "$ROOT/tests/serial_guest.py" --arch "$arch" --log "$peer_log" \
+      --build "$AIOS_BUILD_ID" --diagnostics --peer-overrun -- "$@"
+    require_markers "$peer_log"
+    sha256sum "$peer_log"
   fi
 }
 
