@@ -90,33 +90,34 @@ It calls L1 only through sealed `CallerContext` and boot-minted `VitalityAuthori
 
 ## L3 · Manomaya — mind and memory
 
-Manomaya holds four durable classes:
+Manomaya lives in the standalone `manomaya` crate (`#![no_std]`, `#![forbid(unsafe_code)]`, deps = `{aios-contracts}` only). It holds four durable *Smṛti* state classes:
 
-- `os-immutable`
-- `user-durable`
-- `service-state`
-- `ephemeral-scratch`
+- `os-immutable` (`8 × 256 B`, sealed once)
+- `user-durable` (`16 × 256 B`, `Pramāṇa`-only + checksummed `MemoryJournal`)
+- `service-state` (`12 × 256 B`, generation/age-checked, purged on exit)
+- `ephemeral-scratch` (`8 × 512 B`, non-persistable, zero-scrubbed on `Nidrā`/`Tamas`/exit)
 
-Cycle 1 writes one `user-durable` record through the runtime storage abstraction. That record stays outside L1. The Tri-Guṇa mind and focus governor arrive in Cycle 3.
+It coordinates Tri-Guṇa balance (`Sattva` / `Rajas` / `Tamas`), 5 *Jñānendriyas* (`Śrotra`, `Tvak`, `Cakṣus`, `Rasanā`, `Ghrāṇa`), 5 *Karmendriyas* (`Vāk`, `Pāṇi`, `Pāda`, `Pāyu`, `Upastha`), 5 *Citta-vṛttis*, `11 + 1` *Ekāgratā* focus (with unconditional `Tvak` human override), and type-sealed `ApprovedIntent` tokens minted solely by live L2 `DiscernmentGate`. Cycle 3 runs live in both `x86_64` and `AArch64` QEMU boots (`AIOS_CYCLE3_COMPLETE`).
 
 ## L4 · Prāṇamaya — vital currents
 
-The pure energy (`Ojas`) and rhythm mechanics live in Vijñānamaya's core seam today while outer vitality / driver expansion matures alongside Cycle 3–5.
+The pure energy (`Ojas`) and rhythm mechanics live in Vijñānamaya's core seam today while outer vitality / driver expansion matures alongside Cycle 3.5–5.
 
 ## L5 · Annamaya — outer world
 
-Annamaya is the human and device surface. Cycle 1 uses a serial text console only. Compositor, apps, and networks mature in Cycle 5.
+Annamaya is the human and device surface. Cycle 1–3 use a serial text console only. Compositor, apps, and networks mature in Cycle 5.
 
 ## Crate map
 
 | Crate | Layer | Responsibility |
 | --- | --- | --- |
-| `contracts` | All | Shared `no_std` types and state machines |
-| `boot` | L1 | UEFI entry and A/B stub |
+| `contracts` | All | Shared `no_std` types (`vijnana`, `manas`, capabilities, rings, streams) |
+| `boot` | L1 | UEFI entry and A/B stub (`AIOS_CYCLE2_COMPLETE`, `AIOS_CYCLE3_COMPLETE`) |
 | `kernel` | L1 | HAL, stillness, capabilities, rings, streams, revocation |
-| `vijnanamaya` | L2 | *Buddhi* intuition & discernment sheath over pure `Ojas` energy |
-| `runtime` | L2/L5 seed | Sample entity, supervisor, storage, console text, Cycle 2 loop |
+| `vijnanamaya` | L2 | *Buddhi* intuition, `DiscernmentGate`, supervision over pure `Ojas` energy |
+| `manomaya` | L3 | Tri-Guṇa mind, 5+5 Indriyas, focus table, 4-class *Smṛti*, effector dispatcher |
+| `runtime` | L2/L3/L5 seed | Sample entity, storage, console text, live Cycle 2 & Cycle 3 loops |
 
 ## Unsafe policy
 
-`unsafe` lives in HAL seams: port I/O, MMIO, interrupt tables, and UEFI table walks. Each block carries a `// SAFETY:` comment. Pure logic crates `contracts`, kernel logic modules, `vijnanamaya`, and `runtime` use `#![forbid(unsafe_code)]`.
+`unsafe` lives in HAL seams: port I/O, MMIO, interrupt tables, and UEFI table walks. Each block carries a `// SAFETY:` comment. Pure logic crates `contracts`, kernel logic modules, `vijnanamaya`, `manomaya`, and `runtime` use `#![forbid(unsafe_code)]`.

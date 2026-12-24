@@ -39,6 +39,7 @@ require_markers() {
     "manomaya: vikalpa deferred"
     "manomaya: smrti journal verified"
     "manomaya: karmendriya cycle ok"
+    "manomaya: all indriyas and smrti live"
     "manomaya: nidra scrub ok"
     "manomaya: functional layer verified"
     "AIOS status: manomaya functional sheath healthy"

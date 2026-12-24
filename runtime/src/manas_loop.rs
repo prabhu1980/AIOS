@@ -111,8 +111,9 @@ pub fn run_manomaya_loop<P: Platform, K: SeedKernel>(
     authority: K::Authority,
 ) -> bool {
     let baseline_holders = kernel.holder_slots_in_use();
+    let baseline_streams = kernel.stream_slots_in_use();
     let mut buddhi = BuddhiEngine::new(authority);
-    let Ok((_, cap_core)) = buddhi.admit(kernel, M_CORE, 16) else {
+    let Ok((core_caller, cap_core)) = buddhi.admit(kernel, M_CORE, 16) else {
         return fail(platform, "manomaya failed: admit core");
     };
     if buddhi.admit(kernel, M_PEER, 16).is_err() {
@@ -120,15 +121,25 @@ pub fn run_manomaya_loop<P: Platform, K: SeedKernel>(
         return fail(platform, "manomaya failed: admit peer");
     }
 
-    let ok = run_inner(platform, kernel, authority, &mut buddhi, cap_core);
+    let ok = run_inner(
+        platform,
+        kernel,
+        authority,
+        &mut buddhi,
+        core_caller,
+        cap_core,
+    );
 
     // Cleanly release temporary Cycle 3 entities back to L1 Hiranyagarbha.
     let _ = kernel.revoke_entity(authority, M_CHILD);
     let _ = kernel.revoke_entity(authority, M_PEER);
     let _ = kernel.revoke_entity(authority, M_CORE);
 
-    if ok && kernel.holder_slots_in_use() != baseline_holders {
-        return fail(platform, "manomaya failed: holder leak");
+    if ok
+        && (kernel.holder_slots_in_use() != baseline_holders
+            || kernel.stream_slots_in_use() != baseline_streams)
+    {
+        return fail(platform, "manomaya failed: slot leak");
     }
     ok
 }
@@ -138,6 +149,7 @@ fn run_inner<P: Platform, K: SeedKernel>(
     kernel: &mut K,
     authority: K::Authority,
     buddhi: &mut BuddhiEngine<K::Caller, K::Authority>,
+    core_caller: K::Caller,
     cap_core: CapabilityHandle,
 ) -> bool {
     let mut manas = ManasEngine::new();
@@ -331,6 +343,106 @@ fn run_inner<P: Platform, K: SeedKernel>(
     }
     let _ = port.kernel.revoke_entity(authority, M_CHILD);
     platform.writeln("manomaya: karmendriya cycle ok");
+
+    // 6b. Caksus zero-copy stream_with_mut, Rasana service-state, Ghrana scent, explicit Payu.
+    let Some(frame) = port.kernel.alloc_stream(core_caller) else {
+        return fail(platform, "manomaya failed: caksus alloc");
+    };
+    let written = port.kernel.stream_with_mut(core_caller, frame, |buf, len| {
+        let payload = b"caksus:frame";
+        buf[..payload.len()].copy_from_slice(payload);
+        *len = payload.len();
+        payload.len()
+    });
+    if written != Ok(12)
+        || port.kernel.stream_read(core_caller, frame) != Ok(b"caksus:frame".as_slice())
+    {
+        let _ = port.kernel.release_stream(core_caller, frame);
+        return fail(platform, "manomaya failed: caksus stream");
+    }
+    let _ = port.kernel.release_stream(core_caller, frame);
+
+    let now = port.clock.now();
+    for (channel, band, trace_id, source) in [
+        (
+            SensoryChannel::Caksus,
+            CadenceBand::Intelligence,
+            16u64,
+            EpistemicSource::Pratyaksha,
+        ),
+        (
+            SensoryChannel::Rasana,
+            CadenceBand::Intelligence,
+            17u64,
+            EpistemicSource::Pratyaksha,
+        ),
+        (
+            SensoryChannel::Ghrana,
+            CadenceBand::Vital,
+            18u64,
+            EpistemicSource::Pratyaksha,
+        ),
+    ] {
+        let ev = SensoryEvent {
+            channel,
+            source_entity: M_CORE,
+            band,
+            trace_id,
+            word: 1,
+            tick: now,
+            epistemic: source,
+            well_formed: true,
+        };
+        let Ok(p) = manas.perceive_event(&ev) else {
+            return fail(platform, "manomaya failed: indriya perceive");
+        };
+        if p.band != band || p.vritti != Vritti::Pramana {
+            return fail(platform, "manomaya failed: indriya classify");
+        }
+    }
+    if manas
+        .memory_mut()
+        .write_service_state(5, M_CORE, 2, now, b"svc:ok")
+        .is_err()
+        || manas.memory().read_service_state(5, 2, now).map(|(b, _)| b) != Ok(b"svc:ok".as_slice())
+        || manas.memory().read_service_state(5, 3, now) != Err(MemoryError::StaleOrCorrupt)
+    {
+        return fail(platform, "manomaya failed: service-state");
+    }
+    // Drain the 3 new focus items cleanly across pulses before explicit Payu + Nidra.
+    while manas.focus().normal_count() > 0 {
+        let _ = manas.step(false, false);
+    }
+    if manas
+        .memory_mut()
+        .write_scratch(98, M_CORE, 1, now, Vritti::Vikalpa, b"payu:tmp")
+        .is_err()
+    {
+        return fail(platform, "manomaya failed: payu seed");
+    }
+    let _ = manas.step(false, false);
+    let payu_prop = IntentProposal {
+        entity: M_CORE,
+        effector: EffectorKind::Payu,
+        band: CadenceBand::Vital,
+        vritti: Vritti::Pramana,
+        source: EpistemicSource::Pratyaksha,
+        risk_override: Some(RiskLevel::BoundedWrite),
+        cost: 1,
+        trace_id: 19,
+        word: 0,
+    };
+    let SamkalpaOutcome::Cleared(payu_approved) = manas.propose_and_discern(port.buddhi, payu_prop)
+    else {
+        return fail(platform, "manomaya failed: payu discern");
+    };
+    if manas.execute_approved(payu_approved, &mut port, 1, now, b"", None)
+        != Ok(EffectOutcome::Purged(1))
+        || manas.memory().counts().3 != 0
+    {
+        return fail(platform, "manomaya failed: payu purge");
+    }
+    platform.writeln("manomaya: all indriyas and smrti live");
 
     // 7. Write scratch, relax into Tamas (Nidra) -> Payu zero-scrub + L2 stillness check.
     if manas

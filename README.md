@@ -10,23 +10,25 @@ AIOS grows **inside-out** through five Pañca Kośa layers. The core stays still
 
 | Layer | Kośa | Role |
 | --- | --- | --- |
-| L1 | **Ānandamaya** | Ultra-minimal `no_std` microkernel and UEFI A/B boot stub. Capability handles, sealed caller identity, zero-copy capability IPC, cadence signal rings, monotonic time, and true idle stillness (`HLT` / `WFI`). |
-| L2 | **Vijñānamaya** | Discerning intellect: system truth, live introspection, tamper-evident audit, local-first diagnostics. Hardened in Cycle 4. |
-| L3 | **Manomaya** | Coordinating mind and memory: four durable state classes, structured local memory, intent coordination, stillness/focus governor. Hardened in Cycle 3. |
-| L4 | **Prāṇamaya** | Vital engine: entity supervisor, scheduler, isolated drivers, deterministic 5-rung self-healing ladder that works offline. Hardened in Cycle 2. |
+| L1 | **Ānandamaya** | Ultra-minimal `no_std` microkernel and UEFI A/B boot stub (*Śiva / Hiraṇyagarbha*). Non-aliasing `u64` capability handles, sealed caller identity, isolated `12×4×16` cadence rings, zero-copy `stream_with_mut`, monotonic time, and true idle stillness (`HLT` / `WFI`). |
+| L2 | **Vijñānamaya** | Intuition & discernment sheath (*Śakti / Buddhi* over pure `Ojas` energy): `Pramāṇa`, `Vairāgya`, `Viveka`, `Pratyakṣa`, `Niścaya` 5-rung recovery, 5-fold `Pratibhā` reflexes, and fail-closed `DiscernmentGate`. Implemented in `vijnanamaya/`. |
+| L3 | **Manomaya** | Coordinating mind and memory: Tri-Guṇa governor, 5 *Jñānendriyas* & 5 *Karmendriyas*, 5 *Citta-vṛttis*, `11+1` *Ekāgratā* focus table, type-sealed `ApprovedIntent`, four durable *Smṛti* classes, and checksummed `MemoryJournal`. Implemented in `manomaya/`. |
+| L4 | **Prāṇamaya** | Outer energy / real hardware driver expansion maturing alongside Cycles 3.5–5 (`Ojas` core energy mechanics live inside L2 today). |
 | L5 | **Annamaya** | Outer world: human shell, compositor, daily apps, opt-in networks, direct human override. Matured in Cycle 5. |
 
-L1 carries no drivers policy, no UI, no model weights, no worldly policy, and no user records. Prāṇamaya lives in its own crate and speaks to L1 only through sealed `CallerContext` tokens and `contracts`.
+L1 carries no drivers policy, no UI, no model weights, no worldly policy, and no user records. `kernel`, `vijnanamaya`, and `manomaya` depend **only** on `aios-contracts` and forbid `unsafe` (`#![forbid(unsafe_code)]`).
 
-## Cycle 2 — AIOS 0.2
+## Cycle 2 & Cycle 3 — AIOS 0.2 / 0.3
 
-Cycle 2 is the vital sheath. It proves the Pañca Prāṇas as engineering invariants:
-
-1. **Prāṇa** — bounded admission, heartbeat liveness, and dispatch energy budgets.
-2. **Apāna** — quarantine and L1 `Laya` dissolution with zero leaked slots or stale messages.
-3. **Samāna** — cadence-balanced scheduling (`Reflex > Vital > Intelligence > Background`) with anti-starvation and hysteresis backpressure.
-4. **Vyāna** — isolated serial, block, clock, entropy, and VirtIO-class transports plus capability-scoped `StreamBuffer` circulation.
-5. **Udāna** — offline deterministic 5-rung recovery: retry, restart, quarantine fallback, A/B rollback verdict, and `Śānta` stillness.
+- **L2 `Vijñānamaya` (Cycle 2 baseline over pure `Ojas` energy):**
+  1. **Pramāṇa** — bounded admission (`12`), monotonic `Kāla` heartbeats, and conserved `Ojas` budgets (`[1, 64]`).
+  2. **Vairāgya** — quarantine tombstones, `Laya` dissolution, and `Ekādaśa` (`11`-beat) reopen checks.
+  3. **Viveka** — cadence-balanced scheduling (`Reflex > Vital > Intelligence > Background`) over L1 `pending_mask`.
+  4. **Pratyakṣa** — capability-scoped isolated conduits and zero-copy `stream_with_mut`.
+  5. **Niścaya** — offline 5-rung ascent with per-entity *Kāla* backoff and *Bīja* A/B slot verdicts.
+  6. **Pratibhā** — 5-fold intuitive guards (`Utsarga`, `Saṁvara`, `Bodha`, `Viśrānti`, `Dhṛti`) plus `DiscernmentGate`.
+- **L3 `Manomaya` (Cycle 3 functional layer):**
+  - Tri-Guṇa balance (`Sattva` / `Rajas` / `Tamas`), 5 *Jñānendriyas* (`Śrotra`, `Tvak`, `Cakṣus`, `Rasanā`, `Ghrāṇa`), 5 *Karmendriyas* (`Vāk`, `Pāṇi`, `Pāda`, `Pāyu`, `Upastha`), 5 *Citta-vṛttis*, `11+1` *Ekāgratā* focus with unconditional `Tvak` human override, type-sealed `ApprovedIntent`, and 4-class zero-scrub *Smṛti* store with checksummed `MemoryJournal`.
 
 The Rust toolchain is pinned in `rust-toolchain.toml`. Pure logic crates forbid `unsafe`.
 
@@ -35,20 +37,21 @@ The Rust toolchain is pinned in `rust-toolchain.toml`. Pure logic crates forbid 
 | Cycle | Version | Focus |
 | --- | --- | --- |
 | 1 | 0.1 | Ānandamaya core and first breath |
-| 2 | 0.2 | Prāṇamaya supervisor, drivers, 5-rung self-healing |
-| 3 | 0.3 | Manomaya durable state and focus governor |
-| 4 | 0.4 | Vijñānamaya introspection, audit, disposable-QEMU self-coding |
+| 2 | 0.2 | Vijñānamaya intuition & discernment over pure `Ojas` energy |
+| 3 | 0.3 | Manomaya Tri-Guṇa mind, 5+5 Indriyas, focus governor, 4-class *Smṛti* |
+| 4 | 0.4 | Hardware grounding (`ExitBootServices`, IDT/GIC, timer IRQ), attestation, self-coding |
 | 5 | 0.5 | Annamaya shell, compositor, daily apps |
 
 ## Repository layout
 
 ```
 docs/         Vision, architecture, introspection, recovery, QEMU testing
-contracts/    no_std types: entities, capabilities, signals, streams, recovery, boot slots
+contracts/    no_std types: entities, capabilities, signals, streams, vijnana, manas
 boot/         UEFI A/B boot stub
-kernel/       Ānandamaya microkernel and HAL seams
-pranamaya/    Vital supervisor, scheduler, isolated transport, 5-rung ladder
-runtime/      Seed entities, storage, text console, Cycle 2 vital loop
+kernel/       L1 Ānandamaya microkernel and HAL seams
+vijnanamaya/  L2 Buddhi intuition, discernment, supervision, and 5-rung ascent
+manomaya/     L3 Tri-Guṇa mind, 5+5 Indriyas, focus table, 4-class Smṛti & effector
+runtime/      Seed entities, storage, text console, live Cycle 2 & Cycle 3 loops
 tests/        Host, lint, boundary, toolchain, and headless QEMU runners
 ```
 
@@ -65,7 +68,7 @@ rustup target add x86_64-unknown-uefi aarch64-unknown-uefi
 ./tests/check-twice.sh
 ```
 
-`./tests/check-twice.sh` runs the full host suite, lints, and both QEMU boots twice back-to-back.
+`./tests/qemu-x86_64.sh` and `./tests/qemu-aarch64.sh` verify `AIOS_CYCLE2_COMPLETE` and `AIOS_CYCLE3_COMPLETE` in order. `./tests/check-twice.sh` runs the full host suite, lints, and both QEMU boots twice back-to-back.
 
 ## Specs
 
