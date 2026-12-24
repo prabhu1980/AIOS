@@ -9,12 +9,13 @@
 mod uefi_boot {
     use aios_runtime::{
         continuity::Service,
-        handoff::{inspect_map, MapSummary},
+        handoff::{MemoryMap, MAP_BYTES},
     };
     use core::fmt::{self, Write};
     use core::panic::PanicInfo;
 
     use aios_kernel::arch;
+    use aios_kernel::frames::{ORDINARY, PAGE_SIZE};
     use aios_kernel::serial;
     use aios_kernel::stillness::cycle_step;
     use aios_kernel::time;
@@ -37,8 +38,7 @@ mod uefi_boot {
     const GROUNDING_IRQ_BEATS: u64 = 11;
     /// Static, aligned storage for the final firmware map.
     #[repr(align(8))]
-    struct FirmwareMap([u8; MEM_MAP_BUF_LEN]);
-    const MEM_MAP_BUF_LEN: usize = 32 * 1024;
+    struct FirmwareMap([u8; MAP_BYTES]);
     const EXIT_BS_RETRIES: usize = 4;
 
     struct KernelPlatform;
@@ -146,7 +146,7 @@ mod uefi_boot {
         image: *mut core::ffi::c_void,
         table: *mut SystemTable,
         map_buf: &mut [u8],
-    ) -> Result<MapSummary, ()> {
+    ) -> Result<MemoryMap<'_>, ()> {
         if table.is_null() {
             return Err(());
         }
@@ -158,23 +158,27 @@ mod uefi_boot {
             if boot.is_null() {
                 return Err(());
             }
+            let capacity = map_buf.len();
+            let buffer = map_buf.as_mut_ptr();
             for _ in 0..EXIT_BS_RETRIES {
-                let mut map_size = map_buf.len();
+                let mut map_size = capacity;
                 let mut map_key = 0usize;
                 let mut desc_size = 0usize;
                 let mut desc_ver = 0u32;
                 let status = ((*boot).get_memory_map)(
                     &mut map_size,
-                    map_buf.as_mut_ptr(),
+                    buffer,
                     &mut map_key,
                     &mut desc_size,
                     &mut desc_ver,
                 );
-                if status != 0 {
+                if status != 0 || map_size > capacity {
                     return Err(());
                 }
-                let map = inspect_map(map_buf.get(..map_size).ok_or(())?, desc_size, desc_ver)
-                    .ok_or(())?;
+                // The borrowed view is discarded before any retry writes
+                // the buffer again. Only the successful key's view escapes.
+                let bytes = core::slice::from_raw_parts(buffer, map_size);
+                let map = MemoryMap::parse(bytes, desc_size, desc_ver).ok_or(())?;
                 let exit_status = ((*boot).exit_boot_services)(image, map_key);
                 if exit_status == 0 {
                     return Ok(map);
@@ -184,20 +188,117 @@ mod uefi_boot {
         Err(())
     }
 
+    /// Claim precisely five physical pages after ownership has passed to AIOS.
+    /// The inherited kernel translation must allow a writable identity alias.
+    fn install_frames(
+        kernel: &mut Kernel,
+        map: &MemoryMap<'_>,
+        console: &mut impl Write,
+    ) -> Result<(), &'static str> {
+        let mut marker = 0u8;
+        if !map.image_range(KERNEL.0.get() as u64, core::mem::size_of::<Kernel>())
+            || !map.image_range(MEM_MAP.0.get() as u64, MAP_BYTES)
+            || !map.stack_reserved(core::ptr::addr_of_mut!(marker) as u64)
+        {
+            return Err("boot-reservation");
+        }
+        #[cfg(feature = "diagnostics")]
+        let (hole, ceiling) = {
+            use aios_kernel::frames::TOTAL;
+            let initial = map
+                .frame_pages(None, u64::MAX)
+                .ok_or("insufficient-reserves")?;
+            // Strict subsets of this boot's eligible pages. Exclude the last
+            // ordinary candidate and everything above it for the shortage case.
+            let ceiling = initial[ORDINARY - 1];
+            let short = map.frame_pages(None, ceiling);
+            if short.is_some() {
+                return Err("shortage-accepted");
+            }
+            writeln!(
+                console,
+                "MAP_SHORT offered={} required={} rejected=1",
+                ORDINARY, TOTAL
+            )
+            .map_err(|_| "output")?;
+            if option_env!("AIOS_MAP_PROFILE") == Some("short") {
+                (None, ceiling)
+            } else {
+                // Exercise a hole between the recovery page and ordinary work.
+                (Some(initial[0]), u64::MAX)
+            }
+        };
+        #[cfg(not(feature = "diagnostics"))]
+        let (hole, ceiling) = (None, u64::MAX);
+        let pages = map
+            .frame_pages(hole, ceiling)
+            .ok_or("insufficient-reserves")?;
+        if hole.is_some_and(|pa| pages.contains(&pa) || pages[ORDINARY] >= pa || pages[0] <= pa) {
+            return Err("hole-crossed");
+        }
+        for (i, pa) in pages.iter().copied().enumerate() {
+            if pa == 0
+                || pa % PAGE_SIZE as u64 != 0
+                || pages[..i].contains(&pa)
+                || !arch::writable_identity(pa)
+            {
+                return Err("frame-translation");
+            }
+        }
+        // SAFETY: The sole boot CPU has exited firmware. The validated final
+        // map yields only distinct, aligned, writable conventional WB pages,
+        // excluding all image, stack, firmware and device reservations.
+        // The CPU identity mappings above cover each entire page. Initialize
+        // before taking references and transfer them exactly once to L1.
+        let storage = pages.map(|pa| unsafe {
+            let p = pa as *mut [u8; PAGE_SIZE];
+            core::ptr::write_bytes(p, 0, 1);
+            &mut *p
+        });
+        kernel
+            .install_frame_pages(storage)
+            .map_err(|_| "pool-install")?;
+        #[cfg(not(feature = "diagnostics"))]
+        return writeln!(
+            console,
+            "MAP_POOL source=final ordinary={} reserve=1 task_pages={}",
+            ORDINARY,
+            arch::TASK_PAGES
+        )
+        .map_err(|_| "output");
+        #[cfg(feature = "diagnostics")]
+        writeln!(
+            console,
+            "MAP_POOL source=final ordinary={},{},{},{} reserve={} skipped={} task_pages={}",
+            pages[0],
+            pages[1],
+            pages[2],
+            pages[3],
+            pages[ORDINARY],
+            hole.unwrap_or(0),
+            arch::TASK_PAGES
+        )
+        .map_err(|_| "output")
+    }
+
     /// Isolate setup checks from the two live workers. The timer and page
     /// mappings here are exactly the ones used after readiness.
-    fn prepare_contexts(console: &mut impl Write, service: &mut Service) -> bool {
+    fn prepare_contexts(
+        console: &mut impl Write,
+        service: &mut Service,
+        map: &MemoryMap<'_>,
+    ) -> bool {
         use aios_runtime::workloads::TaskOp;
         use arch::{DispatchBank, TaskExit};
         // SAFETY: the selected assembly supplies exactly two immutable images.
         // Each image contains ENTRIES aligned 16-byte blocks in read-only data.
         let images = unsafe { &aios_user_images };
         let code: [arch::Image; 2] = [&images[0], &images[1]];
-        let Some(mut bank) = DispatchBank::install(code) else {
+        let Some(mut bank) = DispatchBank::install(code, |pa| map.image_page(pa)) else {
             return false;
         };
         if bank.call(0, ENTRIES, 0) != TaskExit::Unavailable
-            || DispatchBank::install(code).is_some()
+            || DispatchBank::install(code, |pa| map.image_page(pa)).is_some()
         {
             return false;
         }
@@ -272,7 +373,7 @@ mod uefi_boot {
     }
 
     static KERNEL: BootCell<Kernel> = BootCell::new(Kernel::new());
-    static MEM_MAP: BootCell<FirmwareMap> = BootCell::new(FirmwareMap([0; MEM_MAP_BUF_LEN]));
+    static MEM_MAP: BootCell<FirmwareMap> = BootCell::new(FirmwareMap([0; MAP_BYTES]));
     static BOOT_ENTERED: core::sync::atomic::AtomicBool =
         core::sync::atomic::AtomicBool::new(false);
 
@@ -328,17 +429,14 @@ mod uefi_boot {
         // SAFETY: Exactly one entry has acquired BOOT_ENTERED, and no IRQ handler
         // aliases either static. No pointer to firmware is stored in Service.
         let (kernel, map_buf) = unsafe { (&mut *KERNEL.as_mut_ptr(), &mut *MEM_MAP.as_mut_ptr()) };
-        let Ok(mut service) = Service::start(kernel) else {
-            serial::writeln("baremetal failed: service admission");
-            fail_boot()
-        };
         let boot_id = time::ticks();
         let arch_name = arch::name();
-        let Ok(map) = exit_boot_services(image, sys, &mut map_buf.0) else {
+        let Ok(memory) = exit_boot_services(image, sys, &mut map_buf.0) else {
             serial::writeln("baremetal failed: exit_boot_services");
             fail_boot();
         };
         serial::writeln("baremetal: exit_boot_services ok");
+        let map = memory.summary();
         let mut console = KernelPlatform;
         let _ = writeln!(
             console,
@@ -395,7 +493,17 @@ mod uefi_boot {
             serial::writeln("AIOS_CYCLE3_COMPLETE");
         }
         serial::writeln("AIOS_CYCLE35_GROUNDED");
-        if !prepare_contexts(&mut console, &mut service) {
+        if let Err(reason) = install_frames(kernel, &memory, &mut console) {
+            let _ = writeln!(console, "baremetal failed: map {}", reason);
+            fail_boot()
+        }
+        let Ok(mut service) = Service::start(kernel) else {
+            serial::writeln("baremetal failed: service admission");
+            fail_boot()
+        };
+        #[cfg(feature="diagnostics")]
+        serial::writeln("K7_REPLAY revoked=1 held=1 scrubbed=1 duplicate=refused reserve=intact frames=0 pinned=0");
+        if !prepare_contexts(&mut console, &mut service, &memory) {
             serial::writeln("baremetal failed: protected context");
             fail_boot()
         }

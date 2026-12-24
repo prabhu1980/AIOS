@@ -20,6 +20,11 @@ pub enum TaskExit {
     Unavailable,
 }
 
+#[cfg(all(target_os = "uefi", target_arch = "aarch64"))]
+pub use aarch64::{writable_identity, TASK_PAGES};
+#[cfg(all(target_os = "uefi", target_arch = "x86_64"))]
+pub use x86_64::{writable_identity, TASK_PAGES};
+
 /// Sleep only if the observed IRQ is still current. Called from the
 /// interrupt-enabled foreground, never from an exception or critical section.
 pub fn wait_after(observed: u64) {

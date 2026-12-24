@@ -68,6 +68,8 @@ struct Pool {
     irq: [[u8; PAGE]; IRQ_PAGES],
 }
 
+pub const TASK_PAGES: usize = core::mem::size_of::<[Pool; SLOTS]>() / PAGE;
+
 impl Pool {
     const ZERO: Self = Self {
         root: [0; 512],
@@ -119,6 +121,42 @@ pub(super) fn account_tick() -> bool {
     }
     REMAINING.store(left - 1, Ordering::Release);
     left == 1
+}
+
+/// Check the inherited q35 mapping before borrowing physical RAM. Firmware
+/// provides identity aliases for the page-table structures themselves. Walk
+/// all four levels including 1 GiB and 2 MiB leaves, honoring ancestor RW.
+pub fn writable_identity(pa: u64) -> bool {
+    if pa == 0 || pa >= USER_BASE || pa & (PAGE as u64 - 1) != 0 {
+        return false;
+    }
+    let (cr3, cr4): (u64, u64);
+    // SAFETY: CPL0 in the inherited kernel address space, prior to dispatch.
+    unsafe {
+        asm!("mov {}, cr3", "mov {}, cr4", out(reg) cr3, out(reg) cr4, options(nostack, preserves_flags));
+    }
+    if cr4 & (1 << 12) != 0 {
+        return false;
+    }
+    let mut table = cr3 & FRAME_MASK;
+    for shift in [39u32, 30, 21, 12] {
+        if table == 0 || table >= USER_BASE {
+            return false;
+        }
+        let offset = ((pa >> shift) & 511) * 8;
+        // SAFETY: The live CR3 or a present non-leaf entry supplied this
+        // aligned table. The index is within its 4 KiB identity alias.
+        let entry = unsafe { ptr::read_volatile((table + offset) as *const u64) };
+        if entry & (PRESENT | WRITE) != PRESENT | WRITE {
+            return false;
+        }
+        if shift == 12 || entry & (1 << 7) != 0 {
+            let mask = FRAME_MASK & !((1u64 << shift) - 1);
+            return shift != 39 && entry & mask == pa & mask;
+        }
+        table = entry & FRAME_MASK;
+    }
+    false
 }
 
 fn prepare_pool(slot: usize, image: Image) -> bool {
@@ -218,7 +256,7 @@ fn install_descriptors(cr4: u64) {
 }
 
 /// Install two fixed task spaces after the OS timer has begun delivering IRQs.
-pub(in crate::arch) fn prepare_tasks(images: [Image; 2]) -> bool {
+pub(in crate::arch) fn prepare_tasks(images: [Image; 2], image_page: impl Fn(u64) -> bool) -> bool {
     if !wake_armed() || crate::watchdog::irq_ticks() == 0 || BUSY.swap(true, Ordering::Acquire) {
         return false;
     }
@@ -230,7 +268,13 @@ pub(in crate::arch) fn prepare_tasks(images: [Image; 2]) -> bool {
             asm!("mov {}, cr4", out(reg) cr4, options(nostack, preserves_flags));
             __cpuid(0x8000_0000).eax >= 0x8000_0001 && __cpuid(0x8000_0001).edx & (1 << 20) != 0
         };
-        if nx && cr4 & (1 << 12) == 0 && (0..SLOTS).all(|i| prepare_pool(i, images[i])) {
+        let base = STORAGE.pools.get() as u64;
+        let reserved = (0..TASK_PAGES).all(|index| {
+            let pa = base + (index * PAGE) as u64;
+            image_page(pa) && writable_identity(pa)
+        });
+        if nx && cr4 & (1 << 12) == 0 && reserved && (0..SLOTS).all(|i| prepare_pool(i, images[i]))
+        {
             install_descriptors(cr4);
             READY.store(true, Ordering::Release);
             ready = true;

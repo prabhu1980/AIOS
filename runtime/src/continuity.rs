@@ -123,11 +123,13 @@ impl Service {
     pub fn start(k: &mut Kernel) -> Result<Self, Error> {
         use aios_vijnanamaya::console_grant::{RX_MAX, TX_MAX};
         let creator = k.mint_vitality().ok_or(Error::Admission)?;
+        #[cfg(all(feature = "diagnostics", target_os = "uefi"))]
+        crate::qualification::retirement(k, creator).map_err(|_| Error::Evidence)?;
         let mut b = Supervisor::new(creator);
         for id in [CLIENT, WORKER, PEER] {
             b.admit(k, id, 64).map_err(|_| Error::Admission)?;
         }
-        // Delegate metadata only. The first staging page is accessed after handoff.
+        // Delegation reserves a slot. Only a bounded transfer uses its bytes.
         let (client, cap) = b.caller(CLIENT).ok_or(Error::Admission)?;
         let staging = k
             .delegate_staging(creator, client, cap, RX_MAX, TX_MAX)

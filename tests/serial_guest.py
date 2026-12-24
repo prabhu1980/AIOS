@@ -91,6 +91,7 @@ class Probe:
         deadline = time.monotonic() + (60 if self.args.arch == "aarch64" else 40)
         protected = set()
         contexts = port = False
+        pool = short = replay = False
         proof = False
         exited = handoff = armed = grounded = calibrated = False
         while time.monotonic() < deadline:
@@ -112,9 +113,30 @@ class Probe:
             elif line == "AIOS_CYCLE35_GROUNDED":
                 check(armed and not grounded, "missing IRQ wake or duplicate grounding")
                 grounded = True
+            elif line.startswith("MAP_SHORT "):
+                check(self.args.diagnostics and grounded and not short and not pool
+                      and line == "MAP_SHORT offered=4 required=5 rejected=1", f"invalid shortage test: {line}")
+                short = True
+            elif line.startswith("MAP_POOL "):
+                check(grounded and not pool and not contexts, "unexpected frame pool installation")
+                if self.args.diagnostics:
+                    m = re.fullmatch(r"MAP_POOL source=final ordinary=(\d+),(\d+),(\d+),(\d+) reserve=(\d+) skipped=(\d+) task_pages=20", line)
+                    check(short and m, f"missing pool evidence: {line}")
+                    *ordinary, reserve, skipped = map(int, m.groups())
+                    pages = [reserve, skipped, *ordinary]
+                    check(sorted(set(pages)) == pages and all(pa > 0 and pa % 4096 == 0 for pa in pages),
+                          f"invalid frame selection: {line}")
+                else:
+                    check(line == "MAP_POOL source=final ordinary=4 reserve=1 task_pages=20", f"bad pool: {line}")
+                pool = True
+            elif line.startswith("K7_REPLAY "):
+                check(self.args.diagnostics and pool and not replay and not contexts and
+                      line == "K7_REPLAY revoked=1 held=1 scrubbed=1 duplicate=refused reserve=intact frames=0 pinned=0",
+                      f"invalid ownership trace: {line}")
+                replay = True
             elif line.startswith("PROTECT "):
                 m = re.fullmatch(r"PROTECT slot=([01]) code=(\d+) address=(\d+) preempt=(\d+) peer=([01])", line)
-                check(m and grounded and self.args.diagnostics, "invalid protection evidence")
+                check(m and replay and self.args.diagnostics, "invalid protection evidence")
                 slot, code, address, ticks, peer = map(int, m.groups())
                 x86 = self.args.arch == "x86_64"
                 expected = ((1 << 39) + (4 + 2*peer)*4096 - 8) if x86 else (0x21000 + 0x4000*peer - 16)
@@ -123,7 +145,7 @@ class Probe:
                 protected.add(slot)
                 print(f"K3 {self.args.arch} {line}", flush=True)
             elif line.startswith("CONTEXTS "):
-                check(grounded and not contexts and line == f"CONTEXTS arch={self.args.arch} slots=2", line)
+                check(grounded and pool and replay == self.args.diagnostics and not contexts and line == f"CONTEXTS arch={self.args.arch} slots=2", line)
                 contexts = True
             elif line.startswith("IRQ_PROOF "):
                 m = re.fullmatch(r"IRQ_PROOF captured=(\d+) late=(\d+) lost=0", line)

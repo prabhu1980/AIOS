@@ -38,7 +38,9 @@ const PXN: u64 = 1 << 53;
 const UXN: u64 = 1 << 54;
 // nG, AF, inner shareable, MAIR[3] normal WB, page descriptor.
 const NORMAL: u64 = (1 << 11) | (1 << 10) | (3 << 8) | (3 << 2) | 3;
-const RAM: core::ops::Range<u64> = 0x4000_0000..0x8000_0000;
+// The privileged aliases use L1 table entry 1. This is a layout constraint,
+// independent of which physical intervals the final firmware map describes.
+const PRIVILEGED_WINDOW: core::ops::Range<u64> = 0x4000_0000..0x8000_0000;
 
 #[repr(C, align(4096))]
 #[derive(Clone, Copy)]
@@ -72,6 +74,8 @@ struct Slot {
     frame: Page,
 }
 
+pub const TASK_PAGES: usize = core::mem::size_of::<[Slot; 2]>() / PAGE as usize;
+
 impl Slot {
     const EMPTY: Self = Self {
         root: Page::EMPTY,
@@ -84,14 +88,7 @@ impl Slot {
         frame: Page::EMPTY,
     };
 
-    fn build(&mut self, index: usize, vector: u64, image: Image) -> bool {
-        // QEMU virt UEFI keeps the whole image in identity-mapped RAM.
-        // Verify every physical frame before publishing a new root.
-        for i in 0..(core::mem::size_of::<Slot>() as u64 / PAGE) {
-            if !identity(self.root.pa() + i * PAGE) {
-                return false;
-            }
-        }
+    fn build(&mut self, index: usize, vector: u64, image: Image) {
         let frame = self.frame.pa();
         self.root.0[0] = self.l1.pa() | TABLE;
         for i in 0..2 {
@@ -110,7 +107,6 @@ impl Slot {
         self.privileged[0].0[leaf(vector)] = vector | NORMAL | RO | UXN;
         self.privileged[second].0[leaf(frame)] = frame | NORMAL | PXN | UXN;
         self.reset(image);
-        true
     }
 
     fn reset(&mut self, image: Image) {
@@ -179,17 +175,28 @@ fn leaf(va: u64) -> usize {
     ((va >> 12) & 511) as usize
 }
 
-fn identity(addr: u64) -> bool {
-    if !RAM.contains(&addr) || addr & (PAGE - 1) != 0 {
+fn identity(addr: u64, writable: bool) -> bool {
+    if addr == 0 || addr & (PAGE - 1) != 0 || super::exception_level() != 1 {
         return false;
     }
     let par: u64;
-    // SAFETY: EL1 read-only address translation query, no target access.
+    // SAFETY: EL1 translation query only. S1E1W tests write permission
+    // without touching the target; the code vector needs only S1E1R.
     unsafe {
-        asm!("at s1e1r, {}", "isb", "mrs {}, par_el1",
-             in(reg) addr, out(reg) par, options(nostack));
+        if writable {
+            asm!("at s1e1w, {}", "isb", "mrs {}, par_el1",
+                 in(reg) addr, out(reg) par, options(nostack));
+        } else {
+            asm!("at s1e1r, {}", "isb", "mrs {}, par_el1",
+                 in(reg) addr, out(reg) par, options(nostack));
+        }
     }
     par & 1 == 0 && (par & 0x0000_ffff_ffff_f000) == addr && par >> 56 == 0xff
+}
+
+/// Check the inherited EL1 translation and normal WB memory attributes.
+pub fn writable_identity(pa: u64) -> bool {
+    identity(pa, true)
 }
 
 fn supported() -> bool {
@@ -235,7 +242,7 @@ fn with_slots<T>(f: impl FnOnce(&mut [Slot; 2]) -> T) -> Option<T> {
 }
 
 /// Install both private roots only after the kernel timer is known live.
-pub(in crate::arch) fn prepare_tasks(images: [Image; 2]) -> bool {
+pub(in crate::arch) fn prepare_tasks(images: [Image; 2], image_page: impl Fn(u64) -> bool) -> bool {
     if !supported() {
         return false;
     }
@@ -245,13 +252,29 @@ pub(in crate::arch) fn prepare_tasks(images: [Image; 2]) -> bool {
         }
         let start = core::ptr::addr_of!(aios_aa64_task_vectors) as u64;
         let end = core::ptr::addr_of!(aios_aa64_task_vectors_end) as u64;
-        if !identity(start) || end <= start || end - start > PAGE {
+        if !PRIVILEGED_WINDOW.contains(&start)
+            || !image_page(start)
+            || !identity(start, false)
+            || end <= start
+            || end - start > PAGE
+        {
             return false;
         }
-        for (index, slot) in slots.iter_mut().enumerate() {
-            if !slot.build(index, start, images[index]) {
+        // Require every page in both slots to be loader-owned before
+        // constructing either root. The frame alias indexes L1 entry 1.
+        for slot in slots.iter() {
+            if !PRIVILEGED_WINDOW.contains(&slot.frame.pa()) {
                 return false;
             }
+            for i in 0..(core::mem::size_of::<Slot>() as u64 / PAGE) {
+                let pa = slot.root.pa() + i * PAGE;
+                if pa == start || !image_page(pa) || !writable_identity(pa) {
+                    return false;
+                }
+            }
+        }
+        for (index, slot) in slots.iter_mut().enumerate() {
+            slot.build(index, start, images[index]);
         }
         READY.store(true, Ordering::Release);
         true

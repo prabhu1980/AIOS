@@ -1,5 +1,5 @@
-//! Small, page-aligned pool reserved in the boot image. Access is mediated by
-//! scoped slices. A retiring page stays charged until the last transfer settles.
+//! Scoped 4 KiB frames. UEFI requires a one-time transfer of physical pages
+//! from the final memory map. Only host fixtures have inline storage.
 #![forbid(unsafe_code)]
 
 use crate::{CallerContext, Kernel, VitalityAuthority};
@@ -12,9 +12,10 @@ pub use staging::{StageBuffer, StagingPort, StagingRight};
 pub const PAGE_SIZE: usize = 4096;
 pub const ORDINARY: usize = 4;
 const STAGING_SLOT: usize = ORDINARY - 1;
-const TOTAL: usize = ORDINARY + 1;
+pub const TOTAL: usize = ORDINARY + 1;
 const READERS: usize = 3;
 
+#[cfg(not(target_os = "uefi"))]
 #[repr(align(4096))]
 struct Page([u8; PAGE_SIZE]);
 
@@ -25,6 +26,44 @@ pub struct Allocation {
     owner: CallerContext,
     limit: usize,
     reserved: bool,
+}
+
+type Physical = [&'static mut [u8; PAGE_SIZE]; TOTAL];
+
+struct Backing {
+    physical: Option<Physical>,
+    #[cfg(not(target_os = "uefi"))]
+    local: [Page; TOTAL],
+}
+
+impl Backing {
+    const fn new() -> Self {
+        Self {
+            physical: None,
+            #[cfg(not(target_os = "uefi"))]
+            local: [const { Page([0; PAGE_SIZE]) }; TOTAL],
+        }
+    }
+
+    fn read(&self, slot: usize) -> Result<&[u8; PAGE_SIZE], Failure> {
+        if let Some(pages) = &self.physical {
+            return Ok(pages[slot]);
+        }
+        #[cfg(not(target_os = "uefi"))]
+        return Ok(&self.local[slot].0);
+        #[cfg(target_os = "uefi")]
+        Err(Failure::Exhausted)
+    }
+
+    fn write(&mut self, slot: usize) -> Result<&mut [u8; PAGE_SIZE], Failure> {
+        if let Some(pages) = &mut self.physical {
+            return Ok(pages[slot]);
+        }
+        #[cfg(not(target_os = "uefi"))]
+        return Ok(&mut self.local[slot].0);
+        #[cfg(target_os = "uefi")]
+        Err(Failure::Exhausted)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -82,7 +121,7 @@ pub(crate) struct Pool {
     slots: [State; TOTAL],
     staging: Option<CallerContext>,
     next: u64,
-    bytes: [Page; TOTAL],
+    bytes: Backing,
 }
 
 impl Pool {
@@ -97,10 +136,14 @@ impl Pool {
             }; TOTAL],
             staging: None,
             next: 1,
-            bytes: [const { Page([0; PAGE_SIZE]) }; TOTAL],
+            bytes: Backing::new(),
         }
     }
     fn allocate(&mut self, owner: CallerContext, range: Range<usize>) -> Result<Frame, Failure> {
+        #[cfg(target_os = "uefi")]
+        if self.bytes.physical.is_none() {
+            return Err(Failure::Exhausted);
+        }
         for slot in range {
             let s = &mut self.slots[slot];
             if s.owner.is_none() && s.active.is_none() && s.generation < u64::MAX {
@@ -127,7 +170,9 @@ impl Pool {
         s.owner = None;
         s.readers.fill(None);
         if s.active.is_none() {
-            self.bytes[index].0.fill(0)
+            if let Ok(bytes) = self.bytes.write(index) {
+                bytes.fill(0);
+            }
         }
     }
 
@@ -151,6 +196,27 @@ impl Pool {
 }
 
 impl Kernel {
+    /// Boot supplies initialized, disjoint page borrows in slot order. No
+    /// replacement is allowed after installation or first use of this pool.
+    #[cfg(any(target_os = "uefi", test))]
+    pub fn install_frame_pages(&mut self, mut pages: Physical) -> Result<(), Failure> {
+        if self.pages.bytes.physical.is_some() || self.pages.slots.iter().any(|s| s.generation != 0)
+        {
+            return Err(Failure::Busy);
+        }
+        if pages
+            .iter()
+            .any(|page| page.as_ptr() as usize % PAGE_SIZE != 0)
+        {
+            return Err(Failure::Bounds);
+        }
+        for page in pages.iter_mut() {
+            page.fill(0);
+        }
+        self.pages.bytes.physical = Some(pages);
+        Ok(())
+    }
+
     pub fn frames_in_use(&self) -> usize {
         self.pages
             .slots
@@ -286,7 +352,7 @@ impl Kernel {
             return Err(Failure::Busy);
         }
         if s.owner == Some(who) || s.readers.contains(&Some(who)) {
-            Ok(&self.pages.bytes[frame.slot].0)
+            Ok(self.pages.bytes.read(frame.slot)?)
         } else {
             Err(Failure::Denied)
         }
@@ -301,7 +367,7 @@ impl Kernel {
         if s.active.is_some() || s.readers.iter().any(Option::is_some) {
             return Err(Failure::Busy);
         }
-        Ok(&mut self.pages.bytes[frame.slot].0)
+        Ok(self.pages.bytes.write(frame.slot)?)
     }
 
     pub fn frame_release(&mut self, owner: CallerContext, frame: Frame) -> Result<(), Failure> {
@@ -350,12 +416,12 @@ impl Kernel {
 
     pub fn transfer_out(&mut self, ticket: Ticket) -> Result<&[u8], Failure> {
         let slot = self.claim(ticket, Direction::ToDevice)?;
-        Ok(&self.pages.bytes[slot].0[..ticket.length])
+        Ok(&self.pages.bytes.read(slot)?[..ticket.length])
     }
 
     pub fn transfer_in(&mut self, ticket: Ticket) -> Result<&mut [u8], Failure> {
         let slot = self.claim(ticket, Direction::FromDevice)?;
-        let buffer = &mut self.pages.bytes[slot].0[..ticket.length];
+        let buffer = &mut self.pages.bytes.write(slot)?[..ticket.length];
         // Never mix an earlier payload with a new inbound receipt.
         buffer.fill(0);
         Ok(buffer)
@@ -379,7 +445,7 @@ impl Kernel {
         s.active = None;
         let issued = core::mem::take(&mut s.issued);
         if s.owner.is_none() {
-            self.pages.bytes[ticket.frame.slot].0.fill(0);
+            self.pages.bytes.write(ticket.frame.slot)?.fill(0);
             return Ok(Settlement::Retired);
         }
         if !issued && completed.is_none() {
@@ -394,7 +460,7 @@ impl Kernel {
         });
         if ticket.direction == Direction::FromDevice {
             // Discard any unconfirmed suffix, including bytes outside the pin.
-            self.pages.bytes[ticket.frame.slot].0[accepted.unwrap_or(0)..].fill(0);
+            self.pages.bytes.write(ticket.frame.slot)?[accepted.unwrap_or(0)..].fill(0);
         }
         Ok(accepted.map_or(Settlement::Aborted, Settlement::Delivered))
     }
@@ -402,6 +468,53 @@ impl Kernel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn backing() -> Physical {
+        core::array::from_fn(|_| &mut Box::leak(Box::new(Page([0xab; PAGE_SIZE]))).0)
+    }
+
+    #[test]
+    fn installed_pages_supply_each_slot_once_and_stay_in_their_class() {
+        let mut k = Kernel::new();
+        let a = k.mint_vitality().unwrap();
+        let (owner, _) = k.admit(a, EntityId(100)).unwrap();
+        let ordinary = k.delegate_allocation(a, owner, ORDINARY).unwrap();
+        let reserve = k.delegate_reserve(a, owner).unwrap();
+        let pages = backing();
+        let expected = pages.each_ref().map(|p| p.as_ptr() as usize);
+        k.install_frame_pages(pages).unwrap();
+        assert_eq!(k.install_frame_pages(backing()), Err(Failure::Busy));
+        for (index, expected) in expected.into_iter().enumerate() {
+            let f = if index < ORDINARY {
+                k.frame_allocate(&ordinary).unwrap()
+            } else {
+                assert_eq!(k.frame_allocate(&ordinary), Err(Failure::Exhausted));
+                k.frame_allocate(&reserve).unwrap()
+            };
+            let page = k.frame_write(owner, f).unwrap();
+            assert_eq!(page.as_ptr() as usize, expected);
+            assert!(page.iter().all(|b| *b == 0));
+            page[0] = 77;
+        }
+        assert!(k.revoke_entity(a, owner.entity()));
+        assert_eq!(k.frames_in_use(), 0);
+        for i in 0..TOTAL {
+            assert!(k.pages.bytes.read(i).unwrap().iter().all(|b| *b == 0));
+        }
+    }
+
+    #[test]
+    fn reject_misalignment_before_installing_or_mutating_any_slot() {
+        #[repr(align(4096))]
+        struct Odd([u8; PAGE_SIZE + 1]);
+        let mut pages = backing();
+        let block = Box::leak(Box::new(Odd([0x33; PAGE_SIZE + 1])));
+        pages[ORDINARY] = (&mut block.0[1..]).try_into().unwrap();
+        let mut k = Kernel::new();
+        assert_eq!(k.install_frame_pages(pages), Err(Failure::Bounds));
+        assert!(k.pages.bytes.physical.is_none());
+        k.install_frame_pages(backing()).unwrap();
+    }
 
     #[test]
     fn allocation_budget_survives_regrant_and_late_completion_but_not_retirement() {

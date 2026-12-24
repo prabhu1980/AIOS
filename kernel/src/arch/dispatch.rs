@@ -37,9 +37,9 @@ pub struct DispatchBank(Layout);
 
 #[cfg(target_os = "uefi")]
 impl DispatchBank {
-    pub fn install(images: [Image; 2]) -> Option<Self> {
+    pub fn install(images: [Image; 2], image_page: impl Fn(u64) -> bool) -> Option<Self> {
         let layout = Layout::checked(images)?;
-        target::prepare_tasks(images).then_some(Self(layout))
+        target::prepare_tasks(images, image_page).then_some(Self(layout))
     }
 
     pub fn reset(&mut self, slot: usize) -> bool {

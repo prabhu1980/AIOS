@@ -7,6 +7,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 mod tasks;
 pub(super) use tasks::{prepare_tasks, reset_task, task_call, user_top};
+pub use tasks::{writable_identity, TASK_PAGES};
 
 const COM1: u16 = 0x3F8;
 const PIC1_CMD: u16 = 0x20;

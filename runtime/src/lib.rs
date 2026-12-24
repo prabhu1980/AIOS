@@ -14,6 +14,8 @@ pub mod handoff;
 pub mod kernel_api;
 pub mod manas_loop;
 pub mod platform;
+#[cfg(any(test, all(feature = "diagnostics", target_os = "uefi")))]
+mod qualification;
 pub mod sample;
 pub mod seed;
 pub mod storage;
