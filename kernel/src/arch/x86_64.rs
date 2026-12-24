@@ -5,6 +5,9 @@ use core::arch::{asm, global_asm};
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, Ordering};
 
+mod tasks;
+pub use tasks::{prepare_tasks, reset_task, task_call};
+
 const COM1: u16 = 0x3F8;
 const PIC1_CMD: u16 = 0x20;
 const PIC1_DATA: u16 = 0x21;
@@ -68,7 +71,8 @@ struct IdtPtr {
 #[repr(C, align(16))]
 struct IdtCell(UnsafeCell<[IdtEntry; IDT_LEN]>);
 
-// SAFETY: Populated once with interrupts masked (`cli`) before `lidt` and `sti`.
+// SAFETY: Written only by the single boot CPU with interrupts masked,
+// initially for IRQ0 and then when installing the task gates.
 unsafe impl Sync for IdtCell {}
 
 static IDT: IdtCell = IdtCell(UnsafeCell::new([IdtEntry::missing(); IDT_LEN]));
@@ -86,8 +90,17 @@ global_asm!(
     "push rbp",
     "mov rbp, rsp",
     "and rsp, -16",
-    "sub rsp, 32",
+    "sub rsp, 544",
+    "fxsave64 [rsp + 32]",
+    "cld",
     "call aios_x86_64_timer_handler",
+    "fxrstor64 [rsp + 32]",
+    // Eight pushed words + RIP precede the interrupted CS.
+    "test eax, eax",
+    "jz 2f",
+    "cmp word ptr [rbp + 72], 0x1b",
+    "je aios_task_preempt",
+    "2:",
     "mov rsp, rbp",
     "pop rbp",
     "pop r11",
@@ -115,7 +128,7 @@ extern "C" fn aios_x86_64_exception_handler() -> ! {
 }
 
 #[no_mangle]
-extern "C" fn aios_x86_64_timer_handler() {
+extern "C" fn aios_x86_64_timer_handler() -> u32 {
     // Send EOI first so we do not wedge the PIC if the watchdog halts.
     // SAFETY: Master 8259 PIC command port is owned by the kernel after ExitBootServices.
     unsafe {
@@ -125,6 +138,7 @@ extern "C" fn aios_x86_64_timer_handler() {
         serial_write("watchdog tripped\n");
         halt();
     }
+    u32::from(tasks::account_tick())
 }
 
 /// Initializes the serial console.
@@ -135,6 +149,10 @@ pub fn init() {
 /// Installs the OS-owned IDT, remaps the 8259 PIC with only IRQ0 unmasked,
 /// configures PIT channel 0 to ~100 Hz, and enables interrupts (`sti`).
 pub fn arm_timer_irq() -> bool {
+    if tasks::prepared() {
+        // The live IDT includes the syscall and fault gates. Do not erase them.
+        return wake_armed();
+    }
     let cs: u16;
     // SAFETY: Reading CS in long mode is non-destructive and yields the live code selector.
     unsafe {

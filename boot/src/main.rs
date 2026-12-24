@@ -1,4 +1,4 @@
-//! AIOS 3.6. Hand one initialized service to the OS-owned interrupt loop.
+//! AIOS 3.7. Hand one initialized service to the OS-owned interrupt loop.
 //!
 //! Made by Purpledrops from heaven.
 
@@ -175,6 +175,59 @@ mod uefi_boot {
         Err(())
     }
 
+    /// Isolate setup checks from the two live workers. The timer and page
+    /// mappings here are exactly the ones used after readiness.
+    fn prepare_contexts(console: &mut impl Write) -> bool {
+        use arch::{TaskExit, TaskOp};
+        if !arch::prepare_tasks() || arch::task_call(2, TaskOp::Run, 0) != TaskExit::Unavailable {
+            return false;
+        }
+        for i in 0..2 {
+            if !arch::reset_task(i) {
+                return false;
+            }
+            let n = time::ticks() & 0xffff_ffff;
+            if arch::task_call(i, TaskOp::Run, n) != TaskExit::Returned(n + 1 + i as u64) {
+                return false;
+            }
+            #[cfg(feature = "diagnostics")]
+            {
+                let TaskExit::Fault { code, address } = arch::task_call(i, TaskOp::Probe, 0) else {
+                    return false;
+                };
+                let peer = 1 - i;
+                if arch::task_call(peer, TaskOp::Run, n) != TaskExit::Returned(n + 1 + peer as u64)
+                    || !arch::reset_task(i)
+                {
+                    return false;
+                }
+                let t = time::irq_ticks();
+                if arch::task_call(i, TaskOp::Overrun, 0) != TaskExit::Preempted {
+                    return false;
+                }
+                let elapsed = time::irq_ticks() - t;
+                if !(2..=10).contains(&elapsed)
+                    || arch::task_call(peer, TaskOp::Run, n + 1)
+                        != TaskExit::Returned(n + 2 + peer as u64)
+                    || !arch::reset_task(i)
+                {
+                    return false;
+                }
+                if writeln!(
+                    console,
+                    "PROTECT slot={} code={} address={} preempt={} peer={}",
+                    i, code, address, elapsed, peer
+                )
+                .is_err()
+                {
+                    return false;
+                }
+                watchdog::pet();
+            }
+        }
+        writeln!(console, "CONTEXTS arch={} slots=2", arch::name()).is_ok()
+    }
+
     fn fail_boot() -> ! {
         arch::halt();
     }
@@ -319,6 +372,10 @@ mod uefi_boot {
             serial::writeln("AIOS_CYCLE3_COMPLETE");
         }
         serial::writeln("AIOS_CYCLE35_GROUNDED");
+        if !prepare_contexts(&mut console) {
+            serial::writeln("baremetal failed: protected context");
+            fail_boot()
+        }
         #[cfg(feature = "diagnostics")]
         {
             // Real interrupt timestamps must survive a deliberately late reader.

@@ -30,7 +30,7 @@ STATUS = re.compile(
     r"STATUS tick=(\d+) paused=([01]) holders=(\d+) caps=(\d+) streams=(\d+) "
     r"queued=(\d+) outstanding=(\d+) credits=(\d+) completed=(\d+) "
     r"quiet=(\d+) wakes=(\d+) gen=(\d+) reason=(\S+) missed=(\d+) focus=(\d+) "
-    r"origin=(\d+) captured=(\d+) late=(\d+) max_batch=(\d+) lost=(\d+)"
+    r"origin=(\d+) captured=(\d+) late=(\d+) max_batch=(\d+) lost=(\d+) clock=irq"
 )
 
 
@@ -84,6 +84,8 @@ class Probe:
 
     def start(self):
         deadline = time.monotonic() + (60 if self.args.arch == "aarch64" else 40)
+        protected = set()
+        contexts = False
         proof = False
         exited = handoff = armed = grounded = calibrated = False
         while time.monotonic() < deadline:
@@ -105,6 +107,19 @@ class Probe:
             elif line == "AIOS_CYCLE35_GROUNDED":
                 check(armed and not grounded, "missing IRQ wake or duplicate grounding")
                 grounded = True
+            elif line.startswith("PROTECT "):
+                m = re.fullmatch(r"PROTECT slot=([01]) code=(\d+) address=(\d+) preempt=(\d+) peer=([01])", line)
+                check(m and grounded and self.args.diagnostics, "invalid protection evidence")
+                slot, code, address, ticks, peer = map(int, m.groups())
+                x86 = self.args.arch == "x86_64"
+                expected = ((1 << 39) + (4 + 2*peer)*4096 - 8) if x86 else (0x21000 + 0x4000*peer - 16)
+                check(slot not in protected and slot+peer == 1 and code == (14 if x86 else 0x92000007)
+                      and address == expected and (3 if x86 else 2) <= ticks <= 10, f"wrong isolation proof: {line}")
+                protected.add(slot)
+                print(f"K3 {self.args.arch} {line}", flush=True)
+            elif line.startswith("CONTEXTS "):
+                check(grounded and not contexts and line == f"CONTEXTS arch={self.args.arch} slots=2", line)
+                contexts = True
             elif line.startswith("IRQ_PROOF "):
                 m = re.fullmatch(r"IRQ_PROOF captured=(\d+) late=(\d+) lost=0", line)
                 check(self.args.diagnostics and m and int(m[1]) == int(m[2])+1 and int(m[2]) >= 8, "IRQ test failed")
@@ -120,6 +135,7 @@ class Probe:
                 check(calibrated and match, f"invalid readiness or missing calibration: {line}")
                 build, boot, tick, mode = match.groups()
                 check(build == self.args.build and mode == self.mode, f"wrong image: {line}")
+                check(contexts and protected == ({0, 1} if self.args.diagnostics else set()), "missing context proof")
                 check(proof == self.args.diagnostics, "unexpected or missing IRQ proof")
                 self.boot, self.tick = int(boot), int(tick)
                 self.origin = self.tick
@@ -222,9 +238,13 @@ class Probe:
         start_tick = self.tick
         start = time.monotonic()
         self.send(fault)
-        notice = re.fullmatch(r"STALLED tick=(\d+)", self.read())
+        notice = re.fullmatch(r"STALLED tick=(\d+) gen=(\d+) code=(\d+) address=(\d+)", self.read())
         check(notice and int(notice[1]) > start_tick, "missing stall observation")
-        start_tick = int(notice[1])
+        start_tick, gen, code, address = map(int, notice.groups())
+        expected = (6, 14) if self.args.arch == "x86_64" else (0xf2000001, 0x92000007)
+        check(gen == self.generation and code == expected[int(fault == "X")] and address > 0,
+              f"missing task exception for {fault}")
+        print(f"K3 {self.args.arch} task=Q gen={gen} code={code} address={address}", flush=True)
         expired = re.fullmatch(r"EXPIRED tick=(\d+)", self.read())
         check(expired and int(expired[1]) > start_tick, "missing expired worker")
         self.request("P")  # Must finish after detection but before recovery.

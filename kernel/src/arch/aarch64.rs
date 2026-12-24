@@ -4,6 +4,10 @@
 use core::arch::{asm, global_asm};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+use super::{TaskExit, TaskOp};
+mod tasks;
+pub use tasks::{prepare_tasks, reset_task, task_call};
+
 const UART_BASE: usize = 0x0900_0000;
 const UART_DR: usize = UART_BASE;
 const UART_FR: usize = UART_BASE + 0x18;

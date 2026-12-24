@@ -44,9 +44,14 @@ pub enum Failure {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Settlement {
-    Delivered,
+    /// The trusted transport attested this exact number of bytes.
+    Delivered(usize),
+    /// Owner retired before completion. All data was discarded.
     Retired,
+    /// No buffer was issued and the transport withdrew its reservation.
     Cancelled,
+    /// A transfer failed or the reported completion was invalid.
+    Aborted,
 }
 
 #[derive(Clone, Copy)]
@@ -291,12 +296,23 @@ impl Kernel {
 
     pub fn transfer_in(&mut self, ticket: Ticket) -> Result<&mut [u8], Failure> {
         let slot = self.claim(ticket, Direction::FromDevice)?;
-        Ok(&mut self.pages.bytes[slot].0[..ticket.length])
+        let buffer = &mut self.pages.bytes[slot].0[..ticket.length];
+        // Never mix an earlier payload with a new inbound receipt.
+        buffer.fill(0);
+        Ok(buffer)
     }
 
-    /// The trusted transport settles only after the borrow ends or the
-    /// endpoint has acknowledged quiescence. No bus master is granted a page.
-    pub fn settle(&mut self, ticket: Ticket) -> Result<Settlement, Failure> {
+    /// Settle once, after the borrow ends and the endpoint is quiescent.
+    /// No bus master is granted a page. The trusted transport reports None
+    /// on cancellation or failure. Some(n) explicitly accepts an inbound
+    /// prefix (including an empty poll) or confirms a complete outbound send.
+    /// A transport requiring an exact read must report None for a short read.
+    /// A rejected receipt still ends the pin. A stale ticket changes nothing.
+    pub fn settle(
+        &mut self,
+        ticket: Ticket,
+        completed: Option<usize>,
+    ) -> Result<Settlement, Failure> {
         let s = self.pages.get(ticket.frame)?;
         if s.active != Some(ticket) {
             return Err(Failure::Stale);
@@ -305,12 +321,23 @@ impl Kernel {
         let issued = core::mem::take(&mut s.issued);
         if s.owner.is_none() {
             self.pages.bytes[ticket.frame.slot].0.fill(0);
-            Ok(Settlement::Retired)
-        } else if issued {
-            Ok(Settlement::Delivered)
-        } else {
-            Ok(Settlement::Cancelled)
+            return Ok(Settlement::Retired);
         }
+        if !issued && completed.is_none() {
+            return Ok(Settlement::Cancelled);
+        }
+        let accepted = completed.filter(|&n| {
+            issued
+                && match ticket.direction {
+                    Direction::FromDevice => n <= ticket.length,
+                    Direction::ToDevice => n == ticket.length,
+                }
+        });
+        if ticket.direction == Direction::FromDevice {
+            // Discard any unconfirmed suffix, including bytes outside the pin.
+            self.pages.bytes[ticket.frame.slot].0[accepted.unwrap_or(0)..].fill(0);
+        }
+        Ok(accepted.map_or(Settlement::Aborted, Settlement::Delivered))
     }
 }
 #[cfg(test)]
@@ -369,15 +396,15 @@ mod tests {
             assert_eq!(k.pinned(), 1);
             assert_eq!(k.frames_in_use(), TOTAL);
             assert_eq!(k.frame_allocate(peer), Err(Failure::Exhausted));
-            assert_eq!(k.settle(ticket), Ok(Settlement::Retired));
+            assert_eq!(k.settle(ticket, Some(16)), Ok(Settlement::Retired));
             let g = k.frame_allocate(peer).unwrap();
             assert_eq!(g.slot, f.slot);
             assert_ne!(g.generation, f.generation);
             assert!(k.frame_read(peer, g).unwrap().iter().all(|x| *x == 0));
             let newer = k.pin(peer, g, 8, Direction::ToDevice).unwrap();
-            assert_eq!(k.settle(ticket), Err(Failure::Stale));
+            assert_eq!(k.settle(ticket, Some(16)), Err(Failure::Stale));
             assert_eq!(k.transfer_out(newer).unwrap().len(), 8);
-            assert_eq!(k.settle(newer), Ok(Settlement::Delivered));
+            assert_eq!(k.settle(newer, Some(8)), Ok(Settlement::Delivered(8)));
             k.frame_release(peer, reserve).unwrap();
             assert_eq!(k.pinned(), 0);
             assert!(k.revoke_entity(a, peer.entity()));
@@ -396,6 +423,74 @@ mod tests {
     }
 
     #[test]
+    fn inbound_commits_only_the_confirmed_prefix_and_scrubs_the_entire_tail() {
+        let mut k = Kernel::new();
+        let a = k.mint_vitality().unwrap();
+        let (o, _) = k.admit(a, EntityId(13)).unwrap();
+        let f = k.frame_allocate(o).unwrap();
+        for (bound, n) in [(8, 3), (8, 0), (8, 8), (PAGE_SIZE, PAGE_SIZE)] {
+            k.frame_write(o, f).unwrap().fill(0xA5);
+            let t = k.pin(o, f, bound, Direction::FromDevice).unwrap();
+            let buffer = k.transfer_in(t).unwrap();
+            assert_eq!(buffer.len(), bound);
+            assert!(buffer.iter().all(|&x| x == 0));
+            buffer.fill(0x5A);
+            assert_eq!(k.settle(t, Some(n)), Ok(Settlement::Delivered(n)));
+            assert_eq!(k.settle(t, None), Err(Failure::Stale));
+            assert_eq!(k.pinned(), 0);
+            let page = k.frame_read(o, f).unwrap();
+            assert!(page[..n].iter().all(|&x| x == 0x5A));
+            assert!(page[n..].iter().all(|&x| x == 0));
+        }
+    }
+
+    #[test]
+    fn failed_or_invalid_receipts_release_once_without_publishing_inbound_bytes() {
+        let mut k = Kernel::new();
+        let a = k.mint_vitality().unwrap();
+        let (o, _) = k.admit(a, EntityId(13)).unwrap();
+        let f = k.frame_allocate(o).unwrap();
+        for completed in [None, Some(9), Some(usize::MAX)] {
+            k.frame_write(o, f).unwrap().fill(0xA5);
+            let t = k.pin(o, f, 8, Direction::FromDevice).unwrap();
+            k.transfer_in(t).unwrap()[..3].fill(0x5A);
+            assert_eq!(k.settle(t, completed), Ok(Settlement::Aborted));
+            assert_eq!(k.pinned(), 0);
+            assert_eq!(k.settle(t, Some(3)), Err(Failure::Stale));
+            assert!(k.frame_read(o, f).unwrap().iter().all(|&x| x == 0));
+        }
+        let t = k.pin(o, f, 8, Direction::FromDevice).unwrap();
+        assert_eq!(k.settle(t, Some(0)), Ok(Settlement::Aborted));
+        assert_eq!(k.pinned(), 0);
+        let t = k.pin(o, f, 8, Direction::FromDevice).unwrap();
+        k.transfer_in(t).unwrap().fill(0xA5);
+        k.frame_release(o, f).unwrap();
+        assert_eq!(k.settle(t, None), Ok(Settlement::Retired));
+        let next = k.frame_allocate(o).unwrap();
+        assert_eq!(next.slot, f.slot);
+        assert_ne!(next.generation, f.generation);
+        assert!(k.frame_read(o, next).unwrap().iter().all(|&x| x == 0));
+    }
+
+    #[test]
+    fn outbound_requires_a_claim_and_full_confirmation_while_preserving_source() {
+        let mut k = Kernel::new();
+        let a = k.mint_vitality().unwrap();
+        let (o, _) = k.admit(a, EntityId(13)).unwrap();
+        let f = k.frame_allocate(o).unwrap();
+        k.frame_write(o, f).unwrap().fill(0xA5);
+        let unissued = k.pin(o, f, 8, Direction::ToDevice).unwrap();
+        assert_eq!(k.settle(unissued, Some(8)), Ok(Settlement::Aborted));
+        for completed in [None, Some(0), Some(7), Some(9)] {
+            let t = k.pin(o, f, 8, Direction::ToDevice).unwrap();
+            assert_eq!(k.transfer_out(t).unwrap(), &[0xA5; 8]);
+            assert_eq!(k.settle(t, completed), Ok(Settlement::Aborted));
+            assert_eq!(k.pinned(), 0);
+            assert!(k.frame_read(o, f).unwrap().iter().all(|&x| x == 0xA5));
+        }
+    }
+
+    #[test]
     fn invalid_bounds_and_late_cancellation_have_no_effect() {
         let mut k = Kernel::new();
         let a = k.mint_vitality().unwrap();
@@ -405,12 +500,12 @@ mod tests {
             assert_eq!(k.pin(o, f, n, Direction::ToDevice), Err(Failure::Bounds));
         }
         let t = k.pin(o, f, 1, Direction::ToDevice).unwrap();
-        assert_eq!(k.settle(t), Ok(Settlement::Cancelled));
+        assert_eq!(k.settle(t, None), Ok(Settlement::Cancelled));
         let t2 = k.pin(o, f, 1, Direction::ToDevice).unwrap();
-        assert_eq!(k.settle(t), Err(Failure::Stale));
+        assert_eq!(k.settle(t, None), Err(Failure::Stale));
         k.frame_release(o, f).unwrap();
         assert_eq!(k.transfer_out(t2), Err(Failure::Stale));
-        assert_eq!(k.settle(t2), Ok(Settlement::Retired));
+        assert_eq!(k.settle(t2, None), Ok(Settlement::Retired));
         assert_eq!(k.frames_in_use(), 0);
     }
 }

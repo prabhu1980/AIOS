@@ -124,6 +124,24 @@ mod tests {
     }
 
     #[test]
+    fn one_full_window_is_valid_but_one_overwritten_stamp_refuses_the_whole_read() {
+        let log = Log::new();
+        for n in 1..=512 {
+            log.put(n, n * 10)
+        }
+        let mut first = Cursor::after(0);
+        assert_eq!(first.drain_from(&log, 512), Ok(512));
+        log.put(513, 5130);
+        let mut delayed = Cursor::after(0);
+        assert_eq!(
+            delayed.drain_from(&log, 512),
+            Err(CaptureError::NotRecorded)
+        );
+        assert_eq!((delayed.through, delayed.captured), (0, 0));
+        assert_eq!(first.drain_from(&log, 513), Ok(1));
+    }
+
+    #[test]
     fn missing_or_regressed_counters_never_advance_a_partial_batch() {
         let log = Log::new();
         let mut c = Cursor::after(99);

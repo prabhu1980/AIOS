@@ -6,10 +6,16 @@ use aios_contracts::{
     BootSlot, CadenceBand, EffectorKind, EntityId, EpistemicSource, FlowMeta, IpcMessage, IpcOp,
     LadderOutcome, SensoryChannel, SensoryEvent, Signal, SignalKind, SlotHealth,
 };
-use aios_kernel::{CallerContext, Kernel, VitalityAuthority};
+use aios_kernel::{
+    arch::{self, TaskExit, TaskOp},
+    CallerContext, Kernel, VitalityAuthority,
+};
 use aios_manomaya::{
     EffectError, EffectOutcome, IntentProposal, KarmendriyaPort, ManasEngine, SamkalpaOutcome,
 };
+use aios_vijnanamaya::execution::Dispatch;
+#[cfg(any(test, feature = "diagnostics"))]
+use aios_vijnanamaya::execution::FaultRecord;
 use aios_vijnanamaya::{
     kala::SampledTick,
     niscaya::{DiscernedEntity, FaultKind},
@@ -28,6 +34,11 @@ const BAND: CadenceBand = CadenceBand::Reflex;
 pub enum Error {
     Admission,
     Time,
+    Capture {
+        after: u64,
+        through: u64,
+        reason: aios_kernel::samples::CaptureError,
+    },
     Supervisor,
     Evidence,
     Transport,
@@ -244,10 +255,13 @@ impl Pending {
             return Err(Error::Correlation);
         }
         let received = self.request.receive(b, k)?;
-        let delta = match received.destination {
-            WORKER => 1,
-            PEER => 2,
+        let slot = match received.destination {
+            WORKER => 0,
+            PEER => 1,
             _ => return Err(Error::Correlation),
+        };
+        let TaskExit::Returned(result) = arch::task_call(slot, TaskOp::Run, received.word) else {
+            return Err(Error::Recovery);
         };
         let transfer = Transfer::issue(
             b,
@@ -255,7 +269,7 @@ impl Pending {
             received.destination,
             CLIENT,
             IpcOp::Pong,
-            received.word + delta,
+            result,
             self.seq,
         )?;
         Ok(Response {
@@ -270,6 +284,7 @@ pub struct Service {
     mind: ManasEngine,
     console: Console,
     worker: DiscernedEntity,
+    dispatch: [Dispatch; 2],
     fallback: DiscernedEntity,
     health: Health,
     generation: u32,
@@ -296,6 +311,7 @@ impl Service {
             mind: ManasEngine::new(),
             console: Console::default(),
             worker: DiscernedEntity::new(WORKER),
+            dispatch: [Dispatch::new(WORKER), Dispatch::new(PEER)],
             fallback: DiscernedEntity::new(BACKUP),
             health: Health::Ready,
             generation: 1,
@@ -458,7 +474,9 @@ impl Service {
             return Ok(());
         }
         let count = if lane == b'B' { 2 } else { 1 };
-        if self.mind.focus().normal_count() != 0
+        if (lane != b'P' && !self.dispatch[0].permits(&self.b, self.generation))
+            || (lane != b'Q' && !self.dispatch[1].permits(&self.b, 1))
+            || self.mind.focus().normal_count() != 0
             || self.mind.focus().has_override()
             || self.b.credits(CLIENT) < count
             || (lane != b'P' && self.b.credits(WORKER) == 0)
@@ -489,6 +507,9 @@ impl Service {
         {
             LadderOutcome::Waiting { .. } => (),
             LadderOutcome::AwaitingProbe => {
+                if !arch::reset_task(0) {
+                    return Err(Error::Recovery);
+                }
                 let challenge = self.tick;
                 let ping = Transfer::issue(
                     &mut self.b,
@@ -500,15 +521,11 @@ impl Service {
                     self.tick,
                 )?;
                 let input = ping.receive(&mut self.b, k)?;
-                let pong = Transfer::issue(
-                    &mut self.b,
-                    k,
-                    WORKER,
-                    PEER,
-                    IpcOp::Pong,
-                    input.word + 1,
-                    self.tick,
-                )?;
+                let TaskExit::Returned(value) = arch::task_call(0, TaskOp::Run, input.word) else {
+                    return Err(Error::Recovery);
+                };
+                let pong =
+                    Transfer::issue(&mut self.b, k, WORKER, PEER, IpcOp::Pong, value, self.tick)?;
                 let reply = pong.receive(&mut self.b, k)?;
                 if !self
                     .b
@@ -518,6 +535,9 @@ impl Service {
                     return Err(Error::Recovery);
                 }
                 self.generation = self.worker.generation();
+                if !self.dispatch[0].resume(self.generation) {
+                    return Err(Error::Recovery);
+                }
                 self.health = Health::Ready;
                 writeln!(out, "RECOVERED gen={} tick={}", self.generation, self.tick)?;
             }
@@ -559,7 +579,7 @@ impl Service {
             concat!(
                 "STATUS tick={} paused={} holders={} caps={} streams={} queued={} outstanding={} ",
                 "credits={} completed={} quiet={} wakes={} gen={} reason={} missed={} focus={} ",
-                "origin={} captured={} late={} max_batch={} lost={}"
+                "origin={} captured={} late={} max_batch={} lost={} clock={}"
             ),
             self.tick,
             u8::from(self.paused),
@@ -580,7 +600,16 @@ impl Service {
             samples.captured,
             samples.late,
             samples.max_batch,
-            self.tick - samples.start - samples.captured,
+            if self.samples.is_some() {
+                self.tick - samples.start - samples.captured
+            } else {
+                0
+            },
+            if self.samples.is_some() {
+                "irq"
+            } else {
+                "fixture"
+            },
         )?;
         Ok(())
     }
@@ -608,11 +637,30 @@ impl Service {
             Command::Request(lane, n) => self.request(k, out, lane, n)?,
             #[cfg(any(test, feature = "diagnostics"))]
             Command::Stall(fatal) if self.health == Health::Ready && self.observed == 7 => {
+                // Only the diagnostic profile selects the fixed exception entry.
+                // The CPU must actually deliver the fault before L2 records it.
+                let op = if fatal { TaskOp::Probe } else { TaskOp::Fault };
+                let TaskExit::Fault { code, address } = arch::task_call(0, op, 0) else {
+                    return Err(Error::Recovery);
+                };
+                if !self.dispatch[0].report(FaultRecord {
+                    entity: WORKER,
+                    generation: self.generation,
+                    code,
+                    location: address,
+                    tick: self.tick,
+                }) {
+                    return Err(Error::Recovery);
+                }
                 self.health = Health::Withheld {
                     fatal,
                     earliest: self.tick.saturating_add(30),
                 };
-                writeln!(out, "STALLED tick={}", self.tick)?;
+                writeln!(
+                    out,
+                    "STALLED tick={} gen={} code={} address={}",
+                    self.tick, self.generation, code, address
+                )?;
             }
             #[cfg(any(test, feature = "diagnostics"))]
             Command::Stall(_) => writeln!(out, "REJECTED")?,
@@ -634,7 +682,11 @@ impl Service {
             return Err(Error::Time);
         }
         if let Some(s) = &mut self.samples {
-            s.drain(now).map_err(|_| Error::Time)?;
+            s.drain(now).map_err(|reason| Error::Capture {
+                after: self.tick,
+                through: now,
+                reason,
+            })?;
             if s.captured != now - s.start {
                 return Err(Error::Time);
             }
@@ -649,8 +701,8 @@ impl Service {
             if id == WORKER && self.health != Health::Ready {
                 continue;
             }
-            // These are cooperative workers. Reach their idle poll and check the
-            // current caller before reporting progress. No interrupt pets a worker.
+            // Idle tasks have no pending call. A recorded fault withholds
+            // the heartbeat until a new generation proves it can answer.
             let (caller, _) = self.b.caller(id).ok_or(Error::Admission)?;
             if !k.caller_is_live(caller) || k.pending_len(id) != 0 {
                 return Err(Error::Transport);
@@ -671,6 +723,12 @@ impl Service {
                 return Err(Error::Supervisor);
             };
             self.mind.forget_entity(WORKER);
+            if self.dispatch[0]
+                .fault()
+                .is_none_or(|f| f.generation != self.generation || f.tick >= now)
+            {
+                return Err(Error::Recovery);
+            }
             writeln!(out, "EXPIRED tick={}", now)?;
             self.worker.inject(if fatal {
                 FaultKind::Fatal
@@ -714,6 +772,36 @@ mod tests {
             .pulse(k, now, || bytes.next(), &mut out)
             .unwrap_or_else(|e| panic!("tick {now}, {input:?}: {e:?}"));
         out
+    }
+
+    #[test]
+    fn actual_irq_log_to_live_service_consumes_each_sample_without_inventing_work() {
+        use aios_kernel::watchdog::{irq_ticks, on_timer_irq};
+        let mut k = Kernel::new();
+        let mut s = Service::start(&mut k).unwrap();
+        let first = irq_ticks();
+        s.bind_timer(first).unwrap();
+        for _ in 0..3 {
+            assert!(on_timer_irq())
+        }
+        let mut report = String::new();
+        let mut input = "?\n".bytes();
+        s.pulse(&mut k, first + 3, || input.next(), &mut report)
+            .unwrap();
+        assert!(report.contains("wakes=1"));
+        assert!(report.contains("captured=3 late=2 max_batch=3 lost=0 clock=irq"));
+        assert_eq!(
+            s.pulse(&mut k, first + 3, || None, &mut report),
+            Err(Error::Time)
+        );
+        assert!(matches!(
+            s.pulse(&mut k, first + 4, || None, &mut report),
+            Err(Error::Capture {
+                reason: aios_kernel::samples::CaptureError::NotRecorded,
+                ..
+            })
+        ));
+        assert_eq!((s.tick, s.wakes, s.completed), (first + 3, 1, 0));
     }
 
     #[test]
