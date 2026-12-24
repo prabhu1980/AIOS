@@ -73,3 +73,50 @@ fn normal_profile_does_not_run_diagnostic_commands() {
         )
     );
 }
+
+#[test]
+fn a_buffered_suffix_cannot_undo_stop_or_create_an_extra_receipt() {
+    let input = b"Q00000001\r\nQab!R\r\n?\nR\nB00000001\n?\n";
+    for split in 0..=input.len() {
+        let mut k = Kernel::new();
+        let mut service = Service::start(&mut k).unwrap();
+        let mut out = String::new();
+        let mut consumed = 0;
+        for tick in 1..=input.len() {
+            let available = if tick == 1 { split } else { input.len() };
+            service
+                .pulse(
+                    &mut k,
+                    tick as u64,
+                    || {
+                        let byte = input[..available].get(consumed).copied()?;
+                        consumed += 1;
+                        Some(byte)
+                    },
+                    &mut out,
+                )
+                .unwrap();
+            if consumed == input.len() {
+                break;
+            }
+        }
+        assert_eq!(consumed, input.len());
+        let lines: Vec<_> = out.lines().collect();
+        assert_eq!(lines.len(), 7, "split {split}: {out}");
+        assert!(lines[0].starts_with("REPLY lane=Q input=1 output=2 seq=1 decision=1 "));
+        assert_eq!(lines[1], "STOPPED");
+        assert!(lines[2].starts_with("STATUS ") && lines[2].contains(" paused=1 "));
+        assert_eq!(lines[3], "RESUMED");
+        assert!(lines[4].starts_with("REPLY lane=P input=1 output=3 seq=3 decision=3 "));
+        assert!(lines[5].starts_with("REPLY lane=Q input=1 output=2 seq=2 decision=2 "));
+        for field in [
+            "STATUS ",
+            " paused=0 ",
+            " queued=0 outstanding=0 ",
+            " completed=3 ",
+            " failed=0 ",
+        ] {
+            assert!(lines[6].contains(field), "split {split}: {out}");
+        }
+    }
+}

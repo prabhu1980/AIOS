@@ -1,0 +1,70 @@
+# 3.8a · Privileged boundary inventory
+
+**Source baseline** [3.7h at f852e7d9306e22519733a6f06a0514ee4316abcf](https://github.com/prabhu1980/AIOS/tree/f852e7d9306e22519733a6f06a0514ee4316abcf). Line references below refer to this version. The machine-readable inventory accompanies the checked-out source. Review later moves against these original responsibilities.
+
+**Current guarantee.** Only Q and P execute fixed computations in separate user address spaces. Startup, L1, L2, L3, the service, request accounting and the L4 serial adapter execute together at kernel privilege. Safe Rust and crate boundaries constrain interfaces within this shared domain. A healthy peer can outlive a failed worker. Independent operator control during supervisor failure remains open.
+
+## Responsibility after the 3.8a split
+
+[Praśna Upaniṣad 3.4](https://www.wisdomlib.org/hinduism/book/prashna-upanishad-shankara-bhashya/d/doc145310.html) suggests separate duties. [Bhagavad Gītā 18.20](https://heritage.iitk.ac.in/SBG/18.20) suggests preserving unity across them. Here the engineering interpretation is a single history with distinct responsibilities. Neither text establishes that the implementation is correct.
+
+- [L1](../../kernel/src) owns delivery, traces and physical resources. [L2](../../vijnanamaya/src) owns admission, permits and recovery decisions. [L3](../../manomaya/src) owns intent and ticket consumption. [L4](../../pranamaya/src) transfers permitted bytes. A device adapter cannot make an admission decision.
+- [Service](../../runtime/src/continuity.rs) alone advances request counters. Its [framing](../../runtime/src/continuity/framing.rs), [transport](../../runtime/src/continuity/transport.rs), [worker calls](../../runtime/src/continuity/worker.rs), [witness checks](../../runtime/src/continuity/recovery.rs) and [reporting](../../runtime/src/continuity/report.rs) retain their original privilege. These modules are internal organization within a single process.
+- [Bhagavad Gītā 18.30](https://heritage.iitk.ac.in/SBG/18.30) guides the decision to withhold an action when its authority is uncertain. [Protocol tests](../../runtime/tests/continuity_protocol.rs) cover partial and coalesced commands, explicit resume and distinct receipts. L3 also rejects an identical approval from a different or retired engine. A future isolated operator service must still enforce stop immediately before issue.
+
+## Startup and retained privilege
+
+| Stage | Trusted calls, state and failure behavior | Source |
+|---|---|---|
+| Firmware entry | `efi_main` claims a single entry, initializes the early UART and calls UEFI `SetWatchdogTimer` to disable the firmware watchdog. The diagnostics feature runs a separate seed kernel and memory store before the live handoff. The live `Service::start` receives the static kernel before exit. | [boot](../../boot/src/main.rs#L235-L318), [seed](../../runtime/src/seed.rs#L20-L40) |
+| Final memory map | `GetMemoryMap` uses a resident 32 KiB, 8-byte-aligned buffer. Check descriptor version, stride, page alignment, nonzero length and bounded arithmetic. Keep runtime and non-conventional pages reserved in the summary. Retry a failed `ExitBootServices` with a fresh key up to four total attempts. Stop on invalid input. The result counts pages. Interval overlap, usable ownership and exclusion of every occupied frame still need validation. | [UEFI calls](../../boot/src/main.rs#L115-L176), [map](../../runtime/src/handoff.rs#L1-L48) |
+| After exit | Boot arms the architecture timer and watchdog, observes 11 beats, prepares both tasks, binds the console and IRQ cursor, waits for a new tick and drives the retained foreground. Watchdog refresh follows a successful pulse. Startup failure, panic, unexpected kernel exception or foreground error enters the halt path. Early output and fatal reports use the HAL directly, outside ordinary console grants. | [boot loop](../../boot/src/main.rs#L320-L444), [task check](../../boot/src/main.rs#L178-L229), [serial](../../kernel/src/serial.rs) |
+
+## Machine interfaces and mappings
+
+The single active CPU and non-nested timer writer are assumptions. Each architecture reserves ten 4 KiB pages per task in the image. These pages and the staging pool below have distinct owners. There is no general allocator for firmware-reported RAM.
+
+| Interface | x86-64 · q35 | AArch64 · virt |
+|---|---|---|
+| Timer and routing | [IDT and PIC](../../kernel/src/arch/x86_64.rs#L80-L214). Load IDTR, remap 8259 ports `0x20/21` and `0xa0/a1`, mask all except IRQ0. Program PIT `0x40/43` mode 3 with divisor 11,932. Vector `0x20` acknowledges the master PIC, advances the watchdog and charges the slice. Port `0x80` supplies programming delays. | [Vectors and GICv2](../../kernel/src/arch/aarch64.rs#L33-L200). Install VBAR_EL1, configure distributor `0x08000000` and CPU interface `0x08010000`. Read IAR, rearm virtual timer PPI 27 with `CNTFRQ / 100`, advance the watchdog and acknowledge valid IDs via EOIR. Only delivered timer IRQs reduce the user budget. |
+| Translation | [CR3 and descriptors](../../kernel/src/arch/x86_64/tasks.rs#L128-L245). Four levels, EFER.NXE enabled, CR4.PGE cleared. Root entry 0 inherits the low identity map with user access cleared. For `B = 1 << 39`, map user RX at `B + 0x1000` and RW/NX stack at `B + 0x3000` or `B + 0x5000`. Leave neighboring and peer stack pages absent. Four kernel RW/NX IRQ pages start at `B + 0x8000`. Install GDT, TSS.RSP0 and gate selectors. | [TTBR0 and pages](../../kernel/src/arch/aarch64/tasks.rs#L87-L224). Require EL1h, compatible translation and memory attributes. Verify identity via AT/PAR within the fixed `[0x40000000, 0x80000000)` interval. User RX at `0x10000`, guarded RW/NX stack at `0x20000` or `0x24000`. Only the privileged vector page and exception frame join them in the task root. Reload code with cache maintenance. |
+| Entry and exit | [Win64 assembly](../../kernel/src/arch/x86_64/entry.S#L10-L121). Save kernel stack, CR3 and FP state. Enter CPL3 by IRETQ. DPL3 `INT 0x80` returns a value. Vectors 6, 13 and 14 report task exceptions with IP or CR2. A third charged IRQ preempts the call. Restore kernel CR3 and stack. | [Transition assembly](../../kernel/src/arch/aarch64/transition.S#L21-L224). Save privileged state, switch TTBR0 and VBAR, invalidate translations, trap EL0 SIMD and enter via ERET. SVC 0 returns a value. Other synchronous exceptions record ESR and FAR or PC. Restore the kernel root before IRQ handling. Resume until the second charged timer IRQ ends the call. |
+| UART and counter | [COM1](../../kernel/src/arch/x86_64.rs#L216-L323) at `0x3f8` via IN/OUT. IRQ4 masked. Timestamp via LFENCE/RDTSC. The reported x86 boot level is a [constant](../../kernel/src/arch/mod.rs#L205-L220). | [PL011](../../kernel/src/arch/aarch64.rs#L202-L287) at `0x09000000` via volatile data and flag registers. No UART interrupt armed. Timestamp via ISB/CNTVCT_EL0. Read CurrentEL at startup. |
+
+Both HALs expose `prepare_tasks`, `reset_task` and `task_call` to trusted code. [x86 snippets](../../kernel/src/arch/x86_64/entry.S#L131-L161) and [ARM images](../../kernel/src/arch/aarch64/transition.S#L226-L248) embed the arithmetic and diagnostic entries. An overrun discards that call. There is no general process resume or user IPC syscall. Trusted runtime receives the request, selects a fixed entry and sends the verified result. Host [task fixtures](../../kernel/src/arch/mod.rs#L32-L54) cannot establish CPU isolation.
+
+## Authority ledger
+
+| Operation | Who actually holds authority at 3.7h | Enforcement and remaining dependency |
+|---|---|---|
+| Create and retire | [Service startup](../../runtime/src/continuity.rs#L394-L425) obtains one `VitalityAuthority` per live kernel. L2 retains a copy and exposes [`authority()`](../../vijnanamaya/src/buddhi.rs#L178-L210). | [Kernel](../../kernel/src/core.rs#L58-L132) checks the token for admission and entity revocation. [Recovery](../../vijnanamaya/src/niscaya.rs#L289-L453) and [quarantine](../../vijnanamaya/src/vairagya.rs#L116-L175) exercise these powers. The same token also enables reserved staging. Separate creation, resource, restart and dispatch rights remain open. |
+| Send, receive and share | L2 holds the caller and endpoint pair for client 800, Q 801 and P 802. L1 issues a sealed caller, slot and generation-bearing capability. | [IPC](../../kernel/src/core.rs#L189-L321) checks caller and rights, routes typed records through 12 × 4 × 16 slots and assigns traces. [Streams](../../kernel/src/core.rs#L325-L378) expose allocation, read grants, write, read and release through Rust references. L1 also exposes a [trait adapter](../../kernel/src/vital_api.rs). |
+| Authorize and settle work | L3 owns [scoped approvals](../../manomaya/src/manas.rs#L196-L258). L2 supplies eligibility and budgets. Runtime [rechecks](../../runtime/src/continuity.rs#L216-L266) live identities and rights, admits and [settles](../../runtime/src/continuity.rs#L433-L668) each request. | Keep `accepted = completed + failed + outstanding`. A declined attempt adds no debt. A correlated IPC result can complete before UART transmission. Q restart needs [P's live exchange rights](../../runtime/src/continuity.rs#L745-L808) and an independent reply. P can retire while Q continues. |
+| Allocate and transfer | [Frames](../../kernel/src/frames.rs#L139-L343) provide four ordinary pages plus one reserved page. Owner and reader identities govern access. A transfer ticket binds frame generation, length, direction and transfer ID. | Exclusive writing, retirement and pin settlement gate reuse. [Registry](../../runtime/src/device_registry.rs#L96-L180) acquires the reserve via L2 authority, stages the prefix, submits, settles and releases. A pin is a state of the same frame. No DMA or bus-master separation is established. |
+| Drive serial | L2 [binds and consumes permits](../../vijnanamaya/src/console_grant.rs#L36-L122). The registry checks the client's current capability and supplies only a bounded slice and two register operations to [L4](../../pranamaya/src/lib.rs#L12-L96). | One read of up to 16 bytes and one write of up to 768 bytes per sampled tick. [TX samples again](../../runtime/src/device_registry.rs#L60-L77) after processing. Authorization at issue and successful polling do not establish physical receipt. |
+
+## Why STOP still depends on ordinary service
+
+1. The [guarded wait](../../kernel/src/arch/mod.rs#L56-L88) uses CLI/recheck/STI-HLT or DAIF/recheck/WFI. Boot grounding also uses [stillness](../../kernel/src/stillness.rs#L31-L58). The nominal 100 Hz timer wakes polling. UART arrival alone has no dedicated wake route.
+2. [Watchdog](../../kernel/src/watchdog.rs#L12-L81) and [512-entry sample log](../../kernel/src/samples.rs#L7-L99) share the timer. A missed foreground deadline trips after more than 330 delivered IRQs. A late batch is measurable. An undelivered IRQ produces no stamp. A stopped timer cannot be diagnosed by the same counter.
+3. [Foreground](../../runtime/src/continuity.rs#L817-L839) needs the ordinary UART, client binding, L2 permit, reserved page and response buffer. L4 reads through `!` or a line terminator. [Heartbeat, recovery and expiry processing](../../runtime/src/continuity.rs#L962-L1054) precede command dispatch. Control bypasses normal focus capacity but still runs in this same loop.
+4. [STOP](../../runtime/src/continuity.rs#L922-L955) sets a service boolean. Status reads L2 and L3 state. Cancel asks L3 to discard pending focus. Resume clears the boolean on `R`. There is no independent admission epoch, authenticated resume, persistent receipt custodian or dedicated control CPU reservation. HAL halt leaves no operator loop.
+
+## Review gate
+
+Use Python 3.11 or newer at the repository root. The [checker](../../tests/privileged_inventory.py) reads local files only. It never refreshes the [reviewed inventory](../../tests/privileged_inventory.json) itself.
+
+```sh
+python3 tests/privileged_inventory.py --self-test
+python3 tests/privileged_inventory.py --sites
+python3 tests/privileged_inventory.py --emit > inventory.candidate.json
+git diff --no-index tests/privileged_inventory.json inventory.candidate.json
+```
+
+At the baseline the check covers 89 files, including seven Rust files containing raw interfaces and two assembly files. The index lists matching source lines by category. It includes declarations, host fixtures and inline tests. Categories overlap. SHA-256 covers the complete UTF-8 text with normalized newlines for each workspace `src` file, package and workspace manifests, lockfile, toolchain selection and Cargo config. Even a change outside the lexical index requires review. A missing or malformed manifest, missing input, changed digest, unreviewed raw location or missing safety lint fails the check.
+
+- Inspect the actual source diff and each new authority holder. Record the affected target, owner, failure behavior and retirement rule. Review a candidate separately before replacing the frozen file. Never accept a generated inventory automatically.
+- The eight in-memory rejection checks exercise missing assembly, changed instructions, authority drift, new source, unexpected unsafe or assembly sites, removed safety lint and altered watchdog limit. No fixture changes a worktree.
+- This is a source review aid. It does not expand macros, infer dynamic call paths or verify compiled code. The checker, standalone harnesses, build environment, firmware, compiler and hardware need separate evidence. Re-run [host and guest qualification](../TESTING_AND_QEMU.md) for affected paths.
+
+**Hold any claim of independent stop** until a separate endpoint, execution reserve, memory and receipt path work with L2 stalled, L3 stalled and both stalled. Saturate ordinary resources, stop between approval and issue, withhold one authentic receipt, restart services and deliver that receipt twice. Require no new ordinary issue after the committed stop epoch, one terminal settlement, explicit unresolved status until confirmation and fresh authorization before reopening. Keep hardware watchdog, power and board claims separate.

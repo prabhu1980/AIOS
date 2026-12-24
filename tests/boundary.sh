@@ -63,4 +63,5 @@ if grep -R -n -E 'unsafe[[:space:]]*(\{|fn|impl|trait)' "${pure_sources[@]}" --i
   echo "pure logic crates must remain free of unsafe" >&2
   exit 1
 fi
+python3 "$ROOT/tests/privileged_inventory.py" --self-test
 echo "architecture boundary verified"
