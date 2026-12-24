@@ -200,6 +200,20 @@ impl Prana {
         }
     }
 
+    /// Visits every live admitted entity with `(id, energy_remaining, energy_budget, last_heartbeat)`.
+    pub fn scan_live(&self, mut visit: impl FnMut(EntityId, u32, u32, u64)) {
+        for record in self.records.iter().flatten() {
+            if record.live {
+                visit(
+                    record.id,
+                    record.energy_remaining,
+                    record.energy_budget,
+                    record.last_heartbeat,
+                );
+            }
+        }
+    }
+
     /// Drops `entity` from the vital table. Missing entities are a no-op.
     pub fn release(&mut self, entity: EntityId) -> bool {
         if let Some(index) = self

@@ -11,10 +11,10 @@ use crate::apana::{Apana, SlotSnapshot};
 use crate::clock::OjasClock;
 use crate::ids;
 use crate::kernel_api::VitalKernel;
-use crate::prana::{Prana, PranaError, DEFAULT_ENERGY, MAX_ADMITTED};
+use crate::prana::{Prana, PranaError, DEFAULT_ENERGY, HEARTBEAT_TIMEOUT, MAX_ADMITTED};
 use crate::samana::{DispatchDecision, Samana, SamanaError, Work};
 use crate::udana::{FaultKind, Udana, VitalEntity};
-use crate::upaprana::{IrritantKind, TransitionTag, Upaprana};
+use crate::upaprana::{DevadattaCue, IrritantKind, KrkaraAlert, TransitionTag, Upaprana};
 use crate::vyana::{circulate, DriverKind, IsolatedDriver};
 
 /// Failure on a guarded Prāṇa-over-Ānandamaya flow call.
@@ -48,6 +48,10 @@ pub struct SpandaReport {
     pub dispatched: Option<CadenceBand>,
     /// Actual work item dispatched, if any.
     pub work: Option<Work>,
+    /// Restorative or stillness cue emitted by Devadatta, if any.
+    pub devadatta: Option<DevadattaCue>,
+    /// Count of live entities exhibiting `Ojas` hunger or heartbeat thirst alerts.
+    pub deficits: u8,
 }
 
 /// Ekādaśa housekeeping cadence re-exported from [`crate::apana`].
@@ -181,9 +185,23 @@ impl<C: Copy, A: Copy> VitalEngine<C, A> {
         Ok((caller, cap))
     }
 
-    /// Queues work for a later pulse.
+    /// Queues work for a later pulse, feeding Samāna saturation directly to Nāga.
     pub fn submit_work(&mut self, work: Work) -> Result<(), crate::samana::SamanaError> {
-        self.samana.enqueue(work)
+        let band = work.band;
+        match self.samana.enqueue(work) {
+            Ok(()) => {
+                if self.samana.backpressure(band) == aios_contracts::Backpressure::Clear {
+                    self.upaprana.naga.observe_clear(band);
+                }
+                Ok(())
+            }
+            Err(err) => {
+                if err == SamanaError::Backpressure {
+                    let _ = self.upaprana.naga.observe_pressure(band, true);
+                }
+                Err(err)
+            }
+        }
     }
 
     /// Records a heartbeat at the trusted clock.
@@ -206,6 +224,27 @@ impl<C: Copy, A: Copy> VitalEngine<C, A> {
     /// Restores Ojas budgets for the next epoch.
     pub fn refill_ojas(&mut self) {
         self.prana.refill_epoch();
+    }
+
+    /// Begins a fresh recovery cycle after `Śānta` stillness while preserving the
+    /// *bīja* boot-slot ledger and folding `TransitionTag::ResetCycle` into Dhanañjaya.
+    pub fn reset_recovery_cycle<K: VitalKernel<Caller = C, Authority = A>>(
+        &mut self,
+        kernel: &K,
+        retry_budget: u8,
+        restart_budget: u8,
+    ) {
+        self.udana.reset_cycle(retry_budget, restart_budget);
+        self.upaprana.dhananjaya.resume_from_linger();
+        self.upaprana.dhananjaya.record_transition(
+            TransitionTag::ResetCycle,
+            EntityId(0),
+            self.prana.now(),
+            kernel
+                .holder_slots_in_use()
+                .saturating_add(kernel.capability_slots_in_use())
+                .saturating_add(kernel.stream_slots_in_use()),
+        );
     }
 
     /// Runs Udāna for `entity`/`fallback` on the unified vital clock.
@@ -286,11 +325,20 @@ impl<C: Copy, A: Copy> VitalEngine<C, A> {
         let holders = kernel.holder_slots_in_use();
         let caps = kernel.capability_slots_in_use();
         let streams = kernel.stream_slots_in_use();
+        let slot_sum = holders.saturating_add(caps).saturating_add(streams);
+        if self.udana.last_rung() == RecoveryRung::AbRollback {
+            self.upaprana.dhananjaya.record_transition(
+                TransitionTag::RollbackVerdict,
+                entity_id,
+                tick,
+                slot_sum,
+            );
+        }
         self.upaprana.dhananjaya.record_transition(
             TransitionTag::Recovery,
             entity_id,
             tick,
-            holders.saturating_add(caps).saturating_add(streams),
+            slot_sum,
         );
         if outcome == LadderOutcome::Santa {
             let _ = self
@@ -311,8 +359,10 @@ impl<C: Copy, A: Copy> VitalEngine<C, A> {
         self.udana.recovery_ready(tick)
     }
 
-    /// Sends IPC through Prāṇamaya's `Ojas` gate so runaway flow never floods Ānandamaya.
+    /// Sends IPC through Prāṇamaya's `Ojas` + Upaprāṇa gates so runaway flow never floods
+    /// Ānandamaya. When calm, adds only a single zero-friction branch before `Ojas`.
     /// Energy is refunded atomically if L1 refuses the signal.
+    #[inline]
     pub fn spanda_send<K: VitalKernel<Caller = C, Authority = A>>(
         &mut self,
         kernel: &mut K,
@@ -323,18 +373,28 @@ impl<C: Copy, A: Copy> VitalEngine<C, A> {
         if self.apana.is_quarantined(sender) {
             return Err(FlowError::Vital(PranaError::Quarantined));
         }
-        if self.upaprana.kurma.is_shuttered(sender, self.prana.now()) {
-            return Err(FlowError::Vital(PranaError::Shuttered));
+        let band = message.flow.cadence_band;
+        let calm = self.upaprana.is_calm();
+        if !calm {
+            // Nāga sheds saturated Background before touching L1 or charging Ojas.
+            if self.upaprana.naga.should_shed_background(band) {
+                return Err(FlowError::Ring(RingError::Full));
+            }
+            // Kūrma shutters only true fault/storm offenders (never tripped by Background spill).
+            if self.upaprana.kurma.is_shuttered(sender, self.prana.now()) {
+                return Err(FlowError::Vital(PranaError::Shuttered));
+            }
         }
         let (caller, _) = self
             .caller(sender)
             .ok_or(FlowError::Vital(PranaError::Unknown))?;
         self.prana.charge(sender, cost).map_err(FlowError::Vital)?;
-        let band = message.flow.cadence_band;
         match kernel.ipc_send(caller, message) {
             Ok(trace) => {
-                self.upaprana.naga.observe_clear(band);
-                self.upaprana.krkara.clear(sender);
+                if !calm {
+                    self.upaprana.naga.observe_clear(band);
+                    self.upaprana.krkara.clear(sender);
+                }
                 Ok(trace)
             }
             Err(err) => {
@@ -342,13 +402,20 @@ impl<C: Copy, A: Copy> VitalEngine<C, A> {
                 match err {
                     RingError::Full => {
                         let _ = self.upaprana.naga.observe_pressure(band, true);
-                        let _ = self.upaprana.kurma.record_glitch(sender, self.prana.now());
+                        // Keep Background pressure inside Nāga so Reflex stays open.
+                        if !matches!(band, CadenceBand::Background) {
+                            let _ = self.upaprana.kurma.record_glitch(sender, self.prana.now());
+                        }
                     }
                     RingError::Invalid => {
-                        let _ = self
-                            .upaprana
-                            .krkara
-                            .record_irritant(sender, IrritantKind::Rejected);
+                        if matches!(
+                            self.upaprana
+                                .krkara
+                                .record_irritant(sender, IrritantKind::Rejected),
+                            KrkaraAlert::Eject { .. }
+                        ) {
+                            let _ = self.upaprana.kurma.record_glitch(sender, self.prana.now());
+                        }
                     }
                     _ => {}
                 }
@@ -359,6 +426,8 @@ impl<C: Copy, A: Copy> VitalEngine<C, A> {
 
     /// Receives one signal from L1 using Samāna's burst-fairness policy directly over
     /// `pending_mask` + `ipc_recv_band` (zero duplicate queues).
+    /// Draining a `Background` signal automatically relieves any Nāga pressure latch.
+    #[inline]
     pub fn spanda_recv<K: VitalKernel<Caller = C, Authority = A>>(
         &mut self,
         kernel: &mut K,
@@ -382,6 +451,9 @@ impl<C: Copy, A: Copy> VitalEngine<C, A> {
             .ipc_recv_band(caller, cap, band)
             .map_err(FlowError::Ring)?;
         self.samana.note_band_dispatch(band);
+        if self.upaprana.naga.pressured_mask() != 0 {
+            self.upaprana.naga.observe_clear(band);
+        }
         Ok(signal)
     }
 
@@ -509,12 +581,57 @@ impl<C: Copy, A: Copy> VitalEngine<C, A> {
         };
         self.ticks_run = self.ticks_run.saturating_add(1);
         let _ = self.apana.note_pulse(self.ticks_run);
-        let _ = self.upaprana.devadatta.observe_pulse(dispatched.is_some());
+        let mut deficits = 0u8;
+        let krkara = &mut self.upaprana.krkara;
+        self.prana.scan_live(|entity, rem, budget, last_hb| {
+            if krkara
+                .check_deficit(entity, rem, budget, last_hb, tick, HEARTBEAT_TIMEOUT)
+                .is_some()
+            {
+                deficits = deficits.saturating_add(1);
+            }
+        });
+        let devadatta = self.upaprana.devadatta.observe_pulse(dispatched.is_some());
         Ok(SpandaReport {
             tick,
             dispatched: dispatched.map(|work| work.band),
             work: dispatched,
+            devadatta,
+            deficits,
         })
+    }
+
+    /// True when any registered entity has a pending signal waiting inside Ānandamaya.
+    pub fn has_pending_signals<K: VitalKernel<Caller = C, Authority = A>>(
+        &self,
+        kernel: &K,
+    ) -> bool {
+        self.registry
+            .iter()
+            .flatten()
+            .any(|bound| kernel.pending_mask(bound.entity) != 0)
+    }
+
+    /// One self-healing Śiva–Śakti cycle: runs a bounded `spanda_tick`, renews `Ojas`
+    /// on Devadatta's *Ekādaśa* stretch (11 active pulses), and yields into Ānandamaya
+    /// stillness (`enter_stillness`, e.g. `stillness::idle_once`) once quiet and clear.
+    pub fn self_heal_cycle<K: VitalKernel<Caller = C, Authority = A>, T: OjasClock>(
+        &mut self,
+        kernel: &mut K,
+        clock: &T,
+        mut enter_stillness: impl FnMut(),
+    ) -> Result<SpandaReport, PranaError> {
+        let report = self.spanda_tick(kernel, clock)?;
+        if report.devadatta == Some(DevadattaCue::RefreshEpoch) {
+            self.refill_ojas();
+        }
+        if report.work.is_none()
+            && !self.has_pending_signals(kernel)
+            && self.upaprana.devadatta.ready_for_stillness()
+        {
+            enter_stillness();
+        }
+        Ok(report)
     }
 
     fn forget(&mut self, entity: EntityId) {
@@ -1365,26 +1482,25 @@ mod tests {
         let (_, cap_a) = engine.admit(&mut kernel, EntityId::CORE, 64).unwrap();
         let _ = engine.admit(&mut kernel, EntityId::SAMPLE, 64).unwrap();
         let cost = core::num::NonZeroU32::MIN;
-        let bg = |to, word| aios_contracts::IpcMessage {
+        let msg = |band, to, word| aios_contracts::IpcMessage {
             capability: cap_a,
             from: EntityId::CORE,
             to,
             op: aios_contracts::IpcOp::Ping,
-            flow: aios_contracts::FlowMeta::new(
-                aios_contracts::CadenceBand::Background,
-                word,
-                EntityId::CORE,
-            ),
+            flow: aios_contracts::FlowMeta::new(band, word, EntityId::CORE),
             stream: None,
             word,
         };
+        let bg = |to, word| msg(aios_contracts::CadenceBand::Background, to, word);
+        let reflex = |to, word| msg(aios_contracts::CadenceBand::Reflex, to, word);
+
         // Fill L1 Background ring (depth 16).
         for i in 0..16u64 {
             engine
                 .spanda_send(&mut kernel, bg(EntityId::SAMPLE, i), cost)
                 .unwrap();
         }
-        // Three Full rejections trigger both Naga vent and Kurma blink shutter.
+        // Three Full rejections trip Naga ONLY (Reflex must stay open!).
         for i in 16..19u64 {
             assert_eq!(
                 engine.spanda_send(&mut kernel, bg(EntityId::SAMPLE, i), cost),
@@ -1396,10 +1512,60 @@ mod tests {
             .upaprana()
             .naga
             .should_shed_background(aios_contracts::CadenceBand::Background));
+        assert!(!engine.upaprana().kurma.has_shutters());
+        // Proactive Background shed does NOT charge Ojas.
+        let ojas_before = engine.prana.energy_remaining(EntityId::CORE);
         assert_eq!(
             engine.spanda_send(&mut kernel, bg(EntityId::SAMPLE, 19), cost),
+            Err(super::FlowError::Ring(aios_contracts::RingError::Full))
+        );
+        assert_eq!(engine.prana.energy_remaining(EntityId::CORE), ojas_before);
+        // Reflex lifeline stays wide open despite Background saturation!
+        assert!(engine
+            .spanda_send(&mut kernel, reflex(EntityId::SAMPLE, 20), cost)
+            .is_ok());
+
+        // Drain Reflex then Background: draining Background automatically clears Naga.
+        let _ = engine.spanda_recv(&mut kernel, EntityId::SAMPLE).unwrap();
+        let mut drained_bg = false;
+        for _ in 0..16 {
+            let sig = engine.spanda_recv(&mut kernel, EntityId::SAMPLE).unwrap();
+            if sig.band() == aios_contracts::CadenceBand::Background {
+                drained_bg = true;
+                break;
+            }
+        }
+        assert!(drained_bg);
+        assert!(!engine
+            .upaprana()
+            .naga
+            .is_pressured(aios_contracts::CadenceBand::Background));
+
+        // Repeated invalid rejects escalate Krkara Eject -> Kurma shutter.
+        for i in 0..crate::upaprana::KRKARA_SNEEZE_THRESHOLD as u64 {
+            assert_eq!(
+                engine.spanda_send(&mut kernel, bg(EntityId(999), 30 + i), cost),
+                Err(super::FlowError::Ring(aios_contracts::RingError::Invalid))
+            );
+        }
+        assert_eq!(
+            engine.upaprana().krkara.last_irritant(EntityId::CORE),
+            Some(crate::upaprana::IrritantKind::Rejected)
+        );
+        assert_eq!(engine.upaprana().kurma.blinks(), 0);
+        // Two more ejects trip Kurma (3rd glitch).
+        for i in 0..2u64 {
+            assert_eq!(
+                engine.spanda_send(&mut kernel, bg(EntityId(999), 40 + i), cost),
+                Err(super::FlowError::Ring(aios_contracts::RingError::Invalid))
+            );
+        }
+        assert!(engine.upaprana().kurma.has_shutters());
+        assert_eq!(
+            engine.spanda_send(&mut kernel, reflex(EntityId::SAMPLE, 50), cost),
             Err(super::FlowError::Vital(crate::prana::PranaError::Shuttered))
         );
+
         // Advance past Kurma cooldown with quiet pulses: Kurma reopens, Devadatta grants stillness.
         let mut clock = StepClock::new(0);
         for _ in 0..crate::upaprana::KURMA_COOLDOWN_TICKS {
@@ -1408,18 +1574,67 @@ mod tests {
             let _ = engine.record_heartbeat(EntityId::SAMPLE, &clock);
             engine.spanda_tick(&mut kernel, &clock).unwrap();
         }
-        assert_eq!(engine.upaprana().kurma.active_shutters(), 0);
+        assert!(!engine.upaprana().kurma.has_shutters());
         assert!(engine.upaprana().devadatta.ready_for_stillness());
-        // Irritant (invalid destination) is caught by Krkara.
-        assert_eq!(
-            engine.spanda_send(&mut kernel, bg(EntityId(999), 20), cost),
-            Err(super::FlowError::Ring(aios_contracts::RingError::Invalid))
-        );
-        assert_eq!(
-            engine.upaprana().krkara.last_irritant(EntityId::CORE),
-            Some(crate::upaprana::IrritantKind::Rejected)
-        );
-        // Dhananjaya preserved unbroken admission transitions.
         assert!(engine.upaprana().dhananjaya.transitions() >= 2);
+    }
+
+    #[test]
+    fn self_heal_cycle_renews_ojas_and_enters_stillness() {
+        let mut kernel = Kernel::new();
+        let authority = kernel.mint_vitality().unwrap();
+        let mut engine = VitalEngine::new(authority);
+        engine.admit(&mut kernel, EntityId::CORE, 16).unwrap();
+        let mut clock = StepClock::new(0);
+        let mut slept = 0u32;
+
+        // Drive 11 active pulses (Ekadasa): last pulse triggers RefreshEpoch -> Ojas refilled.
+        for _ in 0..crate::upaprana::DEVADATTA_STRETCH_CADENCE {
+            clock.advance();
+            engine.record_heartbeat(EntityId::CORE, &clock).unwrap();
+            engine
+                .submit_work(crate::samana::Work {
+                    entity: EntityId::CORE,
+                    band: aios_contracts::CadenceBand::Vital,
+                    cost: core::num::NonZeroU32::MIN,
+                })
+                .unwrap();
+            let report = engine
+                .self_heal_cycle(&mut kernel, &clock, || slept += 1)
+                .unwrap();
+            assert_eq!(slept, 0);
+            if report.devadatta == Some(crate::upaprana::DevadattaCue::RefreshEpoch) {
+                assert_eq!(engine.prana.energy_remaining(EntityId::CORE), Some(16));
+            }
+        }
+        assert_eq!(engine.upaprana().devadatta.stretches(), 1);
+
+        // Drain Ojas <= 25% and verify spanda_tick automatically raises Krkara deficit alert.
+        engine
+            .prana
+            .charge(EntityId::CORE, core::num::NonZeroU32::new(13).unwrap())
+            .unwrap();
+        clock.advance();
+        engine.record_heartbeat(EntityId::CORE, &clock).unwrap();
+        let report = engine
+            .self_heal_cycle(&mut kernel, &clock, || slept += 1)
+            .unwrap();
+        assert!(report.deficits >= 1);
+
+        // After 3 quiet pulses with empty L1 rings, self_heal_cycle yields to Anandamaya stillness.
+        for _ in 0..crate::upaprana::DEVADATTA_REST_THRESHOLD {
+            clock.advance();
+            engine.record_heartbeat(EntityId::CORE, &clock).unwrap();
+            let _ = engine
+                .self_heal_cycle(&mut kernel, &clock, || slept += 1)
+                .unwrap();
+        }
+        assert!(slept >= 1);
+
+        // reset_recovery_cycle clears linger watch and folds TransitionTag::ResetCycle.
+        let before = engine.upaprana().dhananjaya.transitions();
+        engine.reset_recovery_cycle(&kernel, 2, 1);
+        assert!(!engine.upaprana().dhananjaya.is_lingering());
+        assert_eq!(engine.upaprana().dhananjaya.transitions(), before + 1);
     }
 }

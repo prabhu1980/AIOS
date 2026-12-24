@@ -83,6 +83,12 @@ impl Naga {
         self.vents
     }
 
+    /// Bitmask of cadence bands currently experiencing pressure.
+    #[inline(always)]
+    pub const fn pressured_mask(&self) -> u8 {
+        self.pressured_mask
+    }
+
     /// True while `band` has an active pressure streak.
     pub const fn is_pressured(&self, band: CadenceBand) -> bool {
         (self.pressured_mask & (1u8 << (band as u8))) != 0
@@ -161,6 +167,8 @@ struct KurmaGate {
 pub struct Kurma {
     gates: [Option<KurmaGate>; MAX_ADMITTED],
     active_shutters: u8,
+    overflow_active: bool,
+    overflow_until: u64,
     blinks: u32,
 }
 
@@ -170,6 +178,8 @@ impl Kurma {
         Self {
             gates: [None; MAX_ADMITTED],
             active_shutters: 0,
+            overflow_active: false,
+            overflow_until: 0,
             blinks: 0,
         }
     }
@@ -179,17 +189,27 @@ impl Kurma {
         self.blinks
     }
 
-    /// Number of entities currently shuttered.
+    /// Number of entities currently shuttered (does not include overflow latch).
+    #[inline(always)]
     pub const fn active_shutters(&self) -> u8 {
         self.active_shutters
     }
 
-    /// True while `entity`'s shutter is closed at trusted tick `now`.
-    /// Single-branch fast path when no shutters are active.
+    /// True when any entity shutter or the overflow latch is active.
+    #[inline(always)]
+    pub const fn has_shutters(&self) -> bool {
+        self.active_shutters != 0 || self.overflow_active
+    }
+
+    /// True while `entity`'s shutter (or the full-table overflow latch) is closed at `now`.
+    /// Single-branch fast path when calm.
     #[inline(always)]
     pub fn is_shuttered(&self, entity: EntityId, now: u64) -> bool {
-        if self.active_shutters == 0 {
+        if !self.has_shutters() {
             return false;
+        }
+        if self.overflow_active && now < self.overflow_until {
+            return true;
         }
         self.gates
             .iter()
@@ -205,10 +225,14 @@ impl Kurma {
             .position(|g| g.map(|item| item.entity) == Some(entity))
             .or_else(|| self.gates.iter().position(Option::is_none));
         let Some(idx) = slot else {
-            // Table saturated: fail protective without panicking.
-            return KurmaState::Shuttered {
-                until: now.saturating_add(KURMA_COOLDOWN_TICKS),
-            };
+            // Table saturated: latch symmetric protective shutter until cooldown elapses.
+            let until = self
+                .overflow_until
+                .max(now.saturating_add(KURMA_COOLDOWN_TICKS));
+            self.overflow_active = true;
+            self.overflow_until = until;
+            self.blinks = self.blinks.saturating_add(1);
+            return KurmaState::Shuttered { until };
         };
         let mut gate = self.gates[idx].unwrap_or(KurmaGate {
             entity,
@@ -248,13 +272,18 @@ impl Kurma {
         state
     }
 
-    /// Reopens any shutters whose cooldown has elapsed by trusted tick `now`.
-    /// Returns the number of entities reopened.
+    /// Reopens any shutters (and the overflow latch) whose cooldown has elapsed by `now`.
+    /// Returns the number of shutters reopened.
     pub fn poll_reopen(&mut self, now: u64) -> u32 {
-        if self.active_shutters == 0 {
+        if !self.has_shutters() {
             return 0;
         }
         let mut reopened = 0u32;
+        if self.overflow_active && now >= self.overflow_until {
+            self.overflow_active = false;
+            self.overflow_until = 0;
+            reopened = reopened.saturating_add(1);
+        }
         for gate in self.gates.iter_mut().flatten() {
             if gate.shuttered && now >= gate.shuttered_until {
                 gate.shuttered = false;
@@ -374,6 +403,12 @@ impl Krkara {
     /// Total sneeze/eject alerts emitted.
     pub const fn ejections(&self) -> u32 {
         self.ejections
+    }
+
+    /// Number of entities with active irritant streaks.
+    #[inline(always)]
+    pub const fn active_irritants(&self) -> u8 {
+        self.active_irritants
     }
 
     /// Total hunger/thirst alerts emitted.
@@ -581,6 +616,10 @@ pub enum TransitionTag {
     Recovery = 4,
     /// Orderly exit or `Śānta` stillness began.
     Linger = 5,
+    /// Udāna began a fresh recovery cycle while preserving the *bīja* boot-slot ledger.
+    ResetCycle = 6,
+    /// Udāna evaluated an A/B boot-slot rollback verdict.
+    RollbackVerdict = 7,
 }
 
 /// Forensic/teardown witness retained by [`Dhananjaya`] after other Prāṇas stop.
@@ -601,9 +640,11 @@ pub struct ExitWitness {
 /// Dhanañjaya (धनञ्जय): pervasive nourishment and last-to-depart witness.
 ///
 /// *Śiva–Śakti pair:* Ānandamaya preserves the immutable boot seal and retired
-/// `u64` generations (`0`). Dhanañjaya maintains the unbroken lineage digest
-/// across transitions and lingers after `Śānta`/shutdown to verify every L1
-/// slot returned cleanly to *Śiva*.
+/// `u64` generations (`0`). Dhanañjaya maintains an unbroken non-cryptographic
+/// FNV-1a continuity digest for accidental drift detection across transitions
+/// (adversarial attestation belongs behind a keyed MAC at the hardware edge)
+/// and lingers after `Śānta`/shutdown to verify every L1 slot returned cleanly
+/// to *Śiva*.
 pub struct Dhananjaya {
     digest: u64,
     transitions: u64,
@@ -690,6 +731,11 @@ impl Dhananjaya {
         witness
     }
 
+    /// Clears lingering watch when a fresh recovery cycle begins after `Śānta`.
+    pub fn resume_from_linger(&mut self) {
+        self.lingering = false;
+    }
+
     /// True when the lingering exit snapshot accounts for every borrowed L1 slot
     /// back at `baseline` `(holders, capabilities, streams)`.
     pub const fn is_accounted_clean(&self, baseline: (usize, usize, usize)) -> bool {
@@ -732,6 +778,15 @@ impl Upaprana {
             devadatta: Devadatta::new(),
             dhananjaya: Dhananjaya::new(),
         }
+    }
+
+    /// True when Nāga, Kūrma, and Kṛkara are all completely quiet.
+    /// Gives the steady `spanda_send` fast path near-zero friction at rest.
+    #[inline(always)]
+    pub const fn is_calm(&self) -> bool {
+        self.naga.pressured_mask() == 0
+            && !self.kurma.has_shutters()
+            && self.krkara.active_irritants() == 0
     }
 
     /// Clears per-entity reflex state when an entity leaves Prāṇamaya.
@@ -911,5 +966,27 @@ mod tests {
         u.forget_entity(e);
         assert!(!u.kurma.is_shuttered(e, 1));
         assert_eq!(u.krkara.last_irritant(e), None);
+    }
+
+    #[test]
+    fn kurma_overflow_is_symmetric_and_reopens() {
+        let mut kurma = Kurma::new();
+        for id in 0..crate::prana::MAX_ADMITTED as u64 {
+            assert_eq!(kurma.record_glitch(EntityId(id + 1), 10), KurmaState::Open);
+        }
+        let extra = EntityId(999);
+        assert_eq!(
+            kurma.record_glitch(extra, 10),
+            KurmaState::Shuttered {
+                until: 10 + KURMA_COOLDOWN_TICKS
+            }
+        );
+        assert!(kurma.has_shutters());
+        assert!(kurma.is_shuttered(extra, 10));
+        assert!(kurma.is_shuttered(extra, 10 + KURMA_COOLDOWN_TICKS - 1));
+        assert_eq!(kurma.poll_reopen(10 + KURMA_COOLDOWN_TICKS - 1), 0);
+        assert_eq!(kurma.poll_reopen(10 + KURMA_COOLDOWN_TICKS), 1);
+        assert!(!kurma.has_shutters());
+        assert!(!kurma.is_shuttered(extra, 10 + KURMA_COOLDOWN_TICKS));
     }
 }
