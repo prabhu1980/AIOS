@@ -484,7 +484,7 @@ mod tests {
     }
 
     #[test]
-    fn supervisor_can_manage_lifetimes_but_cannot_delegate_boot_resources() {
+    fn lifecycle_only_right_cannot_delegate_boot_resources() {
         let mut k = Kernel::new();
         let creator = k.mint_vitality().unwrap();
         let life = creator.lifecycle_only().lifecycle_only();
