@@ -7,6 +7,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 const UART_BASE: usize = 0x0900_0000;
 const UART_DR: usize = UART_BASE;
 const UART_FR: usize = UART_BASE + 0x18;
+const UART_RX_EMPTY: u32 = 1 << 4;
 
 const GICD_BASE: usize = 0x0800_0000;
 const GICD_CTLR: usize = GICD_BASE;
@@ -201,6 +202,18 @@ pub fn serial_write(text: &str) {
     }
     for byte in text.bytes() {
         write_byte(byte);
+    }
+}
+
+/// Poll the PL011 receiver on a timer wake without enabling a UART IRQ.
+pub fn serial_try_read() -> Option<u8> {
+    // SAFETY: QEMU virt maps this PL011 at UART_BASE. The foreground loop is
+    // the only consumer of UART_DR and reads it only while FR.RXFE is clear.
+    unsafe {
+        if read32(UART_FR) & UART_RX_EMPTY != 0 {
+            return None;
+        }
+        Some(read32(UART_DR) as u8)
     }
 }
 

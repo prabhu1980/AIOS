@@ -205,6 +205,18 @@ pub fn serial_write(text: &str) {
     }
 }
 
+/// Poll COM1 once on a timer wake. IRQ4 stays masked.
+pub fn serial_try_read() -> Option<u8> {
+    // SAFETY: serial_init reserves COM1 and clears DLAB. Only the foreground
+    // loop consumes the receiver buffer, and only when LSR.DR indicates data.
+    unsafe {
+        if inb(COM1 + 5) & 1 == 0 {
+            return None;
+        }
+        Some(inb(COM1))
+    }
+}
+
 /// Reads a serialized monotonic timestamp counter (`LFENCE; RDTSC`).
 pub fn read_ticks() -> u64 {
     let lo: u32;

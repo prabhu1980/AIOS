@@ -27,6 +27,22 @@ pub fn serial_write(text: &str) {
     host::serial_write(text);
 }
 
+/// Nonblocking console input. Only the boot console has a hardware backend.
+pub fn serial_try_read() -> Option<u8> {
+    #[cfg(all(target_arch = "x86_64", target_os = "uefi"))]
+    {
+        x86_64::serial_try_read()
+    }
+    #[cfg(all(target_arch = "aarch64", target_os = "uefi"))]
+    {
+        aarch64::serial_try_read()
+    }
+    #[cfg(not(target_os = "uefi"))]
+    {
+        None
+    }
+}
+
 /// Reads the monotonic counter.
 pub fn read_ticks() -> u64 {
     #[cfg(all(target_arch = "x86_64", target_os = "uefi"))]
