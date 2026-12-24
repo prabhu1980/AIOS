@@ -467,6 +467,56 @@ mod tests {
     }
 
     #[test]
+    fn identical_first_approvals_are_owned_by_their_issuing_engines() {
+        let gate = FixedGate(DiscernmentVerdict::Approve);
+        let p = prop(EffectorKind::Vak, 0);
+        let mut first = ManasEngine::new();
+        let mut second = ManasEngine::new();
+        let mut port = MockPort::default();
+        let foreign = cleared(first.propose_scoped(&gate, 1, p, LOCAL, &[]));
+        let own = cleared(second.propose_scoped(&gate, 1, p, LOCAL, &[]));
+        assert_eq!(
+            second.execute_approved(foreign, &mut port, 1, 1, &[], None),
+            Err(EffectError::Cancelled)
+        );
+        assert_eq!(port.spoken, 0);
+        assert!(first.cancel_approval(p.entity, 1, p.trace_id));
+        assert_eq!(
+            second.execute_approved(own, &mut port, 1, 1, &[], None),
+            Ok(EffectOutcome::Spoken)
+        );
+        assert_eq!(port.spoken, 1);
+        assert!(!second.cancel_approval(p.entity, 1, p.trace_id));
+        assert_eq!(
+            second.propose_scoped(&gate, 1, p, LOCAL, &[]),
+            SamkalpaOutcome::Vetoed
+        );
+    }
+
+    #[test]
+    fn retired_ticket_cannot_consume_identical_work_after_recreation() {
+        let gate = FixedGate(DiscernmentVerdict::Approve);
+        let p = prop(EffectorKind::Vak, 0);
+        let mut port = MockPort::default();
+        let retired = {
+            let mut previous = ManasEngine::new();
+            cleared(previous.propose_scoped(&gate, 1, p, LOCAL, &[]))
+        };
+        let mut current = ManasEngine::new();
+        let own = cleared(current.propose_scoped(&gate, 1, p, LOCAL, &[]));
+        assert_eq!(
+            current.execute_approved(retired, &mut port, 1, 1, &[], None),
+            Err(EffectError::Cancelled)
+        );
+        assert_eq!(port.spoken, 0);
+        assert_eq!(
+            current.execute_approved(own, &mut port, 1, 1, &[], None),
+            Ok(EffectOutcome::Spoken)
+        );
+        assert_eq!(port.spoken, 1);
+    }
+
+    #[test]
     fn recycled_subject_or_distinct_engine_cannot_redeem_or_cancel_another_approval() {
         let gate = FixedGate(DiscernmentVerdict::Approve);
         let p = prop(EffectorKind::Vak, 0);

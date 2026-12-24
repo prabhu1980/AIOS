@@ -14,7 +14,7 @@ import tomllib, pathlib, sys
 root = pathlib.Path('.')
 
 def deps(crate):
-    data = tomllib.loads((root / crate / 'Cargo.toml').read_text())
+    data = tomllib.loads((root / crate / 'Cargo.toml').read_text(encoding='utf-8'))
     return set((data.get('dependencies') or {}).keys())
 
 kernel = deps('kernel')
@@ -45,11 +45,12 @@ forbid_crate() {
     exit 1
   fi
 }
-forbid_crate contracts
-forbid_crate vijnanamaya
-forbid_crate manomaya
-forbid_crate pranamaya
-forbid_crate runtime
+pure_crates=(contracts vijnanamaya manomaya pranamaya runtime)
+pure_sources=()
+for crate in "${pure_crates[@]}"; do
+  forbid_crate "$crate"
+  pure_sources+=("$crate/src")
+done
 
 for module in core.rs capability.rs streams.rs caller.rs serial.rs time.rs vitality.rs vital_api.rs watchdog.rs samples.rs frames.rs; do
   if ! grep -q 'forbid(unsafe_code)' "kernel/src/$module"; then
@@ -58,7 +59,7 @@ for module in core.rs capability.rs streams.rs caller.rs serial.rs time.rs vital
   fi
 done
 
-if grep -R -n -E 'unsafe[[:space:]]*(\{|fn|impl|trait)' contracts/src vijnanamaya/src manomaya/src runtime/src --include='*.rs'; then
+if grep -R -n -E 'unsafe[[:space:]]*(\{|fn|impl|trait)' "${pure_sources[@]}" --include='*.rs'; then
   echo "pure logic crates must remain free of unsafe" >&2
   exit 1
 fi
