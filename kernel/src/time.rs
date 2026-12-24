@@ -7,6 +7,11 @@ pub fn ticks() -> u64 {
     crate::arch::read_ticks()
 }
 
+/// Reads the monotonic count of OS-owned hardware timer interrupts.
+pub fn irq_ticks() -> u64 {
+    crate::watchdog::irq_ticks()
+}
+
 #[cfg(test)]
 mod tests {
     use super::ticks;

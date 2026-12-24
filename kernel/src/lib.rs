@@ -18,6 +18,7 @@ pub mod streams;
 pub mod time;
 pub mod vital_api;
 pub mod vitality;
+pub mod watchdog;
 
 pub use crate::caller::CallerContext;
 pub use crate::core::Kernel;

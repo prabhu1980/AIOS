@@ -1,14 +1,198 @@
-//! x86_64 HAL for QEMU q35. COM1 serial, TSC time, panic containment.
+//! x86_64 HAL for QEMU q35. COM1 serial, TSC time, OS-owned IDT,
+//! remapped 8259 PIC + PIT 100 Hz timer IRQ, watchdog enforcement, panic containment.
 
-use core::arch::asm;
+use core::arch::{asm, global_asm};
+use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 const COM1: u16 = 0x3F8;
+const PIC1_CMD: u16 = 0x20;
+const PIC1_DATA: u16 = 0x21;
+const PIC2_CMD: u16 = 0xA0;
+const PIC2_DATA: u16 = 0xA1;
+const PIT_CH0: u16 = 0x40;
+const PIT_CMD: u16 = 0x43;
+/// 1_193_182 Hz / 11_932 ≈ 100.0 Hz OS timer heartbeat.
+const PIT_DIVISOR_100HZ: u16 = 11_932;
+
+const IDT_LEN: usize = 256;
+const IDT_ATTR_INT_GATE: u8 = 0x8E;
+const IRQ_TIMER_VEC: usize = 0x20;
+
 static SERIAL_READY: AtomicBool = AtomicBool::new(false);
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct IdtEntry {
+    offset_low: u16,
+    selector: u16,
+    ist: u8,
+    type_attr: u8,
+    offset_mid: u16,
+    offset_high: u32,
+    zero: u32,
+}
+
+impl IdtEntry {
+    const fn missing() -> Self {
+        Self {
+            offset_low: 0,
+            selector: 0,
+            ist: 0,
+            type_attr: 0,
+            offset_mid: 0,
+            offset_high: 0,
+            zero: 0,
+        }
+    }
+
+    fn gate(handler: usize, selector: u16, type_attr: u8) -> Self {
+        Self {
+            offset_low: handler as u16,
+            selector,
+            ist: 0,
+            type_attr,
+            offset_mid: (handler >> 16) as u16,
+            offset_high: (handler >> 32) as u32,
+            zero: 0,
+        }
+    }
+}
+
+#[repr(C, packed)]
+struct IdtPtr {
+    limit: u16,
+    base: u64,
+}
+
+#[repr(C, align(16))]
+struct IdtCell(UnsafeCell<[IdtEntry; IDT_LEN]>);
+
+// SAFETY: Populated once with interrupts masked (`cli`) before `lidt` and `sti`.
+unsafe impl Sync for IdtCell {}
+
+static IDT: IdtCell = IdtCell(UnsafeCell::new([IdtEntry::missing(); IDT_LEN]));
+
+global_asm!(
+    ".global aios_x86_64_timer_stub",
+    "aios_x86_64_timer_stub:",
+    "push rax",
+    "push rcx",
+    "push rdx",
+    "push r8",
+    "push r9",
+    "push r10",
+    "push r11",
+    "push rbp",
+    "mov rbp, rsp",
+    "and rsp, -16",
+    "sub rsp, 32",
+    "call aios_x86_64_timer_handler",
+    "mov rsp, rbp",
+    "pop rbp",
+    "pop r11",
+    "pop r10",
+    "pop r9",
+    "pop r8",
+    "pop rdx",
+    "pop rcx",
+    "pop rax",
+    "iretq",
+    ".global aios_x86_64_spurious_stub",
+    "aios_x86_64_spurious_stub:",
+    "iretq",
+);
+
+extern "C" {
+    fn aios_x86_64_timer_stub();
+    fn aios_x86_64_spurious_stub();
+}
+
+#[no_mangle]
+extern "C" fn aios_x86_64_exception_handler() -> ! {
+    serial_write("exception contained\n");
+    halt();
+}
+
+#[no_mangle]
+extern "C" fn aios_x86_64_timer_handler() {
+    // Send EOI first so we do not wedge the PIC if the watchdog halts.
+    // SAFETY: Master 8259 PIC command port is owned by the kernel after ExitBootServices.
+    unsafe {
+        outb(PIC1_CMD, 0x20);
+    }
+    if !crate::watchdog::on_timer_irq() {
+        serial_write("watchdog tripped\n");
+        halt();
+    }
+}
 
 /// Initializes the serial console.
 pub fn init() {
     serial_init();
+}
+
+/// Installs the OS-owned IDT, remaps the 8259 PIC with only IRQ0 unmasked,
+/// configures PIT channel 0 to ~100 Hz, and enables interrupts (`sti`).
+pub fn arm_timer_irq() -> bool {
+    let cs: u16;
+    // SAFETY: Reading CS in long mode is non-destructive and yields the live code selector.
+    unsafe {
+        asm!("cli", options(nomem, nostack));
+        asm!("mov {:x}, cs", out(reg) cs, options(nomem, nostack, preserves_flags));
+    }
+
+    let exc_addr = aios_x86_64_exception_handler as *const () as usize;
+    let timer_addr = aios_x86_64_timer_stub as *const () as usize;
+    let spurious_addr = aios_x86_64_spurious_stub as *const () as usize;
+
+    // SAFETY: Interrupts are masked (`cli`) and single-core boot owns `IDT`.
+    unsafe {
+        let table = &mut *IDT.0.get();
+        for entry in table.iter_mut() {
+            *entry = IdtEntry::gate(spurious_addr, cs, IDT_ATTR_INT_GATE);
+        }
+        // CPU exceptions 0..=31 enter containment rather than triple-faulting.
+        for slot in table.iter_mut().take(32) {
+            *slot = IdtEntry::gate(exc_addr, cs, IDT_ATTR_INT_GATE);
+        }
+        table[IRQ_TIMER_VEC] = IdtEntry::gate(timer_addr, cs, IDT_ATTR_INT_GATE);
+
+        let idtr = IdtPtr {
+            limit: (core::mem::size_of::<[IdtEntry; IDT_LEN]>() - 1) as u16,
+            base: table.as_ptr() as u64,
+        };
+        asm!("lidt [{}]", in(reg) &idtr, options(readonly, nostack, preserves_flags));
+
+        // Remap 8259 PICs: master -> 0x20..0x27, slave -> 0x28..0x2F.
+        outb(PIC1_CMD, 0x11);
+        io_wait();
+        outb(PIC2_CMD, 0x11);
+        io_wait();
+        outb(PIC1_DATA, 0x20);
+        io_wait();
+        outb(PIC2_DATA, 0x28);
+        io_wait();
+        outb(PIC1_DATA, 0x04);
+        io_wait();
+        outb(PIC2_DATA, 0x02);
+        io_wait();
+        outb(PIC1_DATA, 0x01);
+        io_wait();
+        outb(PIC2_DATA, 0x01);
+        io_wait();
+        // Mask all legacy IRQs except IRQ0 (PIT timer).
+        outb(PIC1_DATA, 0xFE);
+        outb(PIC2_DATA, 0xFF);
+
+        // Program PIT channel 0 to mode 3 (square wave), ~100 Hz.
+        outb(PIT_CMD, 0x36);
+        outb(PIT_CH0, (PIT_DIVISOR_100HZ & 0xFF) as u8);
+        outb(PIT_CH0, (PIT_DIVISOR_100HZ >> 8) as u8);
+
+        asm!("sti", options(nomem, nostack));
+    }
+    wake_armed()
 }
 
 /// Writes text to COM1.
@@ -84,8 +268,8 @@ fn write_byte(byte: u8) {
     }
 }
 
-/// Contained halt used by the panic path after boot services.
-/// Masks interrupts first so stray events cannot re-enter panicked state.
+/// Contained halt used by the panic, exception, and watchdog paths.
+/// Masks interrupts first so stray events cannot re-enter halted state.
 pub fn halt() -> ! {
     // SAFETY: CLI prevents re-entry into corrupted state before final HLT stillness.
     unsafe {
@@ -96,6 +280,14 @@ pub fn halt() -> ! {
         unsafe {
             asm!("hlt", options(nomem, nostack, preserves_flags));
         }
+    }
+}
+
+#[inline]
+unsafe fn io_wait() {
+    // SAFETY: Port 0x80 is the standard x86 POST delay port.
+    unsafe {
+        outb(0x80, 0x00);
     }
 }
 

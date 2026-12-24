@@ -39,7 +39,8 @@ The Rust toolchain is pinned in `rust-toolchain.toml`. Pure logic crates forbid 
 | 1 | 0.1 | Ānandamaya core and first breath |
 | 2 | 0.2 | Vijñānamaya intuition & discernment over pure `Ojas` energy |
 | 3 | 0.3 | Manomaya Tri-Guṇa mind, 5+5 Indriyas, focus governor, 4-class *Smṛti* |
-| 4 | 0.4 | Hardware grounding (`ExitBootServices`, IDT/GIC, timer IRQ), attestation, self-coding |
+| 3.5 | 0.3.5 | Bare-metal grounding (`ExitBootServices`, IDT/PIC/PIT, `VBAR_EL1`/GICv2/CNTV, watchdog, live `KalaClock` & `stillness::run_cycle`) + *Viparyaya* containment & *Satyam* coherence |
+| 4 | 0.4 | VirtIO/NVMe drivers, disk-backed *Smṛti*, attestation, SMP, self-coding |
 | 5 | 0.5 | Annamaya shell, compositor, daily apps |
 
 ## Repository layout
@@ -47,11 +48,11 @@ The Rust toolchain is pinned in `rust-toolchain.toml`. Pure logic crates forbid 
 ```
 docs/         Vision, architecture, introspection, recovery, QEMU testing
 contracts/    no_std types: entities, capabilities, signals, streams, vijnana, manas
-boot/         UEFI A/B boot stub
-kernel/       L1 Ānandamaya microkernel and HAL seams
+boot/         UEFI A/B boot stub, ExitBootServices, live stillness::run_cycle
+kernel/       L1 Ānandamaya microkernel, HAL interrupts/timers, watchdog, stillness
 vijnanamaya/  L2 Buddhi intuition, discernment, supervision, and 5-rung ascent
 manomaya/     L3 Tri-Guṇa mind, 5+5 Indriyas, focus table, 4-class Smṛti & effector
-runtime/      Seed entities, storage, text console, live Cycle 2 & Cycle 3 loops
+runtime/      Seed entities, HardwareKalaClock, storage, console, live Cycle 2 & 3 loops
 tests/        Host, lint, boundary, toolchain, and headless QEMU runners
 ```
 
@@ -68,7 +69,7 @@ rustup target add x86_64-unknown-uefi aarch64-unknown-uefi
 ./tests/check-twice.sh
 ```
 
-`./tests/qemu-x86_64.sh` and `./tests/qemu-aarch64.sh` verify `AIOS_CYCLE2_COMPLETE` and `AIOS_CYCLE3_COMPLETE` in order. `./tests/check-twice.sh` runs the full host suite, lints, and both QEMU boots twice back-to-back.
+`./tests/qemu-x86_64.sh` and `./tests/qemu-aarch64.sh` verify `AIOS_CYCLE2_COMPLETE`, `AIOS_CYCLE3_COMPLETE`, and `AIOS_CYCLE35_GROUNDED` in order. `./tests/check-twice.sh` runs the full host suite, lints, and both QEMU boots twice back-to-back.
 
 ## Specs
 

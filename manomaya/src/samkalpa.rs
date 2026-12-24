@@ -34,14 +34,32 @@ pub struct IntentProposal {
     pub word: u64,
 }
 
+/// Enforces *Satyam* epistemic coherence between a proposal's `Vritti` and its
+/// claimed `EpistemicSource` before it ever reaches L2 `Buddhi`.
+///
+/// - `Vikalpa` (speculation) cannot claim `Pratyaksha` or `Agama`; downgraded to `Unverified`.
+/// - `Smrti` (memory recall) cannot claim fresh `Agama` override; downgraded to `Anumana`.
+/// - `Viparyaya` and `Nidra` always downgrade to `Unverified` (and are vetoed).
+pub const fn coherent_source(vritti: Vritti, source: EpistemicSource) -> EpistemicSource {
+    match (vritti, source) {
+        (Vritti::Vikalpa, EpistemicSource::Pratyaksha | EpistemicSource::Agama) => {
+            EpistemicSource::Unverified
+        }
+        (Vritti::Smrti, EpistemicSource::Agama) => EpistemicSource::Anumana,
+        (Vritti::Viparyaya | Vritti::Nidra, _) => EpistemicSource::Unverified,
+        (_, s) => s,
+    }
+}
+
 impl IntentProposal {
-    /// Converts this proposal into the L2 [`DiscernmentRequest`].
+    /// Converts this proposal into the L2 [`DiscernmentRequest`], applying
+    /// [`coherent_source`] so epistemic provenance can never be laundered.
     pub const fn as_request(&self) -> DiscernmentRequest {
         build_request(
             self.entity,
             self.band,
             self.effector,
-            self.source,
+            coherent_source(self.vritti, self.source),
             self.risk_override,
             self.cost,
         )
@@ -83,16 +101,24 @@ pub enum SamkalpaOutcome {
     Vetoed,
 }
 
-/// Submits `proposal` to live L2 `gate`. `Viparyaya` is vetoed before even
-/// asking L2; only `Approve` or `Constrain` can mint [`ApprovedIntent`].
+/// Submits `proposal` to live L2 `gate`. `Viparyaya` and `Nidra` are vetoed
+/// before even asking L2; epistemic coherence is enforced via [`coherent_source`];
+/// only `Approve` or `Constrain` can mint [`ApprovedIntent`].
 pub fn submit_to_gate<G: DiscernmentGate>(gate: &G, proposal: IntentProposal) -> SamkalpaOutcome {
     if matches!(proposal.vritti, Vritti::Viparyaya | Vritti::Nidra) {
         return SamkalpaOutcome::Vetoed;
     }
-    let verdict = gate.discern(&proposal.as_request());
+    let request = proposal.as_request();
+    let verdict = gate.discern(&request);
     match verdict {
         DiscernmentVerdict::Approve | DiscernmentVerdict::Constrain => {
-            SamkalpaOutcome::Cleared(ApprovedIntent { proposal, verdict })
+            SamkalpaOutcome::Cleared(ApprovedIntent {
+                proposal: IntentProposal {
+                    source: request.source,
+                    ..proposal
+                },
+                verdict,
+            })
         }
         DiscernmentVerdict::Defer => SamkalpaOutcome::Deferred,
         DiscernmentVerdict::Veto => SamkalpaOutcome::Vetoed,
@@ -101,7 +127,7 @@ pub fn submit_to_gate<G: DiscernmentGate>(gate: &G, proposal: IntentProposal) ->
 
 #[cfg(test)]
 mod tests {
-    use super::{submit_to_gate, IntentProposal, SamkalpaOutcome};
+    use super::{coherent_source, submit_to_gate, IntentProposal, SamkalpaOutcome};
     use aios_contracts::{
         CadenceBand, DiscernmentGate, DiscernmentRequest, DiscernmentVerdict, EffectorKind,
         EntityId, EpistemicSource, RiskLevel, Vritti,
@@ -137,5 +163,37 @@ mod tests {
             submit_to_gate(&ApproveAll, ok),
             SamkalpaOutcome::Cleared(_)
         ));
+    }
+
+    #[test]
+    fn satyam_coherence_prevents_epistemic_laundering() {
+        assert_eq!(
+            coherent_source(Vritti::Vikalpa, EpistemicSource::Pratyaksha),
+            EpistemicSource::Unverified
+        );
+        assert_eq!(
+            coherent_source(Vritti::Vikalpa, EpistemicSource::Agama),
+            EpistemicSource::Unverified
+        );
+        assert_eq!(
+            coherent_source(Vritti::Smrti, EpistemicSource::Agama),
+            EpistemicSource::Anumana
+        );
+        let laundered = IntentProposal {
+            entity: EntityId::CORE,
+            effector: EffectorKind::Pani,
+            band: CadenceBand::Vital,
+            vritti: Vritti::Vikalpa,
+            source: EpistemicSource::Pratyaksha,
+            risk_override: Some(RiskLevel::BoundedWrite),
+            cost: 1,
+            trace_id: 7,
+            word: 1,
+        };
+        assert_eq!(laundered.as_request().source, EpistemicSource::Unverified);
+        let SamkalpaOutcome::Cleared(approved) = submit_to_gate(&ApproveAll, laundered) else {
+            panic!("expected cleared under permissive test gate");
+        };
+        assert_eq!(approved.proposal().source, EpistemicSource::Unverified);
     }
 }

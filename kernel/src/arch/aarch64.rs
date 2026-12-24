@@ -1,16 +1,197 @@
-//! AArch64 HAL for QEMU virt. PL011 serial, CNTVCT time, panic containment.
+//! AArch64 HAL for QEMU virt. PL011 serial, CNTVCT time, OS-owned EL1
+//! vector table (`VBAR_EL1`), GICv2 + CNTV 100 Hz timer IRQ, watchdog, panic containment.
 
-use core::arch::asm;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::arch::{asm, global_asm};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 const UART_BASE: usize = 0x0900_0000;
 const UART_DR: usize = UART_BASE;
 const UART_FR: usize = UART_BASE + 0x18;
+
+const GICD_BASE: usize = 0x0800_0000;
+const GICD_CTLR: usize = GICD_BASE;
+const GICD_ISENABLER0: usize = GICD_BASE + 0x100;
+const GICD_IPRIORITYR: usize = GICD_BASE + 0x400;
+
+const GICC_BASE: usize = 0x0801_0000;
+const GICC_CTLR: usize = GICC_BASE;
+const GICC_PMR: usize = GICC_BASE + 0x004;
+const GICC_IAR: usize = GICC_BASE + 0x00C;
+const GICC_EOIR: usize = GICC_BASE + 0x010;
+
+/// ARM Generic Virtual Timer PPI interrupt ID.
+const PPI_VTIMER: u32 = 27;
+
 static SERIAL_READY: AtomicBool = AtomicBool::new(false);
+static TIMER_RELOAD: AtomicU64 = AtomicU64::new(625_000);
+
+global_asm!(
+    ".balign 2048",
+    ".global aios_aa64_vectors",
+    "aios_aa64_vectors:",
+    // Current EL with SP0
+    ".balign 128",
+    "b aios_aa64_exception_stub",
+    ".balign 128",
+    "b aios_aa64_irq_stub",
+    ".balign 128",
+    "b aios_aa64_exception_stub",
+    ".balign 128",
+    "b aios_aa64_exception_stub",
+    // Current EL with SPx
+    ".balign 128",
+    "b aios_aa64_exception_stub",
+    ".balign 128",
+    "b aios_aa64_irq_stub",
+    ".balign 128",
+    "b aios_aa64_exception_stub",
+    ".balign 128",
+    "b aios_aa64_exception_stub",
+    // Lower EL using AArch64
+    ".balign 128",
+    "b aios_aa64_exception_stub",
+    ".balign 128",
+    "b aios_aa64_exception_stub",
+    ".balign 128",
+    "b aios_aa64_exception_stub",
+    ".balign 128",
+    "b aios_aa64_exception_stub",
+    // Lower EL using AArch32
+    ".balign 128",
+    "b aios_aa64_exception_stub",
+    ".balign 128",
+    "b aios_aa64_exception_stub",
+    ".balign 128",
+    "b aios_aa64_exception_stub",
+    ".balign 128",
+    "b aios_aa64_exception_stub",
+    "aios_aa64_exception_stub:",
+    "bl aios_aa64_exception_handler",
+    "aios_aa64_irq_stub:",
+    "sub sp, sp, #176",
+    "stp x0, x1, [sp, #0]",
+    "stp x2, x3, [sp, #16]",
+    "stp x4, x5, [sp, #32]",
+    "stp x6, x7, [sp, #48]",
+    "stp x8, x9, [sp, #64]",
+    "stp x10, x11, [sp, #80]",
+    "stp x12, x13, [sp, #96]",
+    "stp x14, x15, [sp, #112]",
+    "stp x16, x17, [sp, #128]",
+    "stp x18, x29, [sp, #144]",
+    "str x30, [sp, #160]",
+    "bl aios_aa64_irq_handler",
+    "ldr x30, [sp, #160]",
+    "ldp x18, x29, [sp, #144]",
+    "ldp x16, x17, [sp, #128]",
+    "ldp x14, x15, [sp, #112]",
+    "ldp x12, x13, [sp, #96]",
+    "ldp x10, x11, [sp, #80]",
+    "ldp x8, x9, [sp, #64]",
+    "ldp x6, x7, [sp, #48]",
+    "ldp x4, x5, [sp, #32]",
+    "ldp x2, x3, [sp, #16]",
+    "ldp x0, x1, [sp, #0]",
+    "add sp, sp, #176",
+    "eret",
+);
+
+extern "C" {
+    static aios_aa64_vectors: u8;
+}
+
+#[no_mangle]
+extern "C" fn aios_aa64_exception_handler() -> ! {
+    serial_write("exception contained\n");
+    halt();
+}
+
+#[no_mangle]
+extern "C" fn aios_aa64_irq_handler() {
+    // SAFETY: GICC MMIO at 0x0801_0000 is owned by the kernel after ExitBootServices.
+    let iar = unsafe { read32(GICC_IAR) };
+    let intid = iar & 0x3FF;
+    let mut tripped = false;
+    if intid == PPI_VTIMER {
+        let reload = TIMER_RELOAD.load(Ordering::Relaxed);
+        // SAFETY: Rearming CNTV_TVAL_EL0 clears the level-triggered PPI before EOI.
+        unsafe {
+            asm!("msr cntv_tval_el0, {}", in(reg) reload, options(nomem, nostack));
+        }
+        if !crate::watchdog::on_timer_irq() {
+            tripped = true;
+        }
+    }
+    if intid < 1020 {
+        // SAFETY: Acknowledge matching interrupt ID on GICv2 CPU interface.
+        unsafe {
+            write32(GICC_EOIR, iar);
+        }
+    }
+    if tripped {
+        serial_write("watchdog tripped\n");
+        halt();
+    }
+}
 
 /// Initializes the serial console.
 pub fn init() {
     serial_init();
+}
+
+/// Returns the current ARM exception level (`1` = EL1 kernel, `2` = EL2 hypervisor).
+pub fn exception_level() -> u64 {
+    let raw: u64;
+    // SAFETY: Reading CurrentEL is a non-destructive system register read.
+    unsafe {
+        asm!("mrs {}, CurrentEL", out(reg) raw, options(nomem, nostack, preserves_flags));
+    }
+    (raw >> 2) & 0x3
+}
+
+/// Installs OS-owned `VBAR_EL1` exception vectors, configures GICv2 for PPI 27,
+/// arms the ARM Generic Virtual Timer at ~100 Hz, and unmasks IRQ (`DAIF.I`).
+pub fn arm_timer_irq() -> bool {
+    if exception_level() != 1 {
+        return false;
+    }
+    let cntfrq: u64;
+    // SAFETY: Reading CNTFRQ_EL0 is non-destructive and yields the timer frequency.
+    unsafe {
+        asm!("mrs {}, cntfrq_el0", out(reg) cntfrq, options(nomem, nostack, preserves_flags));
+    }
+    if cntfrq == 0 {
+        return false;
+    }
+    let reload = (cntfrq / 100).max(1);
+    TIMER_RELOAD.store(reload, Ordering::Relaxed);
+
+    // SAFETY: Interrupts are masked while installing VBAR_EL1, GICv2, and CNTV.
+    unsafe {
+        asm!("msr daifset, #0x2", options(nomem, nostack));
+        let vbar = core::ptr::addr_of!(aios_aa64_vectors) as u64;
+        asm!("msr vbar_el1, {}", in(reg) vbar, options(nomem, nostack));
+        asm!("isb", options(nomem, nostack));
+
+        // Configure GICv2 distributor & CPU interface for PPI 27 (virtual timer).
+        write32(GICD_CTLR, 0);
+        write32(GICD_ISENABLER0, 1 << PPI_VTIMER);
+        let prio_word = GICD_IPRIORITYR + ((PPI_VTIMER as usize) / 4) * 4;
+        let shift = ((PPI_VTIMER as usize) % 4) * 8;
+        let cur = read32(prio_word) & !(0xFF << shift);
+        write32(prio_word, cur | (0x80 << shift));
+        write32(GICD_CTLR, 1);
+
+        write32(GICC_PMR, 0xFF);
+        write32(GICC_CTLR, 1);
+
+        // Arm virtual timer and unmask IRQ.
+        asm!("msr cntv_tval_el0, {}", in(reg) reload, options(nomem, nostack));
+        asm!("msr cntv_ctl_el0, {}", in(reg) 1u64, options(nomem, nostack));
+        asm!("isb", options(nomem, nostack));
+        asm!("msr daifclr, #0x2", options(nomem, nostack));
+    }
+    wake_armed()
 }
 
 /// Writes text to the PL011 UART.
@@ -69,7 +250,7 @@ fn write_byte(byte: u8) {
     }
 }
 
-/// Contained halt used by the panic path.
+/// Contained halt used by the panic, exception, and watchdog paths.
 /// Masks Debug/SError/IRQ/FIQ before entering final WFI stillness.
 pub fn halt() -> ! {
     // SAFETY: Masking DAIF prevents stray interrupts from re-entering panicked state.

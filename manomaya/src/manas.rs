@@ -6,11 +6,14 @@
 
 use aios_contracts::{CadenceBand, DiscernmentGate, EntityId, Guna, SensoryEvent, Vritti};
 
-use crate::focus::{FocusEntry, FocusError, FocusTable};
+use crate::focus::{FocusEntry, FocusError, FocusTable, NORMAL_FOCUS_SLOTS};
 use crate::guna::{GunaGovernor, GunaInputs};
 use crate::indriya::{perceive, Percept};
 use crate::memory::SmrtiStore;
 use crate::samkalpa::{submit_to_gate, IntentProposal, SamkalpaOutcome};
+
+/// Consecutive `Viparyaya` strikes before an entity is suppressed at L3 (*Vairāgya*).
+pub const VIPARYAYA_STRIKE_LIMIT: u8 = 3;
 
 /// Observation returned by one bounded [`ManasEngine::step`] pulse.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -28,6 +31,7 @@ pub struct ManasEngine {
     guna: GunaGovernor,
     focus: FocusTable,
     memory: SmrtiStore,
+    strikes: [Option<(EntityId, u8)>; NORMAL_FOCUS_SLOTS],
     viparyaya_drops: u32,
 }
 
@@ -38,6 +42,7 @@ impl ManasEngine {
             guna: GunaGovernor::new(),
             focus: FocusTable::new(),
             memory: SmrtiStore::new(),
+            strikes: [None; NORMAL_FOCUS_SLOTS],
             viparyaya_drops: 0,
         }
     }
@@ -67,6 +72,55 @@ impl ManasEngine {
         self.viparyaya_drops
     }
 
+    /// Number of recorded `Viparyaya` strikes for `entity` (`0..=VIPARYAYA_STRIKE_LIMIT`).
+    pub fn viparyaya_strikes(&self, entity: EntityId) -> u8 {
+        for (e, count) in self.strikes.iter().flatten() {
+            if *e == entity {
+                return *count;
+            }
+        }
+        0
+    }
+
+    /// True once `entity` reaches [`VIPARYAYA_STRIKE_LIMIT`], suppressing its
+    /// non-override focus and proposals until L2 clears it via [`Self::forget_entity`].
+    pub fn is_afflicted(&self, entity: EntityId) -> bool {
+        self.viparyaya_strikes(entity) >= VIPARYAYA_STRIKE_LIMIT
+    }
+
+    /// Records one `Viparyaya` strike for `entity`. Returns `true` when afflicted
+    /// (and immediately purges any stale queued focus items owned by `entity`).
+    pub fn record_viparyaya(&mut self, entity: EntityId) -> bool {
+        self.viparyaya_drops = self.viparyaya_drops.saturating_add(1);
+        for (e, count) in self.strikes.iter_mut().flatten() {
+            if *e == entity {
+                *count = count.saturating_add(1).min(VIPARYAYA_STRIKE_LIMIT);
+                if *count >= VIPARYAYA_STRIKE_LIMIT {
+                    self.focus.clear_entity(entity);
+                    return true;
+                }
+                return false;
+            }
+        }
+        if let Some(slot) = self.strikes.iter().position(Option::is_none) {
+            self.strikes[slot] = Some((entity, 1));
+            return false;
+        }
+        // Evict the lowest non-afflicted slot so active containment is never lost.
+        let mut evict: Option<(usize, u8)> = None;
+        for (idx, entry) in self.strikes.iter().enumerate() {
+            if let Some((_, count)) = entry {
+                if *count < VIPARYAYA_STRIKE_LIMIT && evict.is_none_or(|(_, best)| *count < best) {
+                    evict = Some((idx, *count));
+                }
+            }
+        }
+        if let Some((idx, _)) = evict {
+            self.strikes[idx] = Some((entity, 1));
+        }
+        false
+    }
+
     /// True when the mind has relaxed into `Tamas` (*Nidrā*) with no pending focus.
     pub fn ready_for_stillness(&self) -> bool {
         self.guna.state() == Guna::Tamas
@@ -74,13 +128,19 @@ impl ManasEngine {
             && !self.focus.has_override()
     }
 
-    /// Receives an external stimulus through its *Jñānendriya*, rejects `Viparyaya`,
-    /// and registers valid percepts inside the `11 + 1` focus table.
+    /// Receives an external stimulus through its *Jñānendriya*, rejects `Viparyaya`
+    /// with per-entity strike containment, and registers valid percepts inside
+    /// the `11 + 1` focus table.
     pub fn perceive_event(&mut self, event: &SensoryEvent) -> Result<Percept, FocusError> {
         let percept = perceive(event);
         if percept.vritti == Vritti::Viparyaya {
-            self.viparyaya_drops = self.viparyaya_drops.saturating_add(1);
+            let _ = self.record_viparyaya(event.source_entity);
             return Ok(percept);
+        }
+        // Afflicted entities cannot flood focus until cleared by L2 forget_entity.
+        // Direct Tvak human override always bypasses suppression.
+        if !percept.human_override && self.is_afflicted(percept.source_entity) {
+            return Err(FocusError::Afflicted);
         }
         self.focus.acquire(FocusEntry {
             entity: percept.source_entity,
@@ -106,6 +166,11 @@ impl ManasEngine {
         gate: &G,
         proposal: IntentProposal,
     ) -> SamkalpaOutcome {
+        let is_human_agama = proposal.vritti == Vritti::Pramana
+            && proposal.source == aios_contracts::EpistemicSource::Agama;
+        if !is_human_agama && self.is_afflicted(proposal.entity) {
+            return SamkalpaOutcome::Vetoed;
+        }
         if self.focus.take_step().is_err() {
             // Bounded Rajas: step cap exhausted for this pulse.
             return SamkalpaOutcome::Deferred;
@@ -173,10 +238,16 @@ impl ManasEngine {
         self.memory.scrub_all_scratch()
     }
 
-    /// Purges focus, scratch, and `service-state` for a quarantined/exited entity.
+    /// Purges focus, scratch, `service-state`, and *Viparyaya* strikes for a
+    /// quarantined/exited entity.
     pub fn forget_entity(&mut self, entity: EntityId) {
         self.focus.clear_entity(entity);
         self.memory.purge_entity(entity);
+        for slot in self.strikes.iter_mut() {
+            if slot.is_some_and(|(e, _)| e == entity) {
+                *slot = None;
+            }
+        }
     }
 
     /// Convenience helper confirming `band` is allowed under current *Guṇa*.
@@ -331,5 +402,70 @@ mod tests {
         assert_eq!(manas.memory().counts().3, 0);
         assert!(buddhi.is_still_and_clear());
         assert!(l2_slept >= 1);
+    }
+
+    #[test]
+    fn viparyaya_strike_containment_purges_focus_and_vetoes_until_forgotten() {
+        let mut kernel = Kernel::new();
+        let authority = kernel.mint_vitality().unwrap();
+        let mut buddhi = BuddhiEngine::new(authority);
+        let _ = buddhi.admit(&mut kernel, EntityId::SAMPLE, 16).unwrap();
+
+        let mut manas = ManasEngine::new();
+        let valid = SensoryEvent {
+            channel: SensoryChannel::Caksus,
+            source_entity: EntityId::SAMPLE,
+            band: CadenceBand::Intelligence,
+            trace_id: 1,
+            word: 1,
+            tick: 1,
+            epistemic: EpistemicSource::Pratyaksha,
+            well_formed: true,
+        };
+        assert!(manas.perceive_event(&valid).is_ok());
+        assert_eq!(manas.focus().normal_count(), 1);
+
+        let bad = SensoryEvent {
+            channel: SensoryChannel::Srotra,
+            source_entity: EntityId::SAMPLE,
+            band: CadenceBand::Vital,
+            trace_id: 2,
+            word: 0,
+            tick: 2,
+            epistemic: EpistemicSource::Agama,
+            well_formed: true,
+        };
+        for i in 0..super::VIPARYAYA_STRIKE_LIMIT {
+            assert_eq!(
+                manas.perceive_event(&bad).unwrap().vritti,
+                Vritti::Viparyaya
+            );
+            assert_eq!(manas.viparyaya_strikes(EntityId::SAMPLE), i + 1);
+        }
+        assert!(manas.is_afflicted(EntityId::SAMPLE));
+        assert_eq!(manas.focus().normal_count(), 0);
+        assert_eq!(
+            manas.perceive_event(&valid),
+            Err(crate::focus::FocusError::Afflicted)
+        );
+        let prop = IntentProposal {
+            entity: EntityId::SAMPLE,
+            effector: EffectorKind::Vak,
+            band: CadenceBand::Vital,
+            vritti: Vritti::Pramana,
+            source: EpistemicSource::Pratyaksha,
+            risk_override: Some(RiskLevel::ReadOnly),
+            cost: 1,
+            trace_id: 3,
+            word: 1,
+        };
+        assert_eq!(
+            manas.propose_and_discern(&buddhi, prop),
+            SamkalpaOutcome::Vetoed
+        );
+
+        manas.forget_entity(EntityId::SAMPLE);
+        assert!(!manas.is_afflicted(EntityId::SAMPLE));
+        assert!(manas.perceive_event(&valid).is_ok());
     }
 }

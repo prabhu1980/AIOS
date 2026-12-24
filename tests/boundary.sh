@@ -48,7 +48,7 @@ forbid_crate vijnanamaya
 forbid_crate manomaya
 forbid_crate runtime
 
-for module in core.rs capability.rs streams.rs caller.rs serial.rs time.rs vitality.rs vital_api.rs; do
+for module in core.rs capability.rs streams.rs caller.rs serial.rs time.rs vitality.rs vital_api.rs watchdog.rs; do
   if ! grep -q 'forbid(unsafe_code)' "kernel/src/$module"; then
     echo "kernel/src/$module must forbid unsafe" >&2
     exit 1

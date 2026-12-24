@@ -33,6 +33,8 @@ pub enum FocusError {
     Full,
     /// Per-pulse deliberation step cap reached (dampen *Rajas*).
     StepBudgetExhausted,
+    /// Entity is afflicted by repeated *Viparyaya* strikes (cleared via `forget_entity`).
+    Afflicted,
 }
 
 /// Fixed zero-heap `11 + 1` attention table.
@@ -40,6 +42,7 @@ pub struct FocusTable {
     normal: [Option<FocusEntry>; NORMAL_FOCUS_SLOTS],
     override_slot: Option<FocusEntry>,
     steps_this_pulse: u8,
+    override_superseded: u32,
 }
 
 impl FocusTable {
@@ -49,6 +52,7 @@ impl FocusTable {
             normal: [None; NORMAL_FOCUS_SLOTS],
             override_slot: None,
             steps_this_pulse: 0,
+            override_superseded: 0,
         }
     }
 
@@ -60,6 +64,11 @@ impl FocusTable {
     /// True when the reserved `Tvak` human-override slot holds an item.
     pub const fn has_override(&self) -> bool {
         self.override_slot.is_some()
+    }
+
+    /// Count of unpopped `Tvak` human overrides replaced by a newer override.
+    pub const fn override_superseded(&self) -> u32 {
+        self.override_superseded
     }
 
     /// Resets the per-pulse deliberation step counter.
@@ -79,6 +88,9 @@ impl FocusTable {
     /// Admits `entry`. Human overrides always claim the reserved slot unconditionally.
     pub fn acquire(&mut self, entry: FocusEntry) -> Result<(), FocusError> {
         if entry.human_override {
+            if self.override_slot.is_some() {
+                self.override_superseded = self.override_superseded.saturating_add(1);
+            }
             self.override_slot = Some(entry);
             return Ok(());
         }

@@ -60,6 +60,39 @@ pub fn wake_armed() -> bool {
     }
 }
 
+/// Installs OS-owned exception vectors and arms the hardware timer IRQ source.
+/// Returns `true` when interrupts are live and driving [`crate::watchdog::irq_ticks`].
+pub fn arm_timer_irq() -> bool {
+    #[cfg(all(target_arch = "x86_64", target_os = "uefi"))]
+    {
+        x86_64::arm_timer_irq()
+    }
+    #[cfg(all(target_arch = "aarch64", target_os = "uefi"))]
+    {
+        aarch64::arm_timer_irq()
+    }
+    #[cfg(not(target_os = "uefi"))]
+    {
+        false
+    }
+}
+
+/// Current exception level (AArch64) or ring (x86_64) for boot diagnostics.
+pub fn exception_level() -> u64 {
+    #[cfg(all(target_arch = "aarch64", target_os = "uefi"))]
+    {
+        aarch64::exception_level()
+    }
+    #[cfg(all(target_arch = "x86_64", target_os = "uefi"))]
+    {
+        0
+    }
+    #[cfg(not(target_os = "uefi"))]
+    {
+        0
+    }
+}
+
 /// Contained halt after a panic.
 pub fn halt() -> ! {
     #[cfg(all(target_arch = "x86_64", target_os = "uefi"))]

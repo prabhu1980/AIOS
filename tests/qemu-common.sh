@@ -44,8 +44,15 @@ require_markers() {
     "manomaya: functional layer verified"
     "AIOS status: manomaya functional sheath healthy"
     "stillness: enter"
+    "baremetal: exit_boot_services ok"
+    "baremetal: irq timer armed"
+    "baremetal: watchdog armed"
+    "baremetal: timer irq beats=11"
+    "baremetal: kala clock live"
+    "stillness: irq wake armed"
     "AIOS_CYCLE2_COMPLETE"
     "AIOS_CYCLE3_COMPLETE"
+    "AIOS_CYCLE35_GROUNDED"
   )
   local marker
   local last_line=0
@@ -66,7 +73,7 @@ require_markers() {
     fi
     last_line="$line"
   done
-  if grep -E -q "panic contained|seed loop failed|vijnanamaya failed|manomaya failed|exception contained|watchdog disable failed" "$log"; then
+  if grep -E -q "panic contained|seed loop failed|vijnanamaya failed|manomaya failed|baremetal failed|watchdog tripped|exception contained|watchdog disable failed" "$log"; then
     echo "unexpected panic or error output" >&2
     echo "---- serial log ----" >&2
     cat "$log" >&2
@@ -97,7 +104,7 @@ wait_for_complete() {
   local seconds="$3"
   local i
   for i in $(seq 1 "$seconds"); do
-    if [[ -f "$log" ]] && grep -F -q "AIOS_CYCLE3_COMPLETE" "$log"; then
+    if [[ -f "$log" ]] && grep -F -q "AIOS_CYCLE35_GROUNDED" "$log"; then
       return 0
     fi
     if ! kill -0 "$pid" 2>/dev/null; then

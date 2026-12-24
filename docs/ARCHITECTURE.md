@@ -69,9 +69,9 @@ Admission is name-agnostic: L1 records opaque `EntityId` values in a fixed holde
 
 Each entity has an address-space identity in the Cycle 1 contract. Cycle 1 gates stream mapping by capability inside one boot image. Hardware page-table isolation is a later HAL step. HAL seams exist for `x86_64` QEMU `q35` + OVMF and `AArch64` QEMU `virt` + AAVMF / `cortex-a72`.
 
-### Boot
+### Boot & Cycle 3.5 bare-metal grounding
 
-The boot stub is a UEFI application. Slot A is the default Cycle 1 image at `EFI/BOOT/BOOTX64.EFI` or `EFI/BOOT/BOOTAA64.EFI`. Slot B is reserved at `EFI/AIOS/BOOTB.EFI` for later A/B rollback. The stub initializes serial output, disables the UEFI watchdog or fails boot, runs the seed loop, disables the watchdog again, prints completion, and enters stillness.
+The boot stub is a UEFI application. Slot A is the default image at `EFI/BOOT/BOOTX64.EFI` or `EFI/BOOT/BOOTAA64.EFI`. Slot B is reserved at `EFI/AIOS/BOOTB.EFI` for later A/B rollback. After Cycles 1–3 complete, the stub calls `GetMemoryMap` + `ExitBootServices`, installs OS-owned exception vectors and a 100 Hz timer IRQ (`IDT` + remapped 8259 PIC + PIT IRQ0 on `x86_64`; EL1 `VBAR_EL1` + GICv2 + CNTV PPI 27 on `AArch64`), arms the policy-free deadman watchdog (`kernel::watchdog`, `WATCHDOG_LIMIT_TICKS = 330`), verifies 11 (*Ekādaśa*) live IRQ beats advancing `HardwareKalaClock`, prints `AIOS_CYCLE2_COMPLETE`, `AIOS_CYCLE3_COMPLETE`, and `AIOS_CYCLE35_GROUNDED`, and enters Ānandamaya's infinite `stillness::run_cycle`.
 
 ## L2 · Vijñānamaya — intuition & discernment (Śakti)
 
@@ -97,26 +97,26 @@ Manomaya lives in the standalone `manomaya` crate (`#![no_std]`, `#![forbid(unsa
 - `service-state` (`12 × 256 B`, generation/age-checked, purged on exit)
 - `ephemeral-scratch` (`8 × 512 B`, non-persistable, zero-scrubbed on `Nidrā`/`Tamas`/exit)
 
-It coordinates Tri-Guṇa balance (`Sattva` / `Rajas` / `Tamas`), 5 *Jñānendriyas* (`Śrotra`, `Tvak`, `Cakṣus`, `Rasanā`, `Ghrāṇa`), 5 *Karmendriyas* (`Vāk`, `Pāṇi`, `Pāda`, `Pāyu`, `Upastha`), 5 *Citta-vṛttis*, `11 + 1` *Ekāgratā* focus (with unconditional `Tvak` human override), and type-sealed `ApprovedIntent` tokens minted solely by live L2 `DiscernmentGate`. Cycle 3 runs live in both `x86_64` and `AArch64` QEMU boots (`AIOS_CYCLE3_COMPLETE`).
+It coordinates Tri-Guṇa balance (`Sattva` / `Rajas` / `Tamas`), 5 *Jñānendriyas* (`Śrotra`, `Tvak`, `Cakṣus`, `Rasanā`, `Ghrāṇa`), 5 *Karmendriyas* (`Vāk`, `Pāṇi`, `Pāda`, `Pāyu`, `Upastha`), 5 *Citta-vṛttis*, `11 + 1` *Ekāgratā* focus (with unconditional `Tvak` human override and `override_superseded` tracking), per-entity *Viparyaya* strike containment (`VIPARYAYA_STRIKE_LIMIT = 3`, cleared via `forget_entity`), *Satyam* epistemic coherence (`coherent_source`), and type-sealed `ApprovedIntent` tokens minted solely by live L2 `DiscernmentGate`. Cycle 3 runs live in both `x86_64` and `AArch64` QEMU boots (`AIOS_CYCLE3_COMPLETE`).
 
 ## L4 · Prāṇamaya — vital currents
 
-The pure energy (`Ojas`) and rhythm mechanics live in Vijñānamaya's core seam today while outer vitality / driver expansion matures alongside Cycle 3.5–5.
+The pure energy (`Ojas`) and rhythm mechanics live in Vijñānamaya's core seam today while outer vitality / driver expansion matures alongside Cycle 4–5.
 
 ## L5 · Annamaya — outer world
 
-Annamaya is the human and device surface. Cycle 1–3 use a serial text console only. Compositor, apps, and networks mature in Cycle 5.
+Annamaya is the human and device surface. Cycles 1–3.5 use a serial text console only. Compositor, apps, and networks mature in Cycle 5.
 
 ## Crate map
 
 | Crate | Layer | Responsibility |
 | --- | --- | --- |
 | `contracts` | All | Shared `no_std` types (`vijnana`, `manas`, capabilities, rings, streams) |
-| `boot` | L1 | UEFI entry and A/B stub (`AIOS_CYCLE2_COMPLETE`, `AIOS_CYCLE3_COMPLETE`) |
-| `kernel` | L1 | HAL, stillness, capabilities, rings, streams, revocation |
+| `boot` | L1 | UEFI entry, `ExitBootServices`, A/B stub, live `stillness::run_cycle` (`AIOS_CYCLE35_GROUNDED`) |
+| `kernel` | L1 | HAL (IDT/PIC/PIT, `VBAR_EL1`/GICv2/CNTV), watchdog, stillness, capabilities, rings, streams, revocation |
 | `vijnanamaya` | L2 | *Buddhi* intuition, `DiscernmentGate`, supervision over pure `Ojas` energy |
-| `manomaya` | L3 | Tri-Guṇa mind, 5+5 Indriyas, focus table, 4-class *Smṛti*, effector dispatcher |
-| `runtime` | L2/L3/L5 seed | Sample entity, storage, console text, live Cycle 2 & Cycle 3 loops |
+| `manomaya` | L3 | Tri-Guṇa mind, 5+5 Indriyas, focus table, *Viparyaya* containment, *Satyam* coherence, 4-class *Smṛti*, effector dispatcher |
+| `runtime` | L2/L3/L5 seed | Sample entity, `HardwareKalaClock`, storage, console text, live Cycle 2 & Cycle 3 loops |
 
 ## Unsafe policy
 
