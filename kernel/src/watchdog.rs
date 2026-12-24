@@ -64,7 +64,11 @@ pub fn irq_ticks() -> u64 {
 /// Advances [`irq_ticks`] by one and returns `false` if the armed watchdog
 /// deadline expired so the caller can contain the stall immediately.
 pub fn on_timer_irq() -> bool {
-    let now = IRQ_TICKS.fetch_add(1, Ordering::AcqRel).saturating_add(1);
+    // The sole writer is the non-nested timer interrupt on the single active CPU.
+    // Publish the head only after the corresponding sample is readable.
+    let now = IRQ_TICKS.load(Ordering::Relaxed).saturating_add(1);
+    crate::samples::capture(now, crate::time::ticks());
+    IRQ_TICKS.store(now, Ordering::Release);
     if !ARMED.load(Ordering::Acquire) {
         return true;
     }

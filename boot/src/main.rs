@@ -16,7 +16,7 @@ mod uefi_boot {
 
     use aios_kernel::arch;
     use aios_kernel::serial;
-    use aios_kernel::stillness::{cycle_step, run_cycle};
+    use aios_kernel::stillness::cycle_step;
     use aios_kernel::time;
     use aios_kernel::watchdog;
     use aios_kernel::Kernel;
@@ -319,6 +319,26 @@ mod uefi_boot {
             serial::writeln("AIOS_CYCLE3_COMPLETE");
         }
         serial::writeln("AIOS_CYCLE35_GROUNDED");
+        #[cfg(feature = "diagnostics")]
+        {
+            // Real interrupt timestamps must survive a deliberately late reader.
+            let mut c = aios_kernel::samples::Cursor::after(kala.sample());
+            while kala.sample() - c.start < 9 {
+                aios_kernel::idle_once()
+            }
+            if c.drain(kala.sample()).is_err() || c.late < 8 || c.captured != c.through - c.start {
+                serial::writeln("baremetal failed: capture backlog");
+                fail_boot();
+            }
+            let _ = writeln!(
+                console,
+                "IRQ_PROOF captured={} late={} lost={}",
+                c.captured,
+                c.late,
+                c.through - c.start - c.captured
+            );
+            watchdog::pet();
+        }
         let mode = if cfg!(feature = "diagnostics") {
             "diagnostics"
         } else {
@@ -331,29 +351,29 @@ mod uefi_boot {
             kala.sample() - start_tick,
             time::ticks().wrapping_sub(start_counter)
         );
+        let mut observed = kala.sample();
+        if service.bind_timer(observed).is_err() {
+            fail_boot()
+        }
         let _ = writeln!(
             console,
-            "AIOS_36_READY build={} boot={} tick={} mode={}",
-            stamp,
-            boot_id,
-            kala.sample(),
-            mode
+            "AIOS_37_READY build={} boot={} tick={} mode={}",
+            stamp, boot_id, observed, mode
         );
 
-        let cycle_seen = core::cell::Cell::new(kala.sample());
-        run_cycle(
-            || time::irq_ticks() != cycle_seen.get(),
-            || {
-                let now = kala.sample();
-                cycle_seen.set(now);
-                if let Err(reason) = service.pulse(kernel, now, serial::try_read_byte, &mut console)
-                {
-                    let _ = writeln!(console, "baremetal failed: foreground {:?}", reason);
-                    fail_boot();
-                }
-                watchdog::pet();
-            },
-        );
+        loop {
+            arch::wait_after(observed);
+            let now = kala.sample();
+            if now == observed {
+                continue;
+            }
+            observed = now;
+            if let Err(reason) = service.pulse(kernel, now, serial::try_read_byte, &mut console) {
+                let _ = writeln!(console, "baremetal failed: foreground {:?}", reason);
+                fail_boot();
+            }
+            watchdog::pet();
+        }
     }
 }
 

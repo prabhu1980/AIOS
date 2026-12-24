@@ -17,7 +17,7 @@ FAILURE = re.compile(
     r"panic contained|seed loop failed|vijnanamaya failed|manomaya failed|"
     r"baremetal failed|watchdog tripped|exception contained|watchdog disable failed"
 )
-READY = re.compile(r"AIOS_36_READY build=(\S+) boot=(\d+) tick=(\d+) mode=(normal|diagnostics)")
+READY = re.compile(r"AIOS_37_READY build=(\S+) boot=(\d+) tick=(\d+) mode=(normal|diagnostics)")
 HANDOFF = re.compile(
     r"HANDOFF arch=(\S+) descriptors=(\d+) conventional=(\d+) reserved=(\d+) target_hz=100"
 )
@@ -29,7 +29,8 @@ REPLY = re.compile(
 STATUS = re.compile(
     r"STATUS tick=(\d+) paused=([01]) holders=(\d+) caps=(\d+) streams=(\d+) "
     r"queued=(\d+) outstanding=(\d+) credits=(\d+) completed=(\d+) "
-    r"quiet=(\d+) wakes=(\d+) gen=(\d+) reason=(\S+) missed=(\d+) focus=(\d+)"
+    r"quiet=(\d+) wakes=(\d+) gen=(\d+) reason=(\S+) missed=(\d+) focus=(\d+) "
+    r"origin=(\d+) captured=(\d+) late=(\d+) max_batch=(\d+) lost=(\d+)"
 )
 
 
@@ -57,7 +58,7 @@ class Probe:
         self.mode = "diagnostics" if args.diagnostics else "normal"
         self.generation = 1
         self.tick = self.quiet = self.wakes = self.pairs = self.stops = 0
-        self.missed = 0
+        self.missed = self.captured = self.max_batch = 0
         self.nonces = set()
         self.sequences = set()
         self.decisions = set()
@@ -83,6 +84,7 @@ class Probe:
 
     def start(self):
         deadline = time.monotonic() + (60 if self.args.arch == "aarch64" else 40)
+        proof = False
         exited = handoff = armed = grounded = calibrated = False
         while time.monotonic() < deadline:
             line = self.read(deadline - time.monotonic())
@@ -103,17 +105,24 @@ class Probe:
             elif line == "AIOS_CYCLE35_GROUNDED":
                 check(armed and not grounded, "missing IRQ wake or duplicate grounding")
                 grounded = True
+            elif line.startswith("IRQ_PROOF "):
+                m = re.fullmatch(r"IRQ_PROOF captured=(\d+) late=(\d+) lost=0", line)
+                check(self.args.diagnostics and m and int(m[1]) == int(m[2])+1 and int(m[2]) >= 8, "IRQ test failed")
+                proof = True
+                print(f"IRQ {self.args.arch} {line}", flush=True)
             elif line.startswith("CALIBRATION "):
                 match = CALIBRATION.fullmatch(line)
                 check(grounded and match and int(match[1]) >= 11 and int(match[2]) > 0,
                       f"invalid calibration: {line}")
                 calibrated = True
-            elif line.startswith("AIOS_36_READY"):
+            elif line.startswith("AIOS_37_READY"):
                 match = READY.fullmatch(line)
                 check(calibrated and match, f"invalid readiness or missing calibration: {line}")
                 build, boot, tick, mode = match.groups()
                 check(build == self.args.build and mode == self.mode, f"wrong image: {line}")
+                check(proof == self.args.diagnostics, "unexpected or missing IRQ proof")
                 self.boot, self.tick = int(boot), int(tick)
+                self.origin = self.tick
                 return
         raise RuntimeError("guest did not reach readiness")
 
@@ -163,7 +172,11 @@ class Probe:
         tick, stop, h, caps, streams, queued, pending, credits, done, quiet, wakes, gen = (
             map(int, match.groups()[:12])
         )
-        missed, focus = map(int, match.groups()[13:])
+        missed, focus, origin, captured, late, peak, lost = map(int, match.groups()[13:])
+        check(origin == self.origin and captured == tick-origin and lost == 0, f"lost IRQ sample: {line}")
+        check(late == missed and captured == wakes+late and peak >= self.max_batch and peak >= 1,
+              f"incorrect batch accounting: {line}")
+        self.captured, self.max_batch = captured, peak
         check(missed >= self.missed and focus == 0, f"stale progress or retained focus: {line}")
         self.missed = missed
         check(tick >= self.tick and quiet >= self.quiet and wakes >= self.wakes,
@@ -284,7 +297,7 @@ class Probe:
                 f"boot={self.boot} elapsed={time.monotonic()-start:.1f}s tick={self.tick} "
                 f"idle={self.idle_seconds:.1f}s/{self.idle_ticks}ticks "
                 f"replies={len(self.sequences)} reversed_pairs={self.pairs} stops={self.stops} "
-                f"quiet={self.quiet} wakes={self.wakes} missed={self.missed} credits={self.credits}")
+                f"quiet={self.quiet} wakes={self.wakes} late={self.missed} captured={self.captured} max_batch={self.max_batch} lost=0 credits={self.credits}")
 
 
 def main():

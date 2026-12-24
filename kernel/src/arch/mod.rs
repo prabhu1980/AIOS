@@ -7,6 +7,37 @@ mod host;
 #[cfg(all(target_arch = "x86_64", target_os = "uefi"))]
 mod x86_64;
 
+/// Sleep only if the observed IRQ is still current. Called from the
+/// interrupt-enabled foreground, never from an exception or critical section.
+pub fn wait_after(observed: u64) {
+    #[cfg(all(target_os = "uefi", target_arch = "x86_64"))]
+    // SAFETY: the caller has enabled interrupts. STI's interrupt shadow covers
+    // HLT, so an IRQ between the masked recheck and sleep remains pending.
+    unsafe {
+        core::arch::asm!("cli", options(nostack));
+        if crate::time::irq_ticks() == observed {
+            core::arch::asm!("sti", "hlt", options(nostack));
+        } else {
+            core::arch::asm!("sti", options(nostack));
+        }
+    }
+    #[cfg(all(target_os = "uefi", target_arch = "aarch64"))]
+    // SAFETY: WFI observes pending physical IRQs even while DAIF.I is set.
+    // Restore the incoming mask, including unrelated exception classes.
+    unsafe {
+        let saved: u64;
+        core::arch::asm!("mrs {}, daif","msr daifset, #2","isb",out(reg)saved,options(nostack));
+        if crate::time::irq_ticks() == observed {
+            core::arch::asm!("dsb sy", "wfi", options(nostack));
+        }
+        core::arch::asm!("msr daif, {}","isb",in(reg)saved,options(nostack));
+    }
+    #[cfg(not(target_os = "uefi"))]
+    if crate::time::irq_ticks() == observed {
+        core::hint::spin_loop()
+    }
+}
+
 /// Initializes serial, exceptions, and the architecture timer.
 pub fn init() {
     #[cfg(all(target_arch = "x86_64", target_os = "uefi"))]

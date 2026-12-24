@@ -281,6 +281,7 @@ pub struct Service {
     quiet: u64,
     wakes: u64,
     missed: u64,
+    samples: Option<aios_kernel::samples::Cursor>,
     observed: u8,
 }
 
@@ -306,6 +307,7 @@ impl Service {
             quiet: 0,
             wakes: 0,
             missed: 0,
+            samples: None,
             observed: 0,
         })
     }
@@ -528,7 +530,19 @@ impl Service {
         Ok(())
     }
 
+    /// Begin at the post-handoff boundary. Only IRQ-backed service may use
+    /// this path. Ordinary host fixtures advance the simulated clock directly.
+    pub fn bind_timer(&mut self, start: u64) -> Result<(), Error> {
+        if self.samples.is_some() || self.tick != 0 {
+            return Err(Error::Time);
+        }
+        self.samples = Some(aios_kernel::samples::Cursor::after(start));
+        self.tick = start;
+        Ok(())
+    }
+
     fn status(&self, k: &Kernel, out: &mut impl Write) -> Result<(), Error> {
+        let samples = self.samples.unwrap_or_default();
         let queued: usize = [CLIENT, WORKER, PEER, BACKUP]
             .into_iter()
             .map(|id| k.pending_len(id))
@@ -544,7 +558,8 @@ impl Service {
             out,
             concat!(
                 "STATUS tick={} paused={} holders={} caps={} streams={} queued={} outstanding={} ",
-                "credits={} completed={} quiet={} wakes={} gen={} reason={} missed={} focus={}"
+                "credits={} completed={} quiet={} wakes={} gen={} reason={} missed={} focus={} ",
+                "origin={} captured={} late={} max_batch={} lost={}"
             ),
             self.tick,
             u8::from(self.paused),
@@ -561,6 +576,11 @@ impl Service {
             reason,
             self.missed,
             self.mind.focus().normal_count() + usize::from(self.mind.focus().has_override()),
+            samples.start,
+            samples.captured,
+            samples.late,
+            samples.max_batch,
+            self.tick - samples.start - samples.captured,
         )?;
         Ok(())
     }
@@ -613,7 +633,13 @@ impl Service {
         if now <= self.tick {
             return Err(Error::Time);
         }
-        if self.tick != 0 {
+        if let Some(s) = &mut self.samples {
+            s.drain(now).map_err(|_| Error::Time)?;
+            if s.captured != now - s.start {
+                return Err(Error::Time);
+            }
+        }
+        if self.tick != 0 || self.samples.is_some() {
             self.missed += now - self.tick - 1;
         }
         self.tick = now;
