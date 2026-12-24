@@ -58,3 +58,7 @@ Qualification requires both CPU targets, a clean build, all 3.5R and 3.6 control
 - The page pools are reserved in the image. They do not manage all physical RAM. Pinned-transfer settlement models a quiesced device. The live serial port is polled, with no DMA or bus mastering. L4 runs as trusted safe Rust with a narrow interface. Further driver isolation and the rest of Prāṇamaya remain open.
 - Deadlines use sampled ticks. The dispatch budget measures delivered interrupts. A transmit grant is timed at issue. Neither this grant nor a UART write proves end-to-end delivery to a physical user. The original eight delays can only be located within 3.6 status intervals.
 - Q has a bounded restart path. P can be retired independently while Q continues. A general restart policy, persistent storage, SMP, physical timing, independent watchdog hardware and boot rollback remain outside this stage.
+
+## 3.8a and 3.8b · Engineering qualification
+
+[Current decisions and gates](assurance/CYCLE-3.8.md) supersede the historical descriptions of the console reserve, worker programs and firmware map. [K7](../proofs/k7/README.md) covers a small ownership model. The normal host suite replays the ownership witness. Both diagnostic boots repeat it on the selected physical backing. Use a separate diagnostics-only image built with `AIOS_MAP_PROFILE=short` to exercise early refusal. No 3.8 promotion follows from a partial cycle.

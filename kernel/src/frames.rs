@@ -68,6 +68,7 @@ impl Backing {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Frame {
+    owner: CallerContext,
     slot: usize,
     generation: u64,
 }
@@ -75,7 +76,6 @@ pub struct Frame {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Ticket {
     frame: Frame,
-    owner: CallerContext,
     transfer: u64,
     length: usize,
     direction: Direction,
@@ -117,6 +117,15 @@ struct State {
     issued: bool,
 }
 
+impl State {
+    fn matches(&self, frame: Frame) -> bool {
+        // A retiring pin retains the owner after revocation. A handle from
+        // another instance cannot name this slot even at equal generations.
+        self.generation == frame.generation
+            && self.owner.or_else(|| self.active.map(|t| t.frame.owner)) == Some(frame.owner)
+    }
+}
+
 pub(crate) struct Pool {
     slots: [State; TOTAL],
     staging: Option<CallerContext>,
@@ -150,6 +159,7 @@ impl Pool {
                 s.generation += 1;
                 s.owner = Some(owner);
                 return Ok(Frame {
+                    owner,
                     slot,
                     generation: s.generation,
                 });
@@ -161,7 +171,7 @@ impl Pool {
     fn get(&mut self, frame: Frame) -> Result<&mut State, Failure> {
         self.slots
             .get_mut(frame.slot)
-            .filter(|s| s.generation == frame.generation)
+            .filter(|s| s.matches(frame))
             .ok_or(Failure::Stale)
     }
 
@@ -239,7 +249,7 @@ impl Kernel {
         owner: CallerContext,
         limit: usize,
     ) -> Result<Allocation, Failure> {
-        if !self.authorize_vitality(authority) || !self.caller_is_live(owner) {
+        if !self.authorize_creator(authority) || !self.caller_is_live(owner) {
             return Err(Failure::Denied);
         }
         if !(1..=ORDINARY).contains(&limit) {
@@ -258,7 +268,7 @@ impl Kernel {
         authority: VitalityAuthority,
         owner: CallerContext,
     ) -> Result<Allocation, Failure> {
-        if !self.authorize_vitality(authority) || !self.caller_is_live(owner) {
+        if !self.authorize_creator(authority) || !self.caller_is_live(owner) {
             return Err(Failure::Denied);
         }
         Ok(Allocation {
@@ -284,7 +294,8 @@ impl Kernel {
         let used = self.pages.slots[range.clone()]
             .iter()
             .filter(|s| {
-                s.owner == Some(right.owner) || s.active.is_some_and(|t| t.owner == right.owner)
+                s.owner == Some(right.owner)
+                    || s.active.is_some_and(|t| t.frame.owner == right.owner)
             })
             .count();
         if used >= right.limit {
@@ -345,7 +356,7 @@ impl Kernel {
             return Err(Failure::Stale);
         }
         let s = &self.pages.slots[frame.slot];
-        if s.generation != frame.generation {
+        if !s.matches(frame) {
             return Err(Failure::Stale);
         }
         if s.active.is_some() {
@@ -391,7 +402,6 @@ impl Kernel {
         self.pages.next = transfer.checked_add(1).ok_or(Failure::Exhausted)?;
         let ticket = Ticket {
             frame,
-            owner,
             transfer,
             length,
             direction,
@@ -471,6 +481,50 @@ mod tests {
 
     fn backing() -> Physical {
         core::array::from_fn(|_| &mut Box::leak(Box::new(Page([0xab; PAGE_SIZE]))).0)
+    }
+
+    #[test]
+    fn supervisor_can_manage_lifetimes_but_cannot_delegate_boot_resources() {
+        let mut k = Kernel::new();
+        let creator = k.mint_vitality().unwrap();
+        let life = creator.lifecycle_only().lifecycle_only();
+        let (actor, cap) = k.admit(life, EntityId(42)).unwrap();
+        assert_eq!(k.delegate_allocation(life, actor, 1), Err(Failure::Denied));
+        assert_eq!(k.delegate_reserve(life, actor), Err(Failure::Denied));
+        assert_eq!(
+            k.delegate_staging(life, actor, cap, 1, 8),
+            Err(Failure::Denied)
+        );
+        let grant = k.delegate_allocation(creator, actor, 1).unwrap();
+        k.frame_allocate(&grant).unwrap();
+        assert!(k.revoke_entity(life, actor.entity()));
+        assert_eq!(k.frames_in_use(), 0);
+        assert_eq!(k.frame_allocate(&grant), Err(Failure::Stale));
+    }
+
+    #[test]
+    fn equal_first_slots_in_two_kernels_have_separate_ownership() {
+        let id = EntityId(42);
+        let (mut a, mut b) = (Kernel::new(), Kernel::new());
+        let ka = a.mint_vitality().unwrap();
+        let kb = b.mint_vitality().unwrap();
+        assert!(b.admit(ka, id).is_none());
+        let (x, _) = a.admit(ka, id).unwrap();
+        let (y, _) = b.admit(kb, id).unwrap();
+        assert!(!b.caller_is_live(x));
+        let ax = a.delegate_allocation(ka, x, 1).unwrap();
+        let by = b.delegate_allocation(kb, y, 1).unwrap();
+        assert_eq!(b.frame_allocate(&ax), Err(Failure::Stale));
+        let f = a.frame_allocate(&ax).unwrap();
+        let g = b.frame_allocate(&by).unwrap();
+        assert_eq!((f.slot, f.generation), (g.slot, g.generation));
+        assert_eq!(b.frame_write(y, f), Err(Failure::Stale));
+        let tx = a.pin(x, f, 1, Direction::ToDevice).unwrap();
+        let ty = b.pin(y, g, 1, Direction::ToDevice).unwrap();
+        assert_eq!(b.settle(tx, None), Err(Failure::Stale));
+        assert_eq!(b.pinned(), 1);
+        assert_eq!(b.settle(ty, None), Ok(Settlement::Cancelled));
+        assert_eq!(a.settle(tx, None), Ok(Settlement::Cancelled));
     }
 
     #[test]

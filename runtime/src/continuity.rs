@@ -125,7 +125,7 @@ impl Service {
         let creator = k.mint_vitality().ok_or(Error::Admission)?;
         #[cfg(all(feature = "diagnostics", target_os = "uefi"))]
         crate::qualification::retirement(k, creator).map_err(|_| Error::Evidence)?;
-        let mut b = Supervisor::new(creator);
+        let mut b = Supervisor::new(creator.lifecycle_only());
         for id in [CLIENT, WORKER, PEER] {
             b.admit(k, id, 64).map_err(|_| Error::Admission)?;
         }

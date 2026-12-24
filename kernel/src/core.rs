@@ -31,7 +31,6 @@ pub struct Kernel {
     mailboxes: [[SignalRing<RING_DEPTH>; BAND_COUNT]; MAX_HOLDERS],
     nonempty: [u8; MAX_HOLDERS],
     seals: [u64; MAX_HOLDERS],
-    next_seal: u64,
     next_trace: u64,
     vitality: VitalityAuthority,
     vitality_minted: bool,
@@ -48,9 +47,8 @@ impl Kernel {
             mailboxes: [const { [const { SignalRing::new() }; BAND_COUNT] }; MAX_HOLDERS],
             nonempty: [0; MAX_HOLDERS],
             seals: [0; MAX_HOLDERS],
-            next_seal: 1,
             next_trace: 1,
-            vitality: VitalityAuthority::mint(0xA11A_5A11_71A1_0001),
+            vitality: VitalityAuthority::mint(0),
             vitality_minted: false,
         }
     }
@@ -60,12 +58,17 @@ impl Kernel {
         if self.vitality_minted {
             return None;
         }
+        self.vitality = VitalityAuthority::mint(crate::vitality::fresh_seal()?);
         self.vitality_minted = true;
         Some(self.vitality)
     }
 
     pub(crate) fn authorize_vitality(&self, authority: VitalityAuthority) -> bool {
         self.vitality_minted && authority.seal() == self.vitality.seal()
+    }
+
+    pub(crate) fn authorize_creator(&self, authority: VitalityAuthority) -> bool {
+        authority.may_delegate() && self.authorize_vitality(authority)
     }
 
     /// Admits an entity and mints a sealed caller context plus endpoint.
@@ -82,15 +85,12 @@ impl Kernel {
         if !self.authorize_vitality(authority) {
             return None;
         }
-        let seal = self.next_seal;
-        if seal == u64::MAX {
-            return None;
-        }
         let existing = self.holder_index(entity);
         let index = match existing {
             Some(index) => index,
             None => self.holders.iter().position(Option::is_none)?,
         };
+        let seal = crate::vitality::fresh_seal()?;
         let endpoint = self.grant_endpoint(entity)?;
         if existing.is_some() {
             self.reclaim_entity_resources(entity, Some(endpoint));
@@ -98,7 +98,6 @@ impl Kernel {
             self.reset_mailbox(index);
         }
         self.holders[index] = Some(entity);
-        self.next_seal = seal + 1;
         self.seals[index] = seal;
         Some((CallerContext::mint(entity, seal, index), endpoint))
     }

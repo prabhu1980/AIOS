@@ -19,6 +19,7 @@ unit L3 -p aios-manomaya --lib -- --skip full_l1_l2_l3_union
 unit L4 -p aios-pranamaya --lib
 unit pairs -p aios-runtime --test layer_pairs
 unit console -p aios-runtime --lib -- device_registry::
+unit ownership -p aios-runtime --lib -- qualification::
 unit protocol -p aios-runtime --test continuity_protocol
 echo "=== L1 + L2 + L3 + L4 and full regression ==="
 cargo test --workspace --exclude aios-boot --offline --frozen

@@ -1,4 +1,4 @@
-# AIOS architecture · 3.7
+# AIOS architecture · 3.8b engineering build
 
 A single-core UEFI prototype for x86-64 q35 and AArch64 virt. The [qualification record](STAGES.md) describes what each test establishes. The [console procedure](TESTING_AND_QEMU.md) separates ordinary and diagnostic operation.
 
@@ -22,13 +22,13 @@ A paired command illustrates the contract. Receive bounded input, select the evi
 
 - **Clock and stillness.** `watchdog.rs` and `samples.rs` record actual timer IRQs. The foreground rechecks progress before HLT or WFI. A single writer stores 512 ordered counter stamps. A delayed read drains the whole available batch. Missing or overwritten evidence stops qualification. This clock cannot observe interrupts the emulator never delivered.
 - **Authority and IPC.** Sealed callers use opaque IDs. Every operation checks the current slot, occupant and seal. A capability names a slot, generation and rights. Each of 12 holders has four cadence rings of 16 messages. Control records are typed and 64-byte aligned. Bulk data can be shared by stream handle. The single-core rings require exclusive access. No trace can be reused after exhaustion.
-- **Pages.** `frames.rs` reserves four ordinary pages and one recovery page, each 4 KiB. A writer needs exclusivity. A retired pinned page stays unavailable until settlement. These pages are distinct from the fixed execution pools. General physical allocation and DMA remain future work.
-- **Execution.** `arch/x86_64/tasks.rs` and `entry.S` switch to CPL3 with private CR3 mappings. `arch/aarch64/tasks.rs` and `transition.S` use EL0 and private TTBR0 mappings. Each target supports two fixed one-shot workers with guarded stacks, exception reporting and timer preemption. An overrun terminates the call. The trusted supervisor shares the privileged kernel domain. The AArch64 image check uses a fixed QEMU address range. That range cannot substitute for a validated platform memory map.
+- **Pages.** A validated view of the final UEFI map and CPU translation checks supply five physical 4 KiB frames. One is reserved for recovery. While the console is bound, its dedicated staging slot leaves three ordinary pages for other work. L1 checks caller generation, the pool and the outstanding charge. Sharing excludes a writer. A pin remains charged after retirement until confirmation. The fixed execution pools are separate loader-owned pages. General allocation and DMA remain open.
+- **Execution.** `arch/x86_64/tasks.rs` and `entry.S` switch to CPL3 with private CR3 mappings. `arch/aarch64/tasks.rs` and `transition.S` use EL0 and private TTBR0 mappings. Each target supports two fixed one-shot workers with guarded stacks, exception reporting and timer preemption. An overrun terminates the call. The trusted supervisor shares the privileged kernel domain. Boot packages the two immutable images. L1 accepts a single installation, bounds each entry and copies its original bytes on reset. The AArch64 privileged translation window remains a layout constraint. Both architectures also validate actual loader coverage.
 - **Boot.** The active image is slot A. The test ESP reserves B with the same image. The emulated timer and watchdog share the CPU. Neither a durable rollback path nor an independent physical watchdog has been qualified.
 
 ## L2 · Vijñānamaya — intuition & discernment (Śakti)
 
-L2 controls admission, energy, scheduling and recovery through the shared contracts.
+L2 controls admission, energy, scheduling and recovery through the shared contracts. The retained supervisor receives admission and retirement authority only. L1 checks separate boot privileges before granting ordinary, staging or recovery rights. L2 still shares the privileged address space and can affect ordinary lifecycles.
 
 | Faculty | Invariant |
 | --- | --- |
@@ -56,13 +56,15 @@ It coordinates Tri-Guṇa balance (`Sattva` / `Rajas` / `Tamas`), 5 *Jñānendri
 
 ## L4 · Prāṇamaya
 
-`runtime/src/device_registry.rs` binds a client to an endpoint. `pranamaya/src/lib.rs` accepts only a scoped byte window and a two-method serial register adapter. The boot HAL handles COM1 or PL011. Receive is limited to 16 bytes, transmit to 768. A fresh clock sample authorizes output after worker execution. No adapter receives raw IRQ, reset or bus-master authority. Serial is polled in QEMU. The full five prāṇas and supporting functions remain planned.
+`runtime/src/device_registry.rs` binds a client to an endpoint. It receives a narrow L2 policy view and a scoped L1 staging port. `pranamaya/src/lib.rs` accepts only a scoped byte window and a two-method serial register adapter. The boot HAL handles COM1 or PL011. Receive is limited to 16 bytes, transmit to 768. A fresh clock sample authorizes output after worker execution. No adapter receives raw IRQ, reset or bus-master authority. Serial is polled in QEMU. The full five prāṇas and supporting functions remain planned.
 
 ## L5 · Annamaya
 
 The serial operator controls provide a limited human interface. The graphical shell, applications and networks remain planned.
 
 ## Trusted code and evidence
+
+See the [3.7h boundary inventory](assurance/BOUNDARIES.md), [3.8 decisions and unresolved failure modes](assurance/CYCLE-3.8.md) and [K7 proof scope](../proofs/k7/README.md). The 3.7 readiness marker is retained for compatibility while these changes are qualified.
 
 `contracts`, L2, L3, L4 and `runtime` forbid unsafe Rust at crate level. L1 forbids it in named logic modules. The kernel root denies unsafe operations in unsafe functions outside explicit unsafe blocks. Privileged code includes boot, architecture-specific Rust, standalone assembly and the two wait instructions in `stillness.rs`. Review transitions in both directions, including register restoration, exception return, page ownership and interrupt state.
 

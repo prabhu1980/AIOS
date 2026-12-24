@@ -42,7 +42,7 @@ impl Kernel {
         rx: usize,
         tx: usize,
     ) -> Result<StagingRight, Failure> {
-        if !self.authorize_vitality(authority)
+        if !self.authorize_creator(authority)
             || !self.check_capability(owner, cap, Rights::SEND.union(Rights::RECV))
         {
             return Err(Failure::Denied);
