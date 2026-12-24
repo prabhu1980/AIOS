@@ -62,3 +62,7 @@ Qualification requires both CPU targets, a clean build, all 3.5R and 3.6 control
 ## 3.8a and 3.8b · Engineering qualification
 
 [Current decisions and gates](assurance/CYCLE-3.8.md) supersede the historical descriptions of the console reserve, worker programs and firmware map. [K7](../proofs/k7/README.md) covers a small ownership model. The normal host suite replays the ownership witness. Both diagnostic boots repeat it on the selected physical backing. Use a separate diagnostics-only image built with `AIOS_MAP_PROFILE=short` to exercise early refusal. No 3.8 promotion follows from a partial cycle.
+
+## 3.8c · Resumable execution
+
+[The process contract and qualification procedure](assurance/3.8c.md) cover three private slots, retirement, calibrated CPU budgets and handoff. The two live console services still use their original ABI. The 3.8d operator reserve and the L2 and L3 migrations remain separate stages.

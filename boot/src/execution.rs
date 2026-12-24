@@ -127,19 +127,55 @@ impl Probe<'_> {
             self.bank.reclaim(id)?;
         }
         self.faults(image)?;
-        self.exhaust(image)?;
-        for n in 1..=1000 {
-            if n % 32 == 0 {
-                aios_kernel::watchdog::pet();
-            }
-            let id = self.bank.create(image, 1, n)?;
-            require(self.complete(id)? == Exited(n + 1))?;
-            self.bank.reclaim(id)?;
-            require(self.bank.run(id) == Err(Error::Stale))?;
-        }
+        self.exhaust(image, clock)?;
+        self.recycle(image, out)?;
         let faults = if cfg!(target_arch = "aarch64") { 2 } else { 1 };
         let ns = clock.nanoseconds(self.max_over).ok_or(Error::Clock)?;
         writeln!(out,"K3_PROCESS preempted=3 blocked=3 resumed=3 cycles=1000 stale=1000 faults={} denied=2 max_over={} limit={} ns={}",faults,self.max_over,self.limit,ns).map_err(|_| Error::Platform)
+    }
+
+    /// Keep at most three processes live and retain only a bounded set of
+    /// charges. A charge covers all entries until exit, excluding waits,
+    /// allocation, reclamation, sorting and serial output.
+    #[inline(never)]
+    fn recycle(&mut self, image: Image, out: &mut impl Write) -> Result<(), Error> {
+        let mut charges = [0u32; 1000];
+        let mut visits = [0u32; 3];
+        for (batch, chunk) in charges.chunks_mut(3).enumerate() {
+            if batch % 10 == 0 {
+                aios_kernel::watchdog::pet();
+            }
+            let first = (batch * 3 + 1) as u64;
+            let mut ids = [self.bank.create(image, 1, first)?; 3];
+            for (i, id) in ids[..chunk.len()].iter_mut().enumerate().skip(1) {
+                *id = self.bank.create(image, 1, first + i as u64)?;
+            }
+            for (i, sample) in chunk.iter_mut().enumerate() {
+                let id = ids[i];
+                require(
+                    id.slot() == i
+                        && self.complete(id)? == ProcessStop::Exited(first + i as u64 + 1),
+                )?;
+                *sample = self
+                    .bank
+                    .inspect(id)?
+                    .charged
+                    .try_into()
+                    .map_err(|_| Error::Clock)?;
+                visits[i] += 1;
+                self.bank.reclaim(id)?;
+                require(self.bank.run(id) == Err(Error::Stale))?;
+            }
+        }
+        charges.sort_unstable();
+        require(visits == [334, 333, 333] && charges[0] != 0)?;
+        // Nearest rank in 1,000 samples, reporting native counter units.
+        writeln!(
+            out,
+            "K3_CHARGE unit=ticks n=1000 slots={},{},{} p50={} p99={} p999={} max={}",
+            visits[0], visits[1], visits[2], charges[499], charges[989], charges[998], charges[999]
+        )
+        .map_err(|_| Error::Platform)
     }
 
     fn faults(&mut self, image: Image) -> Result<(), Error> {
@@ -160,13 +196,14 @@ impl Probe<'_> {
         Ok(())
     }
 
-    fn exhaust(&mut self, image: Image) -> Result<(), Error> {
+    fn exhaust(&mut self, image: Image, clock: Calibration) -> Result<(), Error> {
         use aios_kernel::time::ticks;
         let id = self.bank.create(image, 3, 0)?;
         // Align an overrun test with a fresh period so replacement cannot
         // accidentally cross a boundary and legitimately acquire new credit.
         let start = self.bank.inspect(id)?.period_start;
-        let period = (self.limit / 4)
+        let period = clock
+            .per_irq()
             .checked_mul(PERIOD.into())
             .ok_or(Error::Clock)?;
         let now = ticks();

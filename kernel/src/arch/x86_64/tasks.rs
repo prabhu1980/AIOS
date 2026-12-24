@@ -72,16 +72,24 @@ const BLOCKED: u64 = 3;
 const CONSUMED: u64 = u64::MAX;
 
 impl Call {
-    const EMPTY: Self = Self {
+    // Keep the entire static bank in zero-fill storage. No slot is usable
+    // until prepare_pool installs EMPTY with its architectural defaults.
+    const COLD: Self = Self {
         root: 0,
         exit: FRESH,
         data: 0,
         extent: 0,
         regs: [0; 15],
         rip: 0,
+        cs: 0,
+        flags: 0,
+        rsp: 0,
+        ss: 0,
+        fx: [0; 512],
+    };
+    const EMPTY: Self = Self {
         cs: 0x1b,
         flags: 0x202,
-        rsp: 0,
         ss: 0x23,
         fx: {
             let mut state = [0; 512];
@@ -91,6 +99,7 @@ impl Call {
             state[25] = 0x1f;
             state
         },
+        ..Self::COLD
     };
 
     fn valid_return(&self, slot: usize) -> bool {
@@ -167,7 +176,7 @@ struct Storage {
 unsafe impl Sync for Storage {}
 
 static STORAGE: Storage = Storage {
-    frames: UnsafeCell::new([const { Call::EMPTY }; SLOTS]),
+    frames: UnsafeCell::new([const { Call::COLD }; SLOTS]),
     pools: UnsafeCell::new([const { Pool::ZERO }; SLOTS]),
     descriptors: UnsafeCell::new(Descriptors {
         gdt: [0; 7],

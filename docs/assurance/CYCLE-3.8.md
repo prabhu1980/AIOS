@@ -27,7 +27,7 @@ These are engineering interpretations of the Sanskrit texts. Each decision has a
 
 1. Reproduce the baseline, freeze replies, run the individual layers, pairs and full suite. Check the [inventory](BOUNDARIES.md) and the [K7 proof and model](../../proofs/k7/README.md). Replay stale epochs and retirement through the same Rust code on the host and both diagnostic guests.
 2. Boot normal, diagnostics and peer-overrun on q35 at 256 and 512 MiB and virt at 512 and 768 MiB. The diagnostic exclusion removes one otherwise suitable page from selection. The separate diagnostic `AIOS_MAP_PROFILE=short` image limits selection to four eligible pages and must refuse before any service starts. Both tests use subsets of the real map. Neither changes physical RAM.
-3. **3.8c** needs at least three independently resumable workloads, elapsed-time budgets, explicit register and SIMD state rules and at least 1,000 recycle cycles per architecture. Two one-shot workers remain a limitation.
+3. **[3.8c](3.8c.md)** introduces three independently resumable slots, elapsed-time budgets, register and SIMD state rules and a 1,000-cycle qualification per diagnostic boot. The console remains on the two one-shot workers after handoff.
 4. **3.8d–f** need reserved operator input, scheduling and acknowledgement, separately restartable L2 and L3 domains, driver separation and bounded messages. Repeat with both services down, full queues and outstanding transfers. Never infer a missing device result from silence.
 5. **3.8g** requires a checked Rust refinement result, failures under load, matched measurements and concurrent 30-minute trials of the exact candidate. Main remains gated. Board power, durable recovery and an independent hardware watchdog need separate hardware evidence.
 

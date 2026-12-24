@@ -95,6 +95,7 @@ class Probe:
         proof = False
         exited = handoff = armed = grounded = calibrated = ready3 = processes = False
         units = 0
+        charged = False
         while time.monotonic() < deadline:
             line = self.read(deadline - time.monotonic())
             check(not line.startswith(("Synchronous Exception at ", "ASSERT [")), f"firmware fault: {line}")
@@ -145,9 +146,16 @@ class Probe:
                 check(pool and not contexts and not ready3 and replay == self.args.diagnostics
                       and line == "K3_READY slots=3 exits=3 q=4 t=20", f"incorrect process readiness: {line}")
                 ready3 = True
+            elif line.startswith("K3_CHARGE "):
+                m = re.fullmatch(r"K3_CHARGE unit=ticks n=1000 slots=334,333,333 p50=(\d+) p99=(\d+) p999=(\d+) max=(\d+)", line)
+                check(self.args.diagnostics and ready3 and not charged and not processes and m,
+                      f"unexpected charge samples: {line}")
+                ranks = list(map(int, m.groups()))
+                check(ranks[0] > 0 and sorted(ranks) == ranks, f"bad process quantiles: {line}")
+                charged = True
             elif line.startswith("K3_PROCESS "):
                 m = re.fullmatch(r"K3_PROCESS preempted=3 blocked=3 resumed=3 cycles=1000 stale=1000 faults=([12]) denied=2 max_over=(\d+) limit=(\d+) ns=(\d+)", line)
-                check(ready3 and self.args.diagnostics and not processes and not protected and m,
+                check(ready3 and charged and self.args.diagnostics and not processes and not protected and m,
                       f"bad lifecycle order or evidence: {line}")
                 faults, over, limit, ns = map(int, m.groups())
                 check(faults == (1 if self.args.arch == "x86_64" else 2)

@@ -2,7 +2,7 @@
 
 **Source baseline** [3.7h at f852e7d9306e22519733a6f06a0514ee4316abcf](https://github.com/prabhu1980/AIOS/tree/f852e7d9306e22519733a6f06a0514ee4316abcf). Line references below refer to this version. The machine-readable inventory accompanies the checked-out source. Review later moves against these original responsibilities.
 
-**Current guarantee.** Only Q and P execute fixed computations in separate user address spaces. Startup, L1, L2, L3, the service, request accounting and the L4 serial adapter execute together at kernel privilege. Safe Rust and crate boundaries constrain interfaces within this shared domain. A healthy peer can outlive a failed worker. Independent operator control during supervisor failure remains open.
+**Current guarantee.** [3.8c](3.8c.md) exercises three private contexts before transferring control to the existing Q and P workers. Startup, L1, L2, L3, the service, request accounting and the L4 serial adapter execute together at kernel privilege. Safe Rust and crate boundaries constrain interfaces within this shared domain. A healthy peer can outlive a failed worker. Independent operator control during supervisor failure remains open.
 
 ## Responsibility after the 3.8a split
 
