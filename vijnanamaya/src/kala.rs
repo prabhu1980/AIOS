@@ -1,7 +1,7 @@
 //! Trusted monotonic clock used by Ojas and heartbeat probes.
 
 /// Trusted monotonic time source.
-pub trait OjasClock {
+pub trait KalaClock {
     /// Current tick. Must never move backwards.
     fn now(&self) -> u64;
 }
@@ -32,7 +32,7 @@ impl StepClock {
     }
 }
 
-impl OjasClock for StepClock {
+impl KalaClock for StepClock {
     fn now(&self) -> u64 {
         self.ticks
     }

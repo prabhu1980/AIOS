@@ -4,7 +4,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
 # L1 Ānandamaya must stay policy-free, driver-free, and app-name-free.
-if grep -R -n -E 'pranamaya|Virtio|scheduler|supervisor|Annamaya|sample entity' kernel/src --include='*.rs'; then
+if grep -R -n -E 'pranamaya|vijnanamaya|buddhi|pramana|pratibha|vairagya|viveka|niscaya|Virtio|scheduler|supervisor|Annamaya|sample entity' kernel/src --include='*.rs'; then
   echo "kernel contains outer-sheath policy or driver names" >&2
   exit 1
 fi
@@ -18,13 +18,13 @@ def deps(crate):
     return set((data.get('dependencies') or {}).keys())
 
 kernel = deps('kernel')
-pranamaya = deps('pranamaya')
+vijnanamaya = deps('vijnanamaya')
 contracts = deps('contracts')
 if kernel != {'aios-contracts'}:
     print(f'kernel production deps must be only aios-contracts, got {kernel}', file=sys.stderr)
     sys.exit(1)
-if pranamaya != {'aios-contracts'}:
-    print(f'pranamaya production deps must be only aios-contracts, got {pranamaya}', file=sys.stderr)
+if vijnanamaya != {'aios-contracts'}:
+    print(f'vijnanamaya production deps must be only aios-contracts, got {vijnanamaya}', file=sys.stderr)
     sys.exit(1)
 if contracts:
     print(f'contracts must have no production deps, got {contracts}', file=sys.stderr)
@@ -40,7 +40,7 @@ forbid_crate() {
   fi
 }
 forbid_crate contracts
-forbid_crate pranamaya
+forbid_crate vijnanamaya
 forbid_crate runtime
 
 for module in core.rs capability.rs streams.rs caller.rs serial.rs time.rs vitality.rs vital_api.rs; do
@@ -50,7 +50,7 @@ for module in core.rs capability.rs streams.rs caller.rs serial.rs time.rs vital
   fi
 done
 
-if grep -R -n -E 'unsafe[[:space:]]*(\{|fn|impl|trait)' contracts/src pranamaya/src runtime/src --include='*.rs'; then
+if grep -R -n -E 'unsafe[[:space:]]*(\{|fn|impl|trait)' contracts/src vijnanamaya/src runtime/src --include='*.rs'; then
   echo "pure logic crates must remain free of unsafe" >&2
   exit 1
 fi

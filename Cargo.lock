@@ -22,18 +22,18 @@ dependencies = [
 ]
 
 [[package]]
-name = "aios-pranamaya"
-version = "0.2.0"
-dependencies = [
- "aios-contracts",
- "aios-kernel",
-]
-
-[[package]]
 name = "aios-runtime"
 version = "0.2.0"
 dependencies = [
  "aios-contracts",
  "aios-kernel",
- "aios-pranamaya",
+ "aios-vijnanamaya",
+]
+
+[[package]]
+name = "aios-vijnanamaya"
+version = "0.2.0"
+dependencies = [
+ "aios-contracts",
+ "aios-kernel",
 ]

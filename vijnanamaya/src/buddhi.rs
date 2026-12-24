@@ -1,4 +1,4 @@
-//! Living Prāṇamaya engine. Host tests and UEFI boot share `spanda_tick`.
+//! Living Vijñānamaya engine. Host tests and UEFI boot share `spanda_tick`.
 
 use core::num::NonZeroU32;
 
@@ -7,27 +7,27 @@ use aios_contracts::{
     RingError, Signal, SlotHealth,
 };
 
-use crate::apana::{Apana, SlotSnapshot};
-use crate::clock::OjasClock;
 use crate::ids;
+use crate::kala::KalaClock;
 use crate::kernel_api::VitalKernel;
-use crate::prana::{Prana, PranaError, DEFAULT_ENERGY, HEARTBEAT_TIMEOUT, MAX_ADMITTED};
-use crate::samana::{DispatchDecision, Samana, SamanaError, Work};
-use crate::udana::{FaultKind, Udana, VitalEntity};
-use crate::upaprana::{DevadattaCue, IrritantKind, KrkaraAlert, TransitionTag, Upaprana};
-use crate::vyana::{circulate, DriverKind, IsolatedDriver};
+use crate::niscaya::{DiscernedEntity, FaultKind, Niscaya};
+use crate::pramana::{Pramana, PramanaError, DEFAULT_ENERGY, HEARTBEAT_TIMEOUT, MAX_ADMITTED};
+use crate::pratibha::{BodhaAlert, IrritantKind, Pratibha, TransitionTag, ViśrāntiCue};
+use crate::pratyaksha::{circulate, DriverKind, IsolatedDriver};
+use crate::vairagya::{SlotSnapshot, Vairagya};
+use crate::viveka::{DispatchDecision, Viveka, VivekaError, Work};
 
-/// Failure on a guarded Prāṇa-over-Ānandamaya flow call.
+/// Failure on a guarded Pramāṇa-over-Ānandamaya flow call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FlowError {
-    /// Rejected by Prāṇamaya (`Ojas`, liveness, quarantine, or missing binding).
-    Vital(PranaError),
+    /// Rejected by Vijñānamaya (`Ojas`, liveness, quarantine, or missing binding).
+    Vital(PramanaError),
     /// Rejected or empty on Ānandamaya's ring.
     Ring(RingError),
 }
 
 /// Serial console used by the vital loop.
-pub trait VitalConsole {
+pub trait BuddhiConsole {
     /// Writes one line.
     fn writeln(&mut self, text: &str);
 }
@@ -48,60 +48,60 @@ pub struct SpandaReport {
     pub dispatched: Option<CadenceBand>,
     /// Actual work item dispatched, if any.
     pub work: Option<Work>,
-    /// Restorative or stillness cue emitted by Devadatta, if any.
-    pub devadatta: Option<DevadattaCue>,
+    /// Restorative or stillness cue emitted by Viśrānti, if any.
+    pub vishranti: Option<ViśrāntiCue>,
     /// Count of live entities exhibiting `Ojas` hunger or heartbeat thirst alerts.
     pub deficits: u8,
 }
 
-/// Ekādaśa housekeeping cadence re-exported from [`crate::apana`].
-pub use crate::apana::CYCLE_CADENCE;
+/// Ekādaśa housekeeping cadence re-exported from [`crate::vairagya`].
+pub use crate::vairagya::CYCLE_CADENCE;
 
 /// Stateful vital engine.
-pub struct VitalEngine<C: Copy, A: Copy> {
+pub struct BuddhiEngine<C: Copy, A: Copy> {
     authority: A,
-    prana: Prana,
-    apana: Apana,
-    samana: Samana,
-    udana: Udana,
-    upaprana: Upaprana,
+    pramana: Pramana,
+    vairagya: Vairagya,
+    viveka: Viveka,
+    niscaya: Niscaya,
+    pratibha: Pratibha,
     registry: [Option<Bound<C>>; MAX_ADMITTED],
     pending_containment: [Option<EntityId>; MAX_ADMITTED],
     serial: IsolatedDriver,
     virtio: IsolatedDriver,
-    sample: VitalEntity,
-    fallback: VitalEntity,
+    sample: DiscernedEntity,
+    fallback: DiscernedEntity,
     ticks_run: u32,
 }
 
-impl<C: Copy, A: Copy> VitalEngine<C, A> {
+impl<C: Copy, A: Copy> BuddhiEngine<C, A> {
     /// Creates an engine around a boot-minted authority.
     pub fn new(authority: A) -> Self {
         Self {
             authority,
-            prana: Prana::new(),
-            apana: Apana::new(),
-            samana: Samana::new(),
-            udana: Udana::new(2, 1),
-            upaprana: Upaprana::new(),
+            pramana: Pramana::new(),
+            vairagya: Vairagya::new(),
+            viveka: Viveka::new(),
+            niscaya: Niscaya::new(2, 1),
+            pratibha: Pratibha::new(),
             registry: [None; MAX_ADMITTED],
             pending_containment: [None; MAX_ADMITTED],
             serial: IsolatedDriver::new(DriverKind::Serial),
             virtio: IsolatedDriver::new(DriverKind::Virtio),
-            sample: VitalEntity::new(EntityId::SAMPLE),
-            fallback: VitalEntity::new(ids::FALLBACK),
+            sample: DiscernedEntity::new(EntityId::SAMPLE),
+            fallback: DiscernedEntity::new(ids::FALLBACK),
             ticks_run: 0,
         }
     }
 
-    /// Read-only view of the five Upaprāṇas.
-    pub const fn upaprana(&self) -> &Upaprana {
-        &self.upaprana
+    /// Read-only view of the five Pratibhās.
+    pub const fn pratibha(&self) -> &Pratibha {
+        &self.pratibha
     }
 
-    /// Mutable access to the five Upaprāṇas.
-    pub fn upaprana_mut(&mut self) -> &mut Upaprana {
-        &mut self.upaprana
+    /// Mutable access to the five Pratibhās.
+    pub fn pratibha_mut(&mut self) -> &mut Pratibha {
+        &mut self.pratibha
     }
 
     /// Authority held by this supervisor.
@@ -147,36 +147,36 @@ impl<C: Copy, A: Copy> VitalEngine<C, A> {
         kernel: &mut K,
         entity: EntityId,
         energy: u32,
-    ) -> Result<(C, CapabilityHandle), PranaError> {
-        if self.apana.admission_frozen() || self.apana.is_quarantined(entity) {
-            return Err(PranaError::Quarantined);
+    ) -> Result<(C, CapabilityHandle), PramanaError> {
+        if self.vairagya.admission_frozen() || self.vairagya.is_quarantined(entity) {
+            return Err(PramanaError::Quarantined);
         }
         if let Some(existing) = self.caller(entity) {
-            if kernel.caller_is_live(existing.0) && self.prana.is_admitted(entity) {
+            if kernel.caller_is_live(existing.0) && self.pramana.is_admitted(entity) {
                 return Ok(existing);
             }
             self.forget(entity);
         }
         if kernel.is_admitted(entity) {
-            return Err(PranaError::Duplicate);
+            return Err(PramanaError::Duplicate);
         }
         let Some((caller, cap)) = kernel.admit(self.authority, entity) else {
-            return Err(PranaError::Full);
+            return Err(PramanaError::Full);
         };
-        if let Err(error) = self.prana.admit(entity, energy) {
+        if let Err(error) = self.pramana.admit(entity, energy) {
             let _ = kernel.revoke_entity(self.authority, entity);
             return Err(error);
         }
         if !self.remember(entity, caller, cap) {
             let _ = self
-                .apana
-                .release_both(kernel, self.authority, &mut self.prana, entity);
-            return Err(PranaError::Full);
+                .vairagya
+                .release_both(kernel, self.authority, &mut self.pramana, entity);
+            return Err(PramanaError::Full);
         }
-        self.upaprana.dhananjaya.record_transition(
+        self.pratibha.dhrti.record_transition(
             TransitionTag::Admit,
             entity,
-            self.prana.now(),
+            self.pramana.now(),
             kernel
                 .holder_slots_in_use()
                 .saturating_add(kernel.capability_slots_in_use())
@@ -185,19 +185,19 @@ impl<C: Copy, A: Copy> VitalEngine<C, A> {
         Ok((caller, cap))
     }
 
-    /// Queues work for a later pulse, feeding Samāna saturation directly to Nāga.
-    pub fn submit_work(&mut self, work: Work) -> Result<(), crate::samana::SamanaError> {
+    /// Queues work for a later pulse, feeding Viveka saturation directly to Utsarga.
+    pub fn submit_work(&mut self, work: Work) -> Result<(), crate::viveka::VivekaError> {
         let band = work.band;
-        match self.samana.enqueue(work) {
+        match self.viveka.enqueue(work) {
             Ok(()) => {
-                if self.samana.backpressure(band) == aios_contracts::Backpressure::Clear {
-                    self.upaprana.naga.observe_clear(band);
+                if self.viveka.backpressure(band) == aios_contracts::Backpressure::Clear {
+                    self.pratibha.utsarga.observe_clear(band);
                 }
                 Ok(())
             }
             Err(err) => {
-                if err == SamanaError::Backpressure {
-                    let _ = self.upaprana.naga.observe_pressure(band, true);
+                if err == VivekaError::Backpressure {
+                    let _ = self.pratibha.utsarga.observe_pressure(band, true);
                 }
                 Err(err)
             }
@@ -205,17 +205,17 @@ impl<C: Copy, A: Copy> VitalEngine<C, A> {
     }
 
     /// Records a heartbeat at the trusted clock.
-    pub fn record_heartbeat<T: OjasClock>(
+    pub fn record_heartbeat<T: KalaClock>(
         &mut self,
         entity: EntityId,
         clock: &T,
-    ) -> Result<(), PranaError> {
-        self.prana.advance_clock(clock.now())?;
-        let res = self.prana.heartbeat(entity, clock.now());
-        if res == Err(PranaError::InvalidTick) {
+    ) -> Result<(), PramanaError> {
+        self.pramana.advance_clock(clock.now())?;
+        let res = self.pramana.heartbeat(entity, clock.now());
+        if res == Err(PramanaError::InvalidTick) {
             let _ = self
-                .upaprana
-                .krkara
+                .pratibha
+                .bodha
                 .record_irritant(entity, IrritantKind::BadTick);
         }
         res
@@ -223,23 +223,23 @@ impl<C: Copy, A: Copy> VitalEngine<C, A> {
 
     /// Restores Ojas budgets for the next epoch.
     pub fn refill_ojas(&mut self) {
-        self.prana.refill_epoch();
+        self.pramana.refill_epoch();
     }
 
     /// Begins a fresh recovery cycle after `Śānta` stillness while preserving the
-    /// *bīja* boot-slot ledger and folding `TransitionTag::ResetCycle` into Dhanañjaya.
+    /// *bīja* boot-slot ledger and folding `TransitionTag::ResetCycle` into Dhṛti.
     pub fn reset_recovery_cycle<K: VitalKernel<Caller = C, Authority = A>>(
         &mut self,
         kernel: &K,
         retry_budget: u8,
         restart_budget: u8,
     ) {
-        self.udana.reset_cycle(retry_budget, restart_budget);
-        self.upaprana.dhananjaya.resume_from_linger();
-        self.upaprana.dhananjaya.record_transition(
+        self.niscaya.reset_cycle(retry_budget, restart_budget);
+        self.pratibha.dhrti.resume_from_linger();
+        self.pratibha.dhrti.record_transition(
             TransitionTag::ResetCycle,
             EntityId(0),
-            self.prana.now(),
+            self.pramana.now(),
             kernel
                 .holder_slots_in_use()
                 .saturating_add(kernel.capability_slots_in_use())
@@ -247,26 +247,26 @@ impl<C: Copy, A: Copy> VitalEngine<C, A> {
         );
     }
 
-    /// Runs Udāna for `entity`/`fallback` on the unified vital clock.
+    /// Runs Niścaya for `entity`/`fallback` on the unified vital clock.
     pub fn request_recovery<K: VitalKernel<Caller = C, Authority = A>>(
         &mut self,
         kernel: &mut K,
-        entity: &mut VitalEntity,
-        fallback: &mut VitalEntity,
+        entity: &mut DiscernedEntity,
+        fallback: &mut DiscernedEntity,
     ) -> LadderOutcome {
         let entity_id = entity.id();
         let fallback_id = fallback.id();
-        if !entity.is_healthy() && self.udana.is_backoff_gated(entity_id, self.prana.now()) {
+        if !entity.is_healthy() && self.niscaya.is_backoff_gated(entity_id, self.pramana.now()) {
             return LadderOutcome::Escalate(RecoveryRung::Retry);
         }
-        let mut tick = self.prana.now();
+        let mut tick = self.pramana.now();
         let mut outcome = LadderOutcome::Escalate(RecoveryRung::Retry);
         for _ in 0..5 {
-            let report = self.udana.heal_report(crate::udana::HealRequest {
+            let report = self.niscaya.heal_report(crate::niscaya::HealRequest {
                 kernel,
                 authority: self.authority,
-                prana: &mut self.prana,
-                apana: &mut self.apana,
+                pramana: &mut self.pramana,
+                vairagya: &mut self.vairagya,
                 entity,
                 fallback,
                 clock: &mut tick,
@@ -274,16 +274,19 @@ impl<C: Copy, A: Copy> VitalEngine<C, A> {
             if matches!(
                 report.outcome,
                 LadderOutcome::Degraded | LadderOutcome::Santa
-            ) || self.apana.is_quarantined(entity_id)
+            ) || self.vairagya.is_quarantined(entity_id)
             {
                 self.forget(entity_id);
             }
             if let Some((caller, cap)) = report.restarted {
                 self.forget(entity_id);
                 if !self.remember(entity_id, caller, cap) {
-                    let _ =
-                        self.apana
-                            .release_both(kernel, self.authority, &mut self.prana, entity_id);
+                    let _ = self.vairagya.release_both(
+                        kernel,
+                        self.authority,
+                        &mut self.pramana,
+                        entity_id,
+                    );
                     outcome = LadderOutcome::Escalate(RecoveryRung::Restart);
                     break;
                 }
@@ -291,10 +294,10 @@ impl<C: Copy, A: Copy> VitalEngine<C, A> {
             if report.outcome == LadderOutcome::Degraded {
                 if let Some((caller, cap)) = report.fallback {
                     if !self.remember(fallback_id, caller, cap) {
-                        let _ = self.apana.release_both(
+                        let _ = self.vairagya.release_both(
                             kernel,
                             self.authority,
-                            &mut self.prana,
+                            &mut self.pramana,
                             fallback_id,
                         );
                         outcome = LadderOutcome::Escalate(RecoveryRung::QuarantineFallback);
@@ -306,10 +309,10 @@ impl<C: Copy, A: Copy> VitalEngine<C, A> {
                 }
             } else if let Some((caller, cap)) = report.fallback {
                 if !self.remember(fallback_id, caller, cap) {
-                    let _ = self.apana.release_both(
+                    let _ = self.vairagya.release_both(
                         kernel,
                         self.authority,
-                        &mut self.prana,
+                        &mut self.pramana,
                         fallback_id,
                     );
                     outcome = LadderOutcome::Escalate(RecoveryRung::QuarantineFallback);
@@ -321,29 +324,26 @@ impl<C: Copy, A: Copy> VitalEngine<C, A> {
                 break;
             }
         }
-        self.udana.record_backoff(entity_id, outcome, tick);
+        self.niscaya.record_backoff(entity_id, outcome, tick);
         let holders = kernel.holder_slots_in_use();
         let caps = kernel.capability_slots_in_use();
         let streams = kernel.stream_slots_in_use();
         let slot_sum = holders.saturating_add(caps).saturating_add(streams);
-        if self.udana.last_rung() == RecoveryRung::AbRollback {
-            self.upaprana.dhananjaya.record_transition(
+        if self.niscaya.last_rung() == RecoveryRung::AbRollback {
+            self.pratibha.dhrti.record_transition(
                 TransitionTag::RollbackVerdict,
                 entity_id,
                 tick,
                 slot_sum,
             );
         }
-        self.upaprana.dhananjaya.record_transition(
-            TransitionTag::Recovery,
-            entity_id,
-            tick,
-            slot_sum,
-        );
+        self.pratibha
+            .dhrti
+            .record_transition(TransitionTag::Recovery, entity_id, tick, slot_sum);
         if outcome == LadderOutcome::Santa {
             let _ = self
-                .upaprana
-                .dhananjaya
+                .pratibha
+                .dhrti
                 .begin_linger(tick, holders, caps, streams);
         }
         outcome
@@ -351,15 +351,15 @@ impl<C: Copy, A: Copy> VitalEngine<C, A> {
 
     /// Earliest trusted tick at which the next backoff-gated recovery retry may proceed (Kāla).
     pub const fn recovery_ready_at(&self) -> u64 {
-        self.udana.recovery_ready_at()
+        self.niscaya.recovery_ready_at()
     }
 
     /// True once `tick` has reached the retained recovery backoff deadline.
     pub const fn recovery_ready(&self, tick: u64) -> bool {
-        self.udana.recovery_ready(tick)
+        self.niscaya.recovery_ready(tick)
     }
 
-    /// Sends IPC through Prāṇamaya's `Ojas` + Upaprāṇa gates so runaway flow never floods
+    /// Sends IPC through Vijñānamaya's `Ojas` + Pratibhā gates so runaway flow never floods
     /// Ānandamaya. When calm, adds only a single zero-friction branch before `Ojas`.
     /// Energy is refunded atomically if L1 refuses the signal.
     #[inline]
@@ -370,51 +370,63 @@ impl<C: Copy, A: Copy> VitalEngine<C, A> {
         cost: NonZeroU32,
     ) -> Result<u64, FlowError> {
         let sender = message.from;
-        if self.apana.is_quarantined(sender) {
-            return Err(FlowError::Vital(PranaError::Quarantined));
+        if self.vairagya.is_quarantined(sender) {
+            return Err(FlowError::Vital(PramanaError::Quarantined));
         }
         let band = message.flow.cadence_band;
-        let calm = self.upaprana.is_calm();
+        let calm = self.pratibha.is_calm();
         if !calm {
-            // Nāga sheds saturated Background before touching L1 or charging Ojas.
-            if self.upaprana.naga.should_shed_background(band) {
+            // Utsarga sheds saturated Background before touching L1 or charging Ojas.
+            if self.pratibha.utsarga.should_shed_background(band) {
                 return Err(FlowError::Ring(RingError::Full));
             }
-            // Kūrma shutters only true fault/storm offenders (never tripped by Background spill).
-            if self.upaprana.kurma.is_shuttered(sender, self.prana.now()) {
-                return Err(FlowError::Vital(PranaError::Shuttered));
+            // Saṁvara shutters only true fault/storm offenders (never tripped by Background spill).
+            if self
+                .pratibha
+                .samvara
+                .is_shuttered(sender, self.pramana.now())
+            {
+                return Err(FlowError::Vital(PramanaError::Shuttered));
             }
         }
         let (caller, _) = self
             .caller(sender)
-            .ok_or(FlowError::Vital(PranaError::Unknown))?;
-        self.prana.charge(sender, cost).map_err(FlowError::Vital)?;
+            .ok_or(FlowError::Vital(PramanaError::Unknown))?;
+        self.pramana
+            .charge(sender, cost)
+            .map_err(FlowError::Vital)?;
         match kernel.ipc_send(caller, message) {
             Ok(trace) => {
                 if !calm {
-                    self.upaprana.naga.observe_clear(band);
-                    self.upaprana.krkara.clear(sender);
+                    self.pratibha.utsarga.observe_clear(band);
+                    self.pratibha.bodha.clear(sender);
                 }
                 Ok(trace)
             }
             Err(err) => {
-                self.prana.refund(sender, cost);
+                self.pramana.refund(sender, cost);
                 match err {
                     RingError::Full => {
-                        let _ = self.upaprana.naga.observe_pressure(band, true);
-                        // Keep Background pressure inside Nāga so Reflex stays open.
+                        let _ = self.pratibha.utsarga.observe_pressure(band, true);
+                        // Keep Background pressure inside Utsarga so Reflex stays open.
                         if !matches!(band, CadenceBand::Background) {
-                            let _ = self.upaprana.kurma.record_glitch(sender, self.prana.now());
+                            let _ = self
+                                .pratibha
+                                .samvara
+                                .record_glitch(sender, self.pramana.now());
                         }
                     }
                     RingError::Invalid => {
                         if matches!(
-                            self.upaprana
-                                .krkara
+                            self.pratibha
+                                .bodha
                                 .record_irritant(sender, IrritantKind::Rejected),
-                            KrkaraAlert::Eject { .. }
+                            BodhaAlert::Eject { .. }
                         ) {
-                            let _ = self.upaprana.kurma.record_glitch(sender, self.prana.now());
+                            let _ = self
+                                .pratibha
+                                .samvara
+                                .record_glitch(sender, self.pramana.now());
                         }
                     }
                     _ => {}
@@ -424,35 +436,35 @@ impl<C: Copy, A: Copy> VitalEngine<C, A> {
         }
     }
 
-    /// Receives one signal from L1 using Samāna's burst-fairness policy directly over
+    /// Receives one signal from L1 using Viveka's burst-fairness policy directly over
     /// `pending_mask` + `ipc_recv_band` (zero duplicate queues).
-    /// Draining a `Background` signal automatically relieves any Nāga pressure latch.
+    /// Draining a `Background` signal automatically relieves any Utsarga pressure latch.
     #[inline]
     pub fn spanda_recv<K: VitalKernel<Caller = C, Authority = A>>(
         &mut self,
         kernel: &mut K,
         entity: EntityId,
     ) -> Result<Signal, FlowError> {
-        if self.apana.is_quarantined(entity) {
-            return Err(FlowError::Vital(PranaError::Quarantined));
+        if self.vairagya.is_quarantined(entity) {
+            return Err(FlowError::Vital(PramanaError::Quarantined));
         }
-        if !self.prana.is_live(entity) {
-            return Err(FlowError::Vital(PranaError::Dead));
+        if !self.pramana.is_live(entity) {
+            return Err(FlowError::Vital(PramanaError::Dead));
         }
         let (caller, cap) = self
             .caller(entity)
-            .ok_or(FlowError::Vital(PranaError::Unknown))?;
+            .ok_or(FlowError::Vital(PramanaError::Unknown))?;
         let mask = kernel.pending_mask(entity);
         let band = self
-            .samana
+            .viveka
             .peek_band_from_mask(mask)
             .ok_or(FlowError::Ring(RingError::Empty))?;
         let signal = kernel
             .ipc_recv_band(caller, cap, band)
             .map_err(FlowError::Ring)?;
-        self.samana.note_band_dispatch(band);
-        if self.upaprana.naga.pressured_mask() != 0 {
-            self.upaprana.naga.observe_clear(band);
+        self.viveka.note_band_dispatch(band);
+        if self.pratibha.utsarga.pressured_mask() != 0 {
+            self.pratibha.utsarga.observe_clear(band);
         }
         Ok(signal)
     }
@@ -502,27 +514,30 @@ impl<C: Copy, A: Copy> VitalEngine<C, A> {
             .saturating_add(kernel.capability_slots_in_use())
             .saturating_add(kernel.stream_slots_in_use());
         match self
-            .apana
-            .quarantine(kernel, self.authority, &mut self.prana, entity)
+            .vairagya
+            .quarantine(kernel, self.authority, &mut self.pramana, entity)
         {
-            Ok(()) | Err(crate::apana::ApanaError::QuarantineFull) => {
+            Ok(()) | Err(crate::vairagya::VairagyaError::QuarantineFull) => {
                 self.clear_pending_containment(entity);
                 self.forget(entity);
-                self.upaprana.dhananjaya.record_transition(
+                self.pratibha.dhrti.record_transition(
                     TransitionTag::Quarantine,
                     entity,
-                    self.prana.now(),
+                    self.pramana.now(),
                     slot_sum,
                 );
                 true
             }
-            Err(crate::apana::ApanaError::RevokeFailed) => {
+            Err(crate::vairagya::VairagyaError::RevokeFailed) => {
                 self.remember_pending_containment(entity);
-                let _ = self.upaprana.kurma.record_glitch(entity, self.prana.now());
-                self.upaprana.dhananjaya.record_transition(
+                let _ = self
+                    .pratibha
+                    .samvara
+                    .record_glitch(entity, self.pramana.now());
+                self.pratibha.dhrti.record_transition(
                     TransitionTag::ContainmentFailed,
                     entity,
-                    self.prana.now(),
+                    self.pramana.now(),
                     slot_sum,
                 );
                 false
@@ -531,14 +546,14 @@ impl<C: Copy, A: Copy> VitalEngine<C, A> {
     }
 
     /// One living pulse: clock, liveness, scheduled dispatch with Ojas.
-    pub fn spanda_tick<K: VitalKernel<Caller = C, Authority = A>, T: OjasClock>(
+    pub fn spanda_tick<K: VitalKernel<Caller = C, Authority = A>, T: KalaClock>(
         &mut self,
         kernel: &mut K,
         clock: &T,
-    ) -> Result<SpandaReport, PranaError> {
+    ) -> Result<SpandaReport, PramanaError> {
         let tick = clock.now();
-        self.prana.advance_clock(tick)?;
-        let _ = self.upaprana.kurma.poll_reopen(tick);
+        self.pramana.advance_clock(tick)?;
+        let _ = self.pratibha.samvara.poll_reopen(tick);
         let mut containment_failed = false;
         let pending = self.pending_containment;
         for entity in pending.iter().flatten() {
@@ -546,57 +561,57 @@ impl<C: Copy, A: Copy> VitalEngine<C, A> {
                 containment_failed = true;
             }
         }
-        let expired = self.prana.probe();
+        let expired = self.pramana.probe();
         for entity in expired.iter().flatten() {
             if !self.contain_expired(kernel, *entity) {
                 containment_failed = true;
             }
         }
         if containment_failed {
-            return Err(PranaError::ContainmentFailed);
+            return Err(PramanaError::ContainmentFailed);
         }
         let dispatched = {
-            let apana = &self.apana;
-            let prana = &self.prana;
-            match self.samana.dispatch_where(|work| {
-                if apana.is_quarantined(work.entity)
-                    || !prana.is_admitted(work.entity)
-                    || !prana.is_live(work.entity)
-                    || work.cost.get() > prana.energy_budget(work.entity).unwrap_or(0)
+            let vairagya = &self.vairagya;
+            let pramana = &self.pramana;
+            match self.viveka.dispatch_where(|work| {
+                if vairagya.is_quarantined(work.entity)
+                    || !pramana.is_admitted(work.entity)
+                    || !pramana.is_live(work.entity)
+                    || work.cost.get() > pramana.energy_budget(work.entity).unwrap_or(0)
                 {
                     DispatchDecision::Drop
-                } else if prana.energy_remaining(work.entity).unwrap_or(0) < work.cost.get() {
+                } else if pramana.energy_remaining(work.entity).unwrap_or(0) < work.cost.get() {
                     DispatchDecision::Defer
                 } else {
                     DispatchDecision::Run
                 }
             }) {
                 Ok(work) => {
-                    self.prana.charge(work.entity, work.cost)?;
+                    self.pramana.charge(work.entity, work.cost)?;
                     Some(work)
                 }
-                Err(SamanaError::Deferred) => return Err(PranaError::Starved),
+                Err(VivekaError::Deferred) => return Err(PramanaError::Starved),
                 Err(_) => None,
             }
         };
         self.ticks_run = self.ticks_run.saturating_add(1);
-        let _ = self.apana.note_pulse(self.ticks_run);
+        let _ = self.vairagya.note_pulse(self.ticks_run);
         let mut deficits = 0u8;
-        let krkara = &mut self.upaprana.krkara;
-        self.prana.scan_live(|entity, rem, budget, last_hb| {
-            if krkara
+        let bodha = &mut self.pratibha.bodha;
+        self.pramana.scan_live(|entity, rem, budget, last_hb| {
+            if bodha
                 .check_deficit(entity, rem, budget, last_hb, tick, HEARTBEAT_TIMEOUT)
                 .is_some()
             {
                 deficits = deficits.saturating_add(1);
             }
         });
-        let devadatta = self.upaprana.devadatta.observe_pulse(dispatched.is_some());
+        let vishranti = self.pratibha.vishranti.observe_pulse(dispatched.is_some());
         Ok(SpandaReport {
             tick,
             dispatched: dispatched.map(|work| work.band),
             work: dispatched,
-            devadatta,
+            vishranti,
             deficits,
         })
     }
@@ -613,21 +628,21 @@ impl<C: Copy, A: Copy> VitalEngine<C, A> {
     }
 
     /// One self-healing Śiva–Śakti cycle: runs a bounded `spanda_tick`, renews `Ojas`
-    /// on Devadatta's *Ekādaśa* stretch (11 active pulses), and yields into Ānandamaya
+    /// on Viśrānti's *Ekādaśa* stretch (11 active pulses), and yields into Ānandamaya
     /// stillness (`enter_stillness`, e.g. `stillness::idle_once`) once quiet and clear.
-    pub fn self_heal_cycle<K: VitalKernel<Caller = C, Authority = A>, T: OjasClock>(
+    pub fn self_heal_cycle<K: VitalKernel<Caller = C, Authority = A>, T: KalaClock>(
         &mut self,
         kernel: &mut K,
         clock: &T,
         mut enter_stillness: impl FnMut(),
-    ) -> Result<SpandaReport, PranaError> {
+    ) -> Result<SpandaReport, PramanaError> {
         let report = self.spanda_tick(kernel, clock)?;
-        if report.devadatta == Some(DevadattaCue::RefreshEpoch) {
+        if report.vishranti == Some(ViśrāntiCue::RefreshEpoch) {
             self.refill_ojas();
         }
         if report.work.is_none()
             && !self.has_pending_signals(kernel)
-            && self.upaprana.devadatta.ready_for_stillness()
+            && self.pratibha.vishranti.ready_for_stillness()
         {
             enter_stillness();
         }
@@ -635,7 +650,7 @@ impl<C: Copy, A: Copy> VitalEngine<C, A> {
     }
 
     fn forget(&mut self, entity: EntityId) {
-        self.upaprana.forget_entity(entity);
+        self.pratibha.forget_entity(entity);
         if let Some(index) = self
             .registry
             .iter()
@@ -661,7 +676,7 @@ pub struct BoundCallers<C: Copy, A: Copy> {
 }
 
 /// Runs Cycle 2 on one living engine. Returns true when every invariant holds.
-pub fn run_vital_loop<Out: VitalConsole, K: VitalKernel, T: AdvanceClock>(
+pub fn run_buddhi_loop<Out: BuddhiConsole, K: VitalKernel, T: AdvanceClock>(
     console: &mut Out,
     kernel: &mut K,
     clock: &mut T,
@@ -674,139 +689,146 @@ pub fn run_vital_loop<Out: VitalConsole, K: VitalKernel, T: AdvanceClock>(
         sample,
         sample_cap,
     } = bound;
-    let mut engine = VitalEngine::new(authority);
+    let mut engine = BuddhiEngine::new(authority);
     engine.remember(EntityId::CORE, core, core_cap);
     engine.remember(EntityId::SAMPLE, sample, sample_cap);
-    if engine.prana.admit(EntityId::CORE, DEFAULT_ENERGY).is_err()
+    if engine
+        .pramana
+        .admit(EntityId::CORE, DEFAULT_ENERGY)
+        .is_err()
         || engine
-            .prana
+            .pramana
             .admit(EntityId::SAMPLE, DEFAULT_ENERGY)
             .is_err()
     {
-        return fail(console, "pranamaya failed: prana bind");
+        return fail(console, "vijnanamaya failed: pramana bind");
     }
 
     if !prove_admission(console, &mut engine, kernel) {
         return false;
     }
-    console.writeln("prana: admission bounded");
+    console.writeln("pramana: admission bounded");
 
-    if engine.prana.advance_clock(clock.now()).is_err()
+    if engine.pramana.advance_clock(clock.now()).is_err()
         || engine
-            .prana
+            .pramana
             .heartbeat(EntityId::SAMPLE, clock.now())
             .is_err()
     {
-        return fail(console, "pranamaya failed: heartbeat");
+        return fail(console, "vijnanamaya failed: heartbeat");
     }
     if engine.spanda_tick(kernel, clock).is_err() {
-        return fail(console, "pranamaya failed: first spanda");
+        return fail(console, "vijnanamaya failed: first spanda");
     }
-    console.writeln("prana: heartbeat live");
+    console.writeln("pramana: heartbeat live");
 
     if !prove_ojas(console, &mut engine) {
         return false;
     }
-    console.writeln("prana: energy budget enforced");
+    console.writeln("pramana: ojas budget enforced");
 
-    if !prove_samana(console, &mut engine, kernel, clock) {
+    if !prove_viveka(console, &mut engine, kernel, clock) {
         return false;
     }
-    console.writeln("samana: cadence balance ok");
+    console.writeln("viveka: cadence balance ok");
 
-    if !prove_vyana(console, &mut engine, kernel) {
+    if !prove_pratyaksha(console, &mut engine, kernel) {
         return false;
     }
-    console.writeln("vyana: isolated circulation ok");
+    console.writeln("pratyaksha: isolated perception ok");
 
-    if !prove_apana(console, &mut engine, kernel) {
+    if !prove_vairagya(console, &mut engine, kernel) {
         return false;
     }
-    console.writeln("apana: quarantine clean");
+    console.writeln("vairagya: detachment clean");
 
-    if !prove_udana(console, &mut engine, kernel, clock) {
+    if !prove_niscaya(console, &mut engine, kernel, clock) {
         return false;
     }
 
-    console.writeln("pranamaya: health verified");
-    console.writeln("AIOS status: pranamaya vital sheath healthy");
+    console.writeln("vijnanamaya: intuition verified");
+    console.writeln("AIOS status: vijnanamaya intuition sheath healthy");
     true
 }
 
 /// Clock that the vital loop may advance.
-pub trait AdvanceClock: OjasClock {
+pub trait AdvanceClock: KalaClock {
     /// Advances one tick.
     fn advance(&mut self);
 }
 
-impl AdvanceClock for crate::clock::StepClock {
+impl AdvanceClock for crate::kala::StepClock {
     fn advance(&mut self) {
-        crate::clock::StepClock::advance(self);
+        crate::kala::StepClock::advance(self);
     }
 }
 
-fn fail<C: VitalConsole>(console: &mut C, reason: &str) -> bool {
+fn fail<C: BuddhiConsole>(console: &mut C, reason: &str) -> bool {
     console.writeln(reason);
     false
 }
 
 fn prove_admission<
-    Out: VitalConsole,
+    Out: BuddhiConsole,
     C: Copy,
     A: Copy,
     K: VitalKernel<Caller = C, Authority = A>,
 >(
     console: &mut Out,
-    engine: &mut VitalEngine<C, A>,
+    engine: &mut BuddhiEngine<C, A>,
     kernel: &mut K,
 ) -> bool {
     let mut next = 100u64;
-    while engine.prana.admitted_count() < MAX_ADMITTED {
-        if engine.prana.admit(EntityId(next), DEFAULT_ENERGY).is_err() {
-            return fail(console, "pranamaya failed: prana fill");
+    while engine.pramana.admitted_count() < MAX_ADMITTED {
+        if engine
+            .pramana
+            .admit(EntityId(next), DEFAULT_ENERGY)
+            .is_err()
+        {
+            return fail(console, "vijnanamaya failed: pramana fill");
         }
         next += 1;
     }
-    if engine.prana.admit(EntityId(999), DEFAULT_ENERGY) != Err(PranaError::Full) {
-        return fail(console, "pranamaya failed: admission unbounded");
+    if engine.pramana.admit(EntityId(999), DEFAULT_ENERGY) != Err(PramanaError::Full) {
+        return fail(console, "vijnanamaya failed: admission unbounded");
     }
     for id in 100..next {
-        engine.prana.release(EntityId(id));
+        engine.pramana.release(EntityId(id));
     }
     let _ = kernel;
     true
 }
 
-fn prove_ojas<Out: VitalConsole, C: Copy, A: Copy>(
+fn prove_ojas<Out: BuddhiConsole, C: Copy, A: Copy>(
     console: &mut Out,
-    engine: &mut VitalEngine<C, A>,
+    engine: &mut BuddhiEngine<C, A>,
 ) -> bool {
-    if engine.prana.admit(EntityId(50), 2).is_err() {
-        return fail(console, "pranamaya failed: ojas admit");
+    if engine.pramana.admit(EntityId(50), 2).is_err() {
+        return fail(console, "vijnanamaya failed: ojas admit");
     }
     let cost = NonZeroU32::MIN;
-    if engine.prana.charge(EntityId(50), cost).is_err()
-        || engine.prana.charge(EntityId(50), cost).is_err()
+    if engine.pramana.charge(EntityId(50), cost).is_err()
+        || engine.pramana.charge(EntityId(50), cost).is_err()
     {
-        return fail(console, "pranamaya failed: ojas charge");
+        return fail(console, "vijnanamaya failed: ojas charge");
     }
-    if engine.prana.charge(EntityId(50), cost) != Err(PranaError::Starved) {
-        return fail(console, "pranamaya failed: monopoly allowed");
+    if engine.pramana.charge(EntityId(50), cost) != Err(PramanaError::Starved) {
+        return fail(console, "vijnanamaya failed: monopoly allowed");
     }
-    engine.prana.release(EntityId(50));
-    engine.prana.refill_epoch();
+    engine.pramana.release(EntityId(50));
+    engine.pramana.refill_epoch();
     true
 }
 
-fn prove_samana<
-    Out: VitalConsole,
+fn prove_viveka<
+    Out: BuddhiConsole,
     C: Copy,
     A: Copy,
     K: VitalKernel<Caller = C, Authority = A>,
     T: AdvanceClock,
 >(
     console: &mut Out,
-    engine: &mut VitalEngine<C, A>,
+    engine: &mut BuddhiEngine<C, A>,
     kernel: &mut K,
     clock: &mut T,
 ) -> bool {
@@ -820,7 +842,7 @@ fn prove_samana<
             })
             .is_err()
         {
-            return fail(console, "pranamaya failed: reflex enqueue");
+            return fail(console, "vijnanamaya failed: reflex enqueue");
         }
         let _ = i;
     }
@@ -839,7 +861,7 @@ fn prove_samana<
             })
             .is_err()
     {
-        return fail(console, "pranamaya failed: lower enqueue");
+        return fail(console, "vijnanamaya failed: lower enqueue");
     }
     let mut saw_background = false;
     let mut saw_intelligence = false;
@@ -848,7 +870,7 @@ fn prove_samana<
         if engine.record_heartbeat(EntityId::SAMPLE, clock).is_err()
             || engine.record_heartbeat(EntityId::CORE, clock).is_err()
         {
-            return fail(console, "pranamaya failed: samana heartbeat");
+            return fail(console, "vijnanamaya failed: viveka heartbeat");
         }
         match engine.spanda_tick(kernel, clock) {
             Ok(report) => match report.work.map(|work| work.band) {
@@ -856,216 +878,240 @@ fn prove_samana<
                 Some(CadenceBand::Intelligence) => saw_intelligence = true,
                 Some(CadenceBand::Reflex) | Some(CadenceBand::Vital) | None => {}
             },
-            Err(_) => return fail(console, "pranamaya failed: samana tick"),
+            Err(_) => return fail(console, "vijnanamaya failed: viveka tick"),
         }
         engine.refill_ojas();
     }
     if !saw_background || !saw_intelligence {
-        return fail(console, "pranamaya failed: lower band starved");
+        return fail(console, "vijnanamaya failed: lower band starved");
     }
     true
 }
 
-fn prove_vyana<Out: VitalConsole, C: Copy, A: Copy, K: VitalKernel<Caller = C, Authority = A>>(
+fn prove_pratyaksha<
+    Out: BuddhiConsole,
+    C: Copy,
+    A: Copy,
+    K: VitalKernel<Caller = C, Authority = A>,
+>(
     console: &mut Out,
-    engine: &mut VitalEngine<C, A>,
+    engine: &mut BuddhiEngine<C, A>,
     kernel: &mut K,
 ) -> bool {
     if engine.serial.serial_write(b"serial-ok").is_err()
         || engine.virtio.virtio_submit(b"virtio-ok").is_err()
     {
-        return fail(console, "pranamaya failed: driver io");
+        return fail(console, "vijnanamaya failed: driver io");
     }
     if engine.admit(kernel, ids::VIRTIO, DEFAULT_ENERGY).is_err()
         || engine
             .admit(kernel, EntityId::AUDIT, DEFAULT_ENERGY)
             .is_err()
     {
-        return fail(console, "pranamaya failed: vyana admit");
+        return fail(console, "vijnanamaya failed: pratyaksha admit");
     }
     let Some((producer, _)) = engine.caller(ids::VIRTIO) else {
-        return fail(console, "pranamaya failed: virtio caller");
+        return fail(console, "vijnanamaya failed: virtio caller");
     };
     let Some((consumer, _)) = engine.caller(EntityId::CORE) else {
-        return fail(console, "pranamaya failed: core caller");
+        return fail(console, "vijnanamaya failed: core caller");
     };
     let Some((unrelated, _)) = engine.caller(EntityId::AUDIT) else {
-        return fail(console, "pranamaya failed: audit caller");
+        return fail(console, "vijnanamaya failed: audit caller");
     };
     let before = SlotSnapshot::capture(kernel);
-    if circulate(kernel, producer, consumer, unrelated, b"vyana-circulate").is_err() {
-        return fail(console, "pranamaya failed: circulation");
+    if circulate(
+        kernel,
+        producer,
+        consumer,
+        unrelated,
+        b"pratyaksha-circulate",
+    )
+    .is_err()
+    {
+        return fail(console, "vijnanamaya failed: circulation");
     }
     if SlotSnapshot::capture(kernel).streams != before.streams {
-        return fail(console, "pranamaya failed: circulation leak");
+        return fail(console, "vijnanamaya failed: circulation leak");
     }
     // Ordinary circulation must reuse the live CORE caller.
     if engine
         .admit(kernel, EntityId::CORE, DEFAULT_ENERGY)
         .is_err()
     {
-        return fail(console, "pranamaya failed: destructive readmit");
+        return fail(console, "vijnanamaya failed: destructive readmit");
     }
     engine.virtio.quarantine();
     if engine.virtio.virtio_submit(b"late").is_ok() {
-        return fail(console, "pranamaya failed: quarantined driver served");
+        return fail(console, "vijnanamaya failed: quarantined driver served");
     }
     true
 }
 
-fn prove_apana<Out: VitalConsole, C: Copy, A: Copy, K: VitalKernel<Caller = C, Authority = A>>(
+fn prove_vairagya<
+    Out: BuddhiConsole,
+    C: Copy,
+    A: Copy,
+    K: VitalKernel<Caller = C, Authority = A>,
+>(
     console: &mut Out,
-    engine: &mut VitalEngine<C, A>,
+    engine: &mut BuddhiEngine<C, A>,
     kernel: &mut K,
 ) -> bool {
     if engine.admit(kernel, ids::BLOCK, DEFAULT_ENERGY).is_err() {
-        return fail(console, "pranamaya failed: block admit");
+        return fail(console, "vijnanamaya failed: block admit");
     }
     let before = SlotSnapshot::capture(kernel);
     if engine
-        .apana
-        .quarantine(kernel, engine.authority, &mut engine.prana, ids::BLOCK)
+        .vairagya
+        .quarantine(kernel, engine.authority, &mut engine.pramana, ids::BLOCK)
         .is_err()
     {
-        return fail(console, "pranamaya failed: quarantine");
+        return fail(console, "vijnanamaya failed: quarantine");
     }
     engine.forget(ids::BLOCK);
     if engine.caller(ids::BLOCK).is_some() {
-        return fail(console, "pranamaya failed: stale caller");
+        return fail(console, "vijnanamaya failed: stale caller");
     }
     if kernel.is_admitted(ids::BLOCK) || kernel.pending_len(ids::BLOCK) != 0 {
-        return fail(console, "pranamaya failed: quarantine leak");
+        return fail(console, "vijnanamaya failed: quarantine leak");
     }
     if kernel.holder_slots_in_use() + 1 != before.holders {
-        return fail(console, "pranamaya failed: holder leak");
+        return fail(console, "vijnanamaya failed: holder leak");
     }
     if !matches!(
         engine.admit(kernel, ids::BLOCK, DEFAULT_ENERGY),
-        Err(PranaError::Quarantined)
+        Err(PramanaError::Quarantined)
     ) {
-        return fail(console, "pranamaya failed: quarantined readmit");
+        return fail(console, "vijnanamaya failed: quarantined readmit");
     }
     true
 }
 
-fn prove_udana<
-    Out: VitalConsole,
+fn prove_niscaya<
+    Out: BuddhiConsole,
     C: Copy,
     A: Copy,
     K: VitalKernel<Caller = C, Authority = A>,
     T: AdvanceClock,
 >(
     console: &mut Out,
-    engine: &mut VitalEngine<C, A>,
+    engine: &mut BuddhiEngine<C, A>,
     kernel: &mut K,
     clock: &mut T,
 ) -> bool {
-    console.writeln("udana: fault injected");
+    console.writeln("niscaya: fault injected");
     let _ = clock;
 
     engine.sample.inject(FaultKind::Transient);
-    engine.udana = Udana::new(2, 1);
+    engine.niscaya = Niscaya::new(2, 1);
     let mut sample = engine.sample;
     let mut fallback = engine.fallback;
     if engine.request_recovery(kernel, &mut sample, &mut fallback)
         != LadderOutcome::Recovered(RecoveryRung::Retry)
     {
-        return fail(console, "pranamaya failed: rung 1");
+        return fail(console, "vijnanamaya failed: rung 1");
     }
     engine.sample = sample;
     engine.fallback = fallback;
-    console.writeln("udana: rung 1 retry");
+    console.writeln("niscaya: rung 1 retry");
 
     engine.sample.inject(FaultKind::Persistent);
-    engine.udana = Udana::new(1, 1);
+    engine.niscaya = Niscaya::new(1, 1);
     let mut sample = engine.sample;
     let mut fallback = engine.fallback;
     if engine.request_recovery(kernel, &mut sample, &mut fallback)
         != LadderOutcome::Recovered(RecoveryRung::Restart)
     {
-        return fail(console, "pranamaya failed: rung 2");
+        return fail(console, "vijnanamaya failed: rung 2");
     }
     engine.sample = sample;
     engine.fallback = fallback;
     if engine.caller(EntityId::SAMPLE).is_none() {
-        return fail(console, "pranamaya failed: restart caller");
+        return fail(console, "vijnanamaya failed: restart caller");
     }
-    console.writeln("udana: rung 2 restart");
+    console.writeln("niscaya: rung 2 restart");
 
     engine.sample.inject(FaultKind::Fatal);
-    engine.udana = Udana::new(1, 1);
-    engine.fallback = VitalEntity::new(ids::FALLBACK);
+    engine.niscaya = Niscaya::new(1, 1);
+    engine.fallback = DiscernedEntity::new(ids::FALLBACK);
     let mut sample = engine.sample;
     let mut fallback = engine.fallback;
     if engine.request_recovery(kernel, &mut sample, &mut fallback) != LadderOutcome::Degraded {
-        return fail(console, "pranamaya failed: rung 3");
+        return fail(console, "vijnanamaya failed: rung 3");
     }
     engine.sample = sample;
     engine.fallback = fallback;
     engine.forget(EntityId::SAMPLE);
-    console.writeln("udana: rung 3 quarantine fallback");
+    console.writeln("niscaya: rung 3 quarantine fallback");
 
-    let mut serial = VitalEntity::new(ids::SERIAL);
-    let mut fallback = VitalEntity::new(ids::FALLBACK);
+    let mut serial = DiscernedEntity::new(ids::SERIAL);
+    let mut fallback = DiscernedEntity::new(ids::FALLBACK);
     fallback.inject(FaultKind::Fatal);
     if engine.admit(kernel, ids::SERIAL, DEFAULT_ENERGY).is_err() {
-        return fail(console, "pranamaya failed: rung4 admit");
+        return fail(console, "vijnanamaya failed: rung4 admit");
     }
     serial.inject(FaultKind::Systemic);
-    let mut udana = Udana::new(1, 1);
-    udana.slots_mut().record(BootSlot::A, SlotHealth::Unhealthy);
-    udana.slots_mut().record(BootSlot::B, SlotHealth::Healthy);
-    let mut tick = engine.prana.now();
-    if udana.heal(crate::udana::HealRequest {
+    let mut niscaya = Niscaya::new(1, 1);
+    niscaya
+        .slots_mut()
+        .record(BootSlot::A, SlotHealth::Unhealthy);
+    niscaya.slots_mut().record(BootSlot::B, SlotHealth::Healthy);
+    let mut tick = engine.pramana.now();
+    if niscaya.heal(crate::niscaya::HealRequest {
         kernel,
         authority: engine.authority,
-        prana: &mut engine.prana,
-        apana: &mut engine.apana,
+        pramana: &mut engine.pramana,
+        vairagya: &mut engine.vairagya,
         entity: &mut serial,
         fallback: &mut fallback,
         clock: &mut tick,
     }) != LadderOutcome::Rollback(BootSlot::B)
     {
-        return fail(console, "pranamaya failed: rung 4");
+        return fail(console, "vijnanamaya failed: rung 4");
     }
     let _ = tick;
     engine.forget(ids::SERIAL);
-    console.writeln("udana: rung 4 ab rollback verdict");
+    console.writeln("niscaya: rung 4 ab rollback verdict");
 
-    let mut clock_entity = VitalEntity::new(ids::CLOCK);
-    let mut entropy = VitalEntity::new(ids::ENTROPY);
+    let mut clock_entity = DiscernedEntity::new(ids::CLOCK);
+    let mut entropy = DiscernedEntity::new(ids::ENTROPY);
     entropy.inject(FaultKind::Fatal);
     if engine.admit(kernel, ids::CLOCK, DEFAULT_ENERGY).is_err() {
-        return fail(console, "pranamaya failed: rung5 admit");
+        return fail(console, "vijnanamaya failed: rung5 admit");
     }
     clock_entity.inject(FaultKind::Systemic);
-    let mut udana = Udana::new(1, 1);
-    udana.slots_mut().record(BootSlot::A, SlotHealth::Unhealthy);
-    udana.slots_mut().record(BootSlot::B, SlotHealth::Unhealthy);
-    let mut tick = engine.prana.now();
-    if udana.heal(crate::udana::HealRequest {
+    let mut niscaya = Niscaya::new(1, 1);
+    niscaya
+        .slots_mut()
+        .record(BootSlot::A, SlotHealth::Unhealthy);
+    niscaya
+        .slots_mut()
+        .record(BootSlot::B, SlotHealth::Unhealthy);
+    let mut tick = engine.pramana.now();
+    if niscaya.heal(crate::niscaya::HealRequest {
         kernel,
         authority: engine.authority,
-        prana: &mut engine.prana,
-        apana: &mut engine.apana,
+        pramana: &mut engine.pramana,
+        vairagya: &mut engine.vairagya,
         entity: &mut clock_entity,
         fallback: &mut entropy,
         clock: &mut tick,
     }) != LadderOutcome::Santa
-        || !udana.in_santa()
+        || !niscaya.in_santa()
     {
-        return fail(console, "pranamaya failed: rung 5");
+        return fail(console, "vijnanamaya failed: rung 5");
     }
     let _ = tick;
     engine.forget(ids::CLOCK);
-    console.writeln("udana: rung 5 santa");
+    console.writeln("niscaya: rung 5 santa");
     true
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{run_vital_loop, BoundCallers, VitalConsole, VitalEngine};
-    use crate::clock::StepClock;
+    use super::{run_buddhi_loop, BoundCallers, BuddhiConsole, BuddhiEngine};
+    use crate::kala::StepClock;
     use aios_contracts::EntityId;
     use aios_kernel::Kernel;
 
@@ -1073,7 +1119,7 @@ mod tests {
         text: std::string::String,
     }
 
-    impl VitalConsole for Log {
+    impl BuddhiConsole for Log {
         fn writeln(&mut self, text: &str) {
             self.text.push_str(text);
             self.text.push('\n');
@@ -1088,16 +1134,16 @@ mod tests {
         let (sample, sample_cap) = raw.admit(authority, EntityId::SAMPLE).unwrap();
         let mut kernel = raw;
         let mut engine =
-            VitalEngine::<aios_kernel::CallerContext, aios_kernel::VitalityAuthority>::new(
+            BuddhiEngine::<aios_kernel::CallerContext, aios_kernel::VitalityAuthority>::new(
                 authority,
             );
         engine.remember(EntityId::CORE, core, core_cap);
-        engine.prana.admit(EntityId::CORE, 8).unwrap();
+        engine.pramana.admit(EntityId::CORE, 8).unwrap();
         let reused = engine.admit(&mut kernel, EntityId::CORE, 8).unwrap();
         assert_eq!(reused.0, core);
         let mut clock = StepClock::new(1);
-        engine.prana.advance_clock(1).unwrap();
-        engine.prana.heartbeat(EntityId::CORE, 1).unwrap();
+        engine.pramana.advance_clock(1).unwrap();
+        engine.pramana.heartbeat(EntityId::CORE, 1).unwrap();
         let report = engine.spanda_tick(&mut kernel, &clock).unwrap();
         assert_eq!(report.tick, 1);
         clock.advance();
@@ -1112,30 +1158,30 @@ mod tests {
         let (core, core_cap) = kernel.admit(authority, EntityId::CORE).unwrap();
         let (sample, sample_cap) = kernel.admit(authority, EntityId::SAMPLE).unwrap();
         let mut engine =
-            VitalEngine::<aios_kernel::CallerContext, aios_kernel::VitalityAuthority>::new(
+            BuddhiEngine::<aios_kernel::CallerContext, aios_kernel::VitalityAuthority>::new(
                 authority,
             );
         engine.remember(EntityId::CORE, core, core_cap);
         engine.remember(EntityId::SAMPLE, sample, sample_cap);
-        engine.prana.admit(EntityId::CORE, 8).unwrap();
-        engine.prana.admit(EntityId::SAMPLE, 8).unwrap();
+        engine.pramana.admit(EntityId::CORE, 8).unwrap();
+        engine.pramana.admit(EntityId::SAMPLE, 8).unwrap();
         let cost = core::num::NonZeroU32::new(1).unwrap();
         engine
-            .submit_work(crate::samana::Work {
+            .submit_work(crate::viveka::Work {
                 entity: EntityId(99),
                 band: aios_contracts::CadenceBand::Vital,
                 cost,
             })
             .unwrap();
         engine
-            .submit_work(crate::samana::Work {
+            .submit_work(crate::viveka::Work {
                 entity: EntityId::SAMPLE,
                 band: aios_contracts::CadenceBand::Vital,
                 cost,
             })
             .unwrap();
         engine
-            .submit_work(crate::samana::Work {
+            .submit_work(crate::viveka::Work {
                 entity: EntityId::CORE,
                 band: aios_contracts::CadenceBand::Intelligence,
                 cost,
@@ -1155,13 +1201,13 @@ mod tests {
         let mut kernel = Kernel::new();
         let authority = kernel.mint_vitality().unwrap();
         let mut engine =
-            VitalEngine::<aios_kernel::CallerContext, aios_kernel::VitalityAuthority>::new(
+            BuddhiEngine::<aios_kernel::CallerContext, aios_kernel::VitalityAuthority>::new(
                 authority,
             );
         let mut clock = StepClock::new(1);
         engine.admit(&mut kernel, EntityId::SAMPLE, 8).unwrap();
         engine
-            .submit_work(crate::samana::Work {
+            .submit_work(crate::viveka::Work {
                 entity: EntityId::SAMPLE,
                 band: aios_contracts::CadenceBand::Vital,
                 cost: core::num::NonZeroU32::new(1).unwrap(),
@@ -1171,8 +1217,8 @@ mod tests {
         let first = engine.spanda_tick(&mut kernel, &clock).unwrap();
         assert_eq!(first.work.unwrap().entity, EntityId::SAMPLE);
 
-        engine.sample.inject(crate::udana::FaultKind::Transient);
-        engine.udana = crate::udana::Udana::new(2, 1);
+        engine.sample.inject(crate::niscaya::FaultKind::Transient);
+        engine.niscaya = crate::niscaya::Niscaya::new(2, 1);
         let mut sample = engine.sample;
         let mut fallback = engine.fallback;
         assert_eq!(
@@ -1186,7 +1232,7 @@ mod tests {
         engine.record_heartbeat(EntityId::SAMPLE, &clock).unwrap();
         let second = engine.spanda_tick(&mut kernel, &clock);
         assert!(
-            !matches!(second, Err(crate::prana::PranaError::ClockRegression)),
+            !matches!(second, Err(crate::pramana::PramanaError::ClockRegression)),
             "{second:?}"
         );
         assert!(second.is_ok(), "{second:?}");
@@ -1197,13 +1243,13 @@ mod tests {
         let mut kernel = Kernel::new();
         let authority = kernel.mint_vitality().unwrap();
         let mut engine =
-            VitalEngine::<aios_kernel::CallerContext, aios_kernel::VitalityAuthority>::new(
+            BuddhiEngine::<aios_kernel::CallerContext, aios_kernel::VitalityAuthority>::new(
                 authority,
             );
         let mut clock = StepClock::new(1);
         let (original, _) = engine.admit(&mut kernel, EntityId::SAMPLE, 8).unwrap();
         engine
-            .submit_work(crate::samana::Work {
+            .submit_work(crate::viveka::Work {
                 entity: EntityId::SAMPLE,
                 band: aios_contracts::CadenceBand::Vital,
                 cost: core::num::NonZeroU32::new(1).unwrap(),
@@ -1220,8 +1266,8 @@ mod tests {
             EntityId::SAMPLE
         );
 
-        engine.sample.inject(crate::udana::FaultKind::Persistent);
-        engine.udana = crate::udana::Udana::new(0, 1);
+        engine.sample.inject(crate::niscaya::FaultKind::Persistent);
+        engine.niscaya = crate::niscaya::Niscaya::new(0, 1);
         let mut sample = engine.sample;
         let mut fallback = engine.fallback;
         assert_eq!(
@@ -1237,7 +1283,7 @@ mod tests {
         clock.advance();
         engine.record_heartbeat(EntityId::SAMPLE, &clock).unwrap();
         engine
-            .submit_work(crate::samana::Work {
+            .submit_work(crate::viveka::Work {
                 entity: EntityId::SAMPLE,
                 band: aios_contracts::CadenceBand::Vital,
                 cost: core::num::NonZeroU32::new(1).unwrap(),
@@ -1252,7 +1298,7 @@ mod tests {
         let mut kernel = Kernel::new();
         let authority = kernel.mint_vitality().unwrap();
         let mut engine =
-            VitalEngine::<aios_kernel::CallerContext, aios_kernel::VitalityAuthority>::new(
+            BuddhiEngine::<aios_kernel::CallerContext, aios_kernel::VitalityAuthority>::new(
                 authority,
             );
         let mut clock = StepClock::new(1);
@@ -1260,16 +1306,16 @@ mod tests {
         engine.admit(&mut kernel, EntityId::SAMPLE, 8).unwrap();
         for id in 0..12u64 {
             engine
-                .apana
+                .vairagya
                 .quarantine(
                     &mut kernel,
                     engine.authority,
-                    &mut engine.prana,
+                    &mut engine.pramana,
                     EntityId(400 + id),
                 )
                 .unwrap();
         }
-        assert!(engine.apana.is_full());
+        assert!(engine.vairagya.is_full());
         engine.record_heartbeat(EntityId::CORE, &clock).unwrap();
         for _ in 0..6 {
             clock.advance();
@@ -1277,10 +1323,10 @@ mod tests {
         }
         let expired = engine.spanda_tick(&mut kernel, &clock);
         assert!(expired.is_ok(), "{expired:?}");
-        assert!(engine.apana.is_admission_frozen());
+        assert!(engine.vairagya.is_admission_frozen());
         assert!(!kernel.is_admitted(EntityId::SAMPLE));
         engine
-            .submit_work(crate::samana::Work {
+            .submit_work(crate::viveka::Work {
                 entity: EntityId::CORE,
                 band: aios_contracts::CadenceBand::Vital,
                 cost: core::num::NonZeroU32::new(1).unwrap(),
@@ -1293,7 +1339,7 @@ mod tests {
     }
 
     #[test]
-    fn vital_loop_proves_panca_pranas() {
+    fn buddhi_loop_proves_vijnanamaya() {
         let mut raw = Kernel::new();
         let authority = raw.mint_vitality().unwrap();
         let (core, core_cap) = raw.admit(authority, EntityId::CORE).unwrap();
@@ -1304,7 +1350,7 @@ mod tests {
             text: std::string::String::new(),
         };
         assert!(
-            run_vital_loop(
+            run_buddhi_loop(
                 &mut log,
                 &mut kernel,
                 &mut clock,
@@ -1319,15 +1365,15 @@ mod tests {
             "{}",
             log.text
         );
-        assert!(log.text.contains("udana: rung 5 santa"));
-        assert!(log.text.contains("pranamaya: health verified"));
+        assert!(log.text.contains("niscaya: rung 5 santa"));
+        assert!(log.text.contains("vijnanamaya: intuition verified"));
     }
 
     #[test]
     fn spanda_send_shields_l1_and_refunds_on_full() {
         let mut kernel = Kernel::new();
         let authority = kernel.mint_vitality().unwrap();
-        let mut engine = VitalEngine::new(authority);
+        let mut engine = BuddhiEngine::new(authority);
         let (_, cap_a) = engine.admit(&mut kernel, EntityId::CORE, 2).unwrap();
         let _ = engine.admit(&mut kernel, EntityId::SAMPLE, 2).unwrap();
         let cost = core::num::NonZeroU32::new(1).unwrap();
@@ -1349,7 +1395,9 @@ mod tests {
         // Ojas depleted: Śakti stops the 3rd send before touching Ānandamaya.
         assert_eq!(
             engine.spanda_send(&mut kernel, msg(3), cost),
-            Err(super::FlowError::Vital(crate::prana::PranaError::Starved))
+            Err(super::FlowError::Vital(
+                crate::pramana::PramanaError::Starved
+            ))
         );
         assert_eq!(kernel.pending_len(EntityId::SAMPLE), 2);
         // Send to an unadmitted destination refunds Ojas cleanly.
@@ -1360,14 +1408,14 @@ mod tests {
             engine.spanda_send(&mut kernel, bad, cost),
             Err(super::FlowError::Ring(aios_contracts::RingError::Invalid))
         );
-        assert_eq!(engine.prana.energy_remaining(EntityId::CORE), Some(2));
+        assert_eq!(engine.pramana.energy_remaining(EntityId::CORE), Some(2));
     }
 
     #[test]
-    fn spanda_recv_drives_samana_fairness_directly_over_l1() {
+    fn spanda_recv_drives_viveka_fairness_directly_over_l1() {
         let mut kernel = Kernel::new();
         let authority = kernel.mint_vitality().unwrap();
-        let mut engine = VitalEngine::new(authority);
+        let mut engine = BuddhiEngine::new(authority);
         let (_, cap_a) = engine.admit(&mut kernel, EntityId::CORE, 64).unwrap();
         let _ = engine.admit(&mut kernel, EntityId::SAMPLE, 64).unwrap();
         let cost = core::num::NonZeroU32::new(1).unwrap();
@@ -1418,18 +1466,18 @@ mod tests {
                 break;
             }
         }
-        assert_eq!(saw_bg, Some(crate::samana::REFLEX_BURST as u64));
+        assert_eq!(saw_bg, Some(crate::viveka::REFLEX_BURST as u64));
     }
 
     #[test]
     fn request_recovery_retains_kala_backoff_deadline() {
         let mut kernel = Kernel::new();
         let authority = kernel.mint_vitality().unwrap();
-        let mut engine = VitalEngine::new(authority);
+        let mut engine = BuddhiEngine::new(authority);
         engine.admit(&mut kernel, EntityId::SAMPLE, 8).unwrap();
-        let mut sample = crate::udana::VitalEntity::new(EntityId::SAMPLE);
-        let mut fallback = crate::udana::VitalEntity::new(crate::ids::FALLBACK);
-        sample.inject(crate::udana::FaultKind::Transient);
+        let mut sample = crate::niscaya::DiscernedEntity::new(EntityId::SAMPLE);
+        let mut fallback = crate::niscaya::DiscernedEntity::new(crate::ids::FALLBACK);
+        sample.inject(crate::niscaya::FaultKind::Transient);
         let outcome = engine.request_recovery(&mut kernel, &mut sample, &mut fallback);
         assert_eq!(
             outcome,
@@ -1441,44 +1489,44 @@ mod tests {
     }
 
     #[test]
-    fn ekadasa_cycle_unfreezes_apana_on_eleventh_pulse() {
+    fn ekadasa_cycle_unfreezes_vairagya_on_eleventh_pulse() {
         let mut kernel = Kernel::new();
         let authority = kernel.mint_vitality().unwrap();
-        let mut engine = VitalEngine::new(authority);
+        let mut engine = BuddhiEngine::new(authority);
         for id in 0..12u64 {
             engine
-                .apana
+                .vairagya
                 .quarantine(
                     &mut kernel,
                     authority,
-                    &mut engine.prana,
+                    &mut engine.pramana,
                     EntityId(600 + id),
                 )
                 .unwrap();
         }
         assert!(engine
-            .apana
-            .quarantine(&mut kernel, authority, &mut engine.prana, EntityId(999))
+            .vairagya
+            .quarantine(&mut kernel, authority, &mut engine.pramana, EntityId(999))
             .is_err());
-        assert!(engine.apana.is_admission_frozen());
-        assert!(engine.apana.lift(EntityId(600)));
+        assert!(engine.vairagya.is_admission_frozen());
+        assert!(engine.vairagya.lift(EntityId(600)));
         let mut clock = StepClock::new(1);
         for _ in 0..(super::CYCLE_CADENCE - 1) {
             clock.advance();
             engine.spanda_tick(&mut kernel, &clock).unwrap();
-            assert!(engine.apana.is_admission_frozen());
+            assert!(engine.vairagya.is_admission_frozen());
         }
         clock.advance();
         engine.spanda_tick(&mut kernel, &clock).unwrap();
-        assert!(!engine.apana.is_admission_frozen());
-        assert!(engine.apana.is_quarantined(EntityId(999)));
+        assert!(!engine.vairagya.is_admission_frozen());
+        assert!(engine.vairagya.is_quarantined(EntityId(999)));
     }
 
     #[test]
-    fn upaprana_protects_anandamaya_under_flood_and_irritants() {
+    fn pratibha_protects_anandamaya_under_flood_and_irritants() {
         let mut kernel = Kernel::new();
         let authority = kernel.mint_vitality().unwrap();
-        let mut engine = VitalEngine::new(authority);
+        let mut engine = BuddhiEngine::new(authority);
         let (_, cap_a) = engine.admit(&mut kernel, EntityId::CORE, 64).unwrap();
         let _ = engine.admit(&mut kernel, EntityId::SAMPLE, 64).unwrap();
         let cost = core::num::NonZeroU32::MIN;
@@ -1500,32 +1548,32 @@ mod tests {
                 .spanda_send(&mut kernel, bg(EntityId::SAMPLE, i), cost)
                 .unwrap();
         }
-        // Three Full rejections trip Naga ONLY (Reflex must stay open!).
+        // Three Full rejections trip Utsarga ONLY (Reflex must stay open!).
         for i in 16..19u64 {
             assert_eq!(
                 engine.spanda_send(&mut kernel, bg(EntityId::SAMPLE, i), cost),
                 Err(super::FlowError::Ring(aios_contracts::RingError::Full))
             );
         }
-        assert!(engine.upaprana().naga.vents() >= 1);
+        assert!(engine.pratibha().utsarga.vents() >= 1);
         assert!(engine
-            .upaprana()
-            .naga
+            .pratibha()
+            .utsarga
             .should_shed_background(aios_contracts::CadenceBand::Background));
-        assert!(!engine.upaprana().kurma.has_shutters());
+        assert!(!engine.pratibha().samvara.has_shutters());
         // Proactive Background shed does NOT charge Ojas.
-        let ojas_before = engine.prana.energy_remaining(EntityId::CORE);
+        let ojas_before = engine.pramana.energy_remaining(EntityId::CORE);
         assert_eq!(
             engine.spanda_send(&mut kernel, bg(EntityId::SAMPLE, 19), cost),
             Err(super::FlowError::Ring(aios_contracts::RingError::Full))
         );
-        assert_eq!(engine.prana.energy_remaining(EntityId::CORE), ojas_before);
+        assert_eq!(engine.pramana.energy_remaining(EntityId::CORE), ojas_before);
         // Reflex lifeline stays wide open despite Background saturation!
         assert!(engine
             .spanda_send(&mut kernel, reflex(EntityId::SAMPLE, 20), cost)
             .is_ok());
 
-        // Drain Reflex then Background: draining Background automatically clears Naga.
+        // Drain Reflex then Background: draining Background automatically clears Utsarga.
         let _ = engine.spanda_recv(&mut kernel, EntityId::SAMPLE).unwrap();
         let mut drained_bg = false;
         for _ in 0..16 {
@@ -1537,63 +1585,65 @@ mod tests {
         }
         assert!(drained_bg);
         assert!(!engine
-            .upaprana()
-            .naga
+            .pratibha()
+            .utsarga
             .is_pressured(aios_contracts::CadenceBand::Background));
 
-        // Repeated invalid rejects escalate Krkara Eject -> Kurma shutter.
-        for i in 0..crate::upaprana::KRKARA_SNEEZE_THRESHOLD as u64 {
+        // Repeated invalid rejects escalate Bodha Eject -> Samvara shutter.
+        for i in 0..crate::pratibha::BODHA_EJECT_THRESHOLD as u64 {
             assert_eq!(
                 engine.spanda_send(&mut kernel, bg(EntityId(999), 30 + i), cost),
                 Err(super::FlowError::Ring(aios_contracts::RingError::Invalid))
             );
         }
         assert_eq!(
-            engine.upaprana().krkara.last_irritant(EntityId::CORE),
-            Some(crate::upaprana::IrritantKind::Rejected)
+            engine.pratibha().bodha.last_irritant(EntityId::CORE),
+            Some(crate::pratibha::IrritantKind::Rejected)
         );
-        assert_eq!(engine.upaprana().kurma.blinks(), 0);
-        // Two more ejects trip Kurma (3rd glitch).
+        assert_eq!(engine.pratibha().samvara.blinks(), 0);
+        // Two more ejects trip Samvara (3rd glitch).
         for i in 0..2u64 {
             assert_eq!(
                 engine.spanda_send(&mut kernel, bg(EntityId(999), 40 + i), cost),
                 Err(super::FlowError::Ring(aios_contracts::RingError::Invalid))
             );
         }
-        assert!(engine.upaprana().kurma.has_shutters());
+        assert!(engine.pratibha().samvara.has_shutters());
         assert_eq!(
             engine.spanda_send(&mut kernel, reflex(EntityId::SAMPLE, 50), cost),
-            Err(super::FlowError::Vital(crate::prana::PranaError::Shuttered))
+            Err(super::FlowError::Vital(
+                crate::pramana::PramanaError::Shuttered
+            ))
         );
 
-        // Advance past Kurma cooldown with quiet pulses: Kurma reopens, Devadatta grants stillness.
+        // Advance past Samvara cooldown with quiet pulses: Samvara reopens, Viśrānti grants stillness.
         let mut clock = StepClock::new(0);
-        for _ in 0..crate::upaprana::KURMA_COOLDOWN_TICKS {
+        for _ in 0..crate::pratibha::SAMVARA_COOLDOWN_TICKS {
             clock.advance();
             let _ = engine.record_heartbeat(EntityId::CORE, &clock);
             let _ = engine.record_heartbeat(EntityId::SAMPLE, &clock);
             engine.spanda_tick(&mut kernel, &clock).unwrap();
         }
-        assert!(!engine.upaprana().kurma.has_shutters());
-        assert!(engine.upaprana().devadatta.ready_for_stillness());
-        assert!(engine.upaprana().dhananjaya.transitions() >= 2);
+        assert!(!engine.pratibha().samvara.has_shutters());
+        assert!(engine.pratibha().vishranti.ready_for_stillness());
+        assert!(engine.pratibha().dhrti.transitions() >= 2);
     }
 
     #[test]
     fn self_heal_cycle_renews_ojas_and_enters_stillness() {
         let mut kernel = Kernel::new();
         let authority = kernel.mint_vitality().unwrap();
-        let mut engine = VitalEngine::new(authority);
+        let mut engine = BuddhiEngine::new(authority);
         engine.admit(&mut kernel, EntityId::CORE, 16).unwrap();
         let mut clock = StepClock::new(0);
         let mut slept = 0u32;
 
         // Drive 11 active pulses (Ekadasa): last pulse triggers RefreshEpoch -> Ojas refilled.
-        for _ in 0..crate::upaprana::DEVADATTA_STRETCH_CADENCE {
+        for _ in 0..crate::pratibha::VISHRANTI_STRETCH_CADENCE {
             clock.advance();
             engine.record_heartbeat(EntityId::CORE, &clock).unwrap();
             engine
-                .submit_work(crate::samana::Work {
+                .submit_work(crate::viveka::Work {
                     entity: EntityId::CORE,
                     band: aios_contracts::CadenceBand::Vital,
                     cost: core::num::NonZeroU32::MIN,
@@ -1603,15 +1653,15 @@ mod tests {
                 .self_heal_cycle(&mut kernel, &clock, || slept += 1)
                 .unwrap();
             assert_eq!(slept, 0);
-            if report.devadatta == Some(crate::upaprana::DevadattaCue::RefreshEpoch) {
-                assert_eq!(engine.prana.energy_remaining(EntityId::CORE), Some(16));
+            if report.vishranti == Some(crate::pratibha::ViśrāntiCue::RefreshEpoch) {
+                assert_eq!(engine.pramana.energy_remaining(EntityId::CORE), Some(16));
             }
         }
-        assert_eq!(engine.upaprana().devadatta.stretches(), 1);
+        assert_eq!(engine.pratibha().vishranti.stretches(), 1);
 
-        // Drain Ojas <= 25% and verify spanda_tick automatically raises Krkara deficit alert.
+        // Drain Ojas <= 25% and verify spanda_tick automatically raises Bodha deficit alert.
         engine
-            .prana
+            .pramana
             .charge(EntityId::CORE, core::num::NonZeroU32::new(13).unwrap())
             .unwrap();
         clock.advance();
@@ -1622,7 +1672,7 @@ mod tests {
         assert!(report.deficits >= 1);
 
         // After 3 quiet pulses with empty L1 rings, self_heal_cycle yields to Anandamaya stillness.
-        for _ in 0..crate::upaprana::DEVADATTA_REST_THRESHOLD {
+        for _ in 0..crate::pratibha::VISHRANTI_REST_THRESHOLD {
             clock.advance();
             engine.record_heartbeat(EntityId::CORE, &clock).unwrap();
             let _ = engine
@@ -1632,9 +1682,9 @@ mod tests {
         assert!(slept >= 1);
 
         // reset_recovery_cycle clears linger watch and folds TransitionTag::ResetCycle.
-        let before = engine.upaprana().dhananjaya.transitions();
+        let before = engine.pratibha().dhrti.transitions();
         engine.reset_recovery_cycle(&kernel, 2, 1);
-        assert!(!engine.upaprana().dhananjaya.is_lingering());
-        assert_eq!(engine.upaprana().dhananjaya.transitions(), before + 1);
+        assert!(!engine.pratibha().dhrti.is_lingering());
+        assert_eq!(engine.pratibha().dhrti.transitions(), before + 1);
     }
 }

@@ -1,4 +1,4 @@
-//! A/B boot slot ledger and rollback verdicts. Policy lives in Prāṇamaya.
+//! A/B boot slot ledger and rollback verdicts. Policy lives in Vijñānamaya.
 
 use aios_contracts::{BootSlot, SlotHealth};
 

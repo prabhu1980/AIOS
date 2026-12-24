@@ -1,10 +1,10 @@
-//! Prāṇa and Ojas: bounded admission, validated heartbeats, NonZero energy.
+//! Pramāṇa and Ojas: bounded admission, validated heartbeats, NonZero energy.
 
 use core::num::NonZeroU32;
 
 use aios_contracts::EntityId;
 
-/// Maximum entities Prāṇa will admit. Matches the L1 holder table.
+/// Maximum entities Pramāṇa will admit. Matches the L1 holder table.
 pub const MAX_ADMITTED: usize = 12;
 /// Default dispatch energy granted each epoch.
 pub const DEFAULT_ENERGY: u32 = 8;
@@ -17,7 +17,7 @@ pub const HEARTBEAT_TIMEOUT: u64 = 4;
 
 /// Admission or energy failure.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PranaError {
+pub enum PramanaError {
     /// Admission table is full.
     Full,
     /// Entity is already admitted.
@@ -36,7 +36,7 @@ pub enum PranaError {
     Quarantined,
     /// Quarantine or containment failed.
     ContainmentFailed,
-    /// Entity is temporarily shuttered by Kūrma after a glitch/storm burst.
+    /// Entity is temporarily shuttered by Saṁvara after a glitch/storm burst.
     Shuttered,
 }
 
@@ -50,13 +50,13 @@ struct VitalRecord {
 }
 
 /// Bounded vital intake table and Ojas energy accounts.
-pub struct Prana {
+pub struct Pramana {
     records: [Option<VitalRecord>; MAX_ADMITTED],
     epoch: u64,
     now: u64,
 }
 
-impl Prana {
+impl Pramana {
     /// Empty vital table.
     pub const fn new() -> Self {
         Self {
@@ -77,9 +77,9 @@ impl Prana {
     }
 
     /// Advances the trusted clock. A regression mutates nothing.
-    pub fn advance_clock(&mut self, tick: u64) -> Result<(), PranaError> {
+    pub fn advance_clock(&mut self, tick: u64) -> Result<(), PramanaError> {
         if tick < self.now {
-            return Err(PranaError::ClockRegression);
+            return Err(PramanaError::ClockRegression);
         }
         self.now = tick;
         Ok(())
@@ -114,12 +114,12 @@ impl Prana {
     }
 
     /// Admits `entity` with a bounded energy budget.
-    pub fn admit(&mut self, entity: EntityId, energy_budget: u32) -> Result<(), PranaError> {
+    pub fn admit(&mut self, entity: EntityId, energy_budget: u32) -> Result<(), PramanaError> {
         if self.find(entity).is_some() {
-            return Err(PranaError::Duplicate);
+            return Err(PramanaError::Duplicate);
         }
         let Some(slot) = self.records.iter().position(Option::is_none) else {
-            return Err(PranaError::Full);
+            return Err(PramanaError::Full);
         };
         let budget = energy_budget.clamp(MIN_ENERGY, MAX_ENERGY);
         self.records[slot] = Some(VitalRecord {
@@ -133,15 +133,15 @@ impl Prana {
     }
 
     /// Records a heartbeat. Invalid ticks mutate nothing, including the clock.
-    pub fn heartbeat(&mut self, entity: EntityId, tick: u64) -> Result<(), PranaError> {
+    pub fn heartbeat(&mut self, entity: EntityId, tick: u64) -> Result<(), PramanaError> {
         let Some(record) = self.find(entity) else {
-            return Err(PranaError::Unknown);
+            return Err(PramanaError::Unknown);
         };
         if !record.live {
-            return Err(PranaError::Dead);
+            return Err(PramanaError::Dead);
         }
         if tick < record.last_heartbeat || tick > self.now {
-            return Err(PranaError::InvalidTick);
+            return Err(PramanaError::InvalidTick);
         }
         if let Some(live) = self.find_mut(entity) {
             live.last_heartbeat = tick;
@@ -150,16 +150,16 @@ impl Prana {
     }
 
     /// Charges a validated NonZero Ojas cost.
-    pub fn charge(&mut self, entity: EntityId, cost: NonZeroU32) -> Result<(), PranaError> {
+    pub fn charge(&mut self, entity: EntityId, cost: NonZeroU32) -> Result<(), PramanaError> {
         let Some(record) = self.find_mut(entity) else {
-            return Err(PranaError::Unknown);
+            return Err(PramanaError::Unknown);
         };
         if !record.live {
-            return Err(PranaError::Dead);
+            return Err(PramanaError::Dead);
         }
         let cost = cost.get();
         if record.energy_remaining < cost {
-            return Err(PranaError::Starved);
+            return Err(PramanaError::Starved);
         }
         record.energy_remaining -= cost;
         Ok(())
@@ -244,7 +244,7 @@ impl Prana {
     }
 }
 
-impl Default for Prana {
+impl Default for Pramana {
     fn default() -> Self {
         Self::new()
     }
@@ -252,7 +252,7 @@ impl Default for Prana {
 
 #[cfg(test)]
 mod tests {
-    use super::{Prana, PranaError, DEFAULT_ENERGY, HEARTBEAT_TIMEOUT, MAX_ADMITTED};
+    use super::{Pramana, PramanaError, DEFAULT_ENERGY, HEARTBEAT_TIMEOUT, MAX_ADMITTED};
     use aios_contracts::EntityId;
     use core::num::NonZeroU32;
 
@@ -262,85 +262,88 @@ mod tests {
 
     #[test]
     fn admission_is_bounded_and_rejects_duplicates() {
-        let mut prana = Prana::new();
+        let mut pramana = Pramana::new();
         for id in 0..MAX_ADMITTED as u64 {
-            prana.admit(EntityId(id), DEFAULT_ENERGY).unwrap();
+            pramana.admit(EntityId(id), DEFAULT_ENERGY).unwrap();
         }
         assert_eq!(
-            prana.admit(EntityId(99), DEFAULT_ENERGY),
-            Err(PranaError::Full)
+            pramana.admit(EntityId(99), DEFAULT_ENERGY),
+            Err(PramanaError::Full)
         );
         assert_eq!(
-            prana.admit(EntityId(0), DEFAULT_ENERGY),
-            Err(PranaError::Duplicate)
+            pramana.admit(EntityId(0), DEFAULT_ENERGY),
+            Err(PramanaError::Duplicate)
         );
     }
 
     #[test]
     fn invalid_heartbeat_does_not_advance_clock_or_mutate() {
-        let mut prana = Prana::new();
-        prana.admit(EntityId::SAMPLE, DEFAULT_ENERGY).unwrap();
-        prana.advance_clock(4).unwrap();
-        prana.heartbeat(EntityId::SAMPLE, 4).unwrap();
+        let mut pramana = Pramana::new();
+        pramana.admit(EntityId::SAMPLE, DEFAULT_ENERGY).unwrap();
+        pramana.advance_clock(4).unwrap();
+        pramana.heartbeat(EntityId::SAMPLE, 4).unwrap();
         assert_eq!(
-            prana.heartbeat(EntityId::SAMPLE, 3),
-            Err(PranaError::InvalidTick)
+            pramana.heartbeat(EntityId::SAMPLE, 3),
+            Err(PramanaError::InvalidTick)
         );
         assert_eq!(
-            prana.heartbeat(EntityId::SAMPLE, 9),
-            Err(PranaError::InvalidTick)
+            pramana.heartbeat(EntityId::SAMPLE, 9),
+            Err(PramanaError::InvalidTick)
         );
-        assert_eq!(prana.heartbeat(EntityId::CORE, 4), Err(PranaError::Unknown));
-        assert_eq!(prana.now(), 4);
-        assert_eq!(prana.advance_clock(3), Err(PranaError::ClockRegression));
-        assert_eq!(prana.now(), 4);
+        assert_eq!(
+            pramana.heartbeat(EntityId::CORE, 4),
+            Err(PramanaError::Unknown)
+        );
+        assert_eq!(pramana.now(), 4);
+        assert_eq!(pramana.advance_clock(3), Err(PramanaError::ClockRegression));
+        assert_eq!(pramana.now(), 4);
     }
 
     #[test]
     fn energy_budget_stops_monopoly_and_refill_prevents_starvation() {
-        let mut prana = Prana::new();
-        prana.admit(EntityId::SAMPLE, 2).unwrap();
-        prana.admit(EntityId::CORE, 2).unwrap();
-        prana.charge(EntityId::SAMPLE, cost(1)).unwrap();
-        prana.charge(EntityId::SAMPLE, cost(1)).unwrap();
+        let mut pramana = Pramana::new();
+        pramana.admit(EntityId::SAMPLE, 2).unwrap();
+        pramana.admit(EntityId::CORE, 2).unwrap();
+        pramana.charge(EntityId::SAMPLE, cost(1)).unwrap();
+        pramana.charge(EntityId::SAMPLE, cost(1)).unwrap();
         assert_eq!(
-            prana.charge(EntityId::SAMPLE, cost(1)),
-            Err(PranaError::Starved)
+            pramana.charge(EntityId::SAMPLE, cost(1)),
+            Err(PramanaError::Starved)
         );
-        prana.charge(EntityId::CORE, cost(1)).unwrap();
-        prana.refill_epoch();
-        prana.charge(EntityId::SAMPLE, cost(1)).unwrap();
+        pramana.charge(EntityId::CORE, cost(1)).unwrap();
+        pramana.refill_epoch();
+        pramana.charge(EntityId::SAMPLE, cost(1)).unwrap();
     }
 
     #[test]
     fn missed_heartbeat_marks_entity_dead() {
-        let mut prana = Prana::new();
-        prana.admit(EntityId::SAMPLE, DEFAULT_ENERGY).unwrap();
-        prana.advance_clock(1).unwrap();
-        prana.heartbeat(EntityId::SAMPLE, 1).unwrap();
-        prana.advance_clock(1 + HEARTBEAT_TIMEOUT).unwrap();
-        assert!(prana.probe().iter().all(Option::is_none));
-        prana.advance_clock(1 + HEARTBEAT_TIMEOUT + 1).unwrap();
-        assert_eq!(prana.probe()[0], Some(EntityId::SAMPLE));
-        assert!(!prana.is_live(EntityId::SAMPLE));
+        let mut pramana = Pramana::new();
+        pramana.admit(EntityId::SAMPLE, DEFAULT_ENERGY).unwrap();
+        pramana.advance_clock(1).unwrap();
+        pramana.heartbeat(EntityId::SAMPLE, 1).unwrap();
+        pramana.advance_clock(1 + HEARTBEAT_TIMEOUT).unwrap();
+        assert!(pramana.probe().iter().all(Option::is_none));
+        pramana.advance_clock(1 + HEARTBEAT_TIMEOUT + 1).unwrap();
+        assert_eq!(pramana.probe()[0], Some(EntityId::SAMPLE));
+        assert!(!pramana.is_live(EntityId::SAMPLE));
     }
 
     #[test]
     fn energy_budget_clamped_to_max_and_refund_conserves() {
-        let mut prana = Prana::new();
-        prana.admit(EntityId::SAMPLE, u32::MAX).unwrap();
+        let mut pramana = Pramana::new();
+        pramana.admit(EntityId::SAMPLE, u32::MAX).unwrap();
         assert_eq!(
-            prana.energy_budget(EntityId::SAMPLE),
+            pramana.energy_budget(EntityId::SAMPLE),
             Some(super::MAX_ENERGY)
         );
-        prana.charge(EntityId::SAMPLE, cost(4)).unwrap();
+        pramana.charge(EntityId::SAMPLE, cost(4)).unwrap();
         assert_eq!(
-            prana.energy_remaining(EntityId::SAMPLE),
+            pramana.energy_remaining(EntityId::SAMPLE),
             Some(super::MAX_ENERGY - 4)
         );
-        prana.refund(EntityId::SAMPLE, cost(10));
+        pramana.refund(EntityId::SAMPLE, cost(10));
         assert_eq!(
-            prana.energy_remaining(EntityId::SAMPLE),
+            pramana.energy_remaining(EntityId::SAMPLE),
             Some(super::MAX_ENERGY)
         );
     }

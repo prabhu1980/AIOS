@@ -3,7 +3,7 @@ resolver = "2"
 members = [
     "contracts",
     "kernel",
-    "pranamaya",
+    "vijnanamaya",
     "runtime",
     "boot",
 ]

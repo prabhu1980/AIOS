@@ -1,75 +1,75 @@
-//! Pañca Upaprāṇa: the five secondary protective, reflex, and lingering vital
-//! currents inside L4 Prāṇamaya (*Śakti*).
+//! Pañca Pratibhā: the five secondary protective, reflex, and lingering vital
+//! currents inside L4 Vijñānamaya (*Śakti*).
 //!
-//! Each Upaprāṇa guards *Śiva* (L1 Ānandamaya — the pure, policy-free *Garbha*
+//! Each Pratibhā guards *Śiva* (L1 Ānandamaya — the pure, policy-free *Garbha*
 //! holding immutable seals, bounded rings, and `HLT`/`WFI` stillness) without
 //! placing a single byte of policy, history, or rate-tracking inside L1:
 //!
-//! - [`Naga`] (नाग — belching / sudden pressure expulsion): vents trapped
-//!   burst pressure when L1 rings return `Full` or `Samāna` reports saturation,
+//! - [`Utsarga`] (नाग — belching / sudden pressure expulsion): vents trapped
+//!   burst pressure when L1 rings return `Full` or `Viveka` reports saturation,
 //!   shedding non-critical `Background` flow before *Garbha* chokes.
-//! - [`Kurma`] (कूर्म — blinking / protective eyelid shutter): shutters noisy
+//! - [`Samvara`] (कूर्म — blinking / protective eyelid shutter): shutters noisy
 //!   or storming entities behind a bounded cooldown so futile rapid wakes never
 //!   disturb Ānandamaya's `HLT`/`WFI` stillness, then reopens once calm.
-//! - [`Krkara`] (कृकर — sneeze/cough & hunger/thirst): flags repeated foreign
+//! - [`Bodha`] (कृकर — sneeze/cough & hunger/thirst): flags repeated foreign
 //!   irritants (malformed/denied/invalid calls) *and* announces vital `Ojas`
 //!   hunger or heartbeat thirst **before** starvation or silent death.
-//! - [`Devadatta`] (देवदत्त — yawn / deep restorative stretch): relieves
+//! - [`Viśrānti`] (देवदत्त — yawn / deep restorative stretch): relieves
 //!   stagnation every 11 (*Ekādaśa*) active pulses with an epoch-renewal cue
 //!   and grants clean permission to subside into Ānandamaya stillness after
 //!   sustained quiet.
-//! - [`Dhananjaya`] (धनञ्जय — abiding nourishment & final lingering witness):
+//! - [`Dhrti`] (धनञ्जय — abiding nourishment & final lingering witness):
 //!   keeps an unbroken FNV-1a continuity digest across vital transitions and
 //!   lingers even after dispatch halts (`Śānta`/shutdown) until every L1 slot
 //!   is accounted back to *Śiva*.
 
 use aios_contracts::{CadenceBand, EntityId};
 
-use crate::prana::MAX_ADMITTED;
+use crate::pramana::MAX_ADMITTED;
 
-/// Consecutive pressure events before Nāga vents excess flow.
-pub const NAGA_VENT_THRESHOLD: u16 = 3;
-/// Glitch strikes inside `KURMA_WINDOW_TICKS` before Kūrma closes the shutter.
-pub const KURMA_BLINK_THRESHOLD: u8 = 3;
-/// Rolling window (in trusted ticks) for counting Kūrma strikes.
-pub const KURMA_WINDOW_TICKS: u64 = 8;
-/// Cooldown duration (in trusted ticks) while a Kūrma shutter stays closed.
-pub const KURMA_COOLDOWN_TICKS: u64 = 4;
-/// Consecutive irritant events before Kṛkara signals ejection.
-pub const KRKARA_SNEEZE_THRESHOLD: u8 = 3;
-/// Active pulses between Devadatta restorative stretches (*Ekādaśa* cycle).
-pub const DEVADATTA_STRETCH_CADENCE: u32 = 11;
-/// Consecutive quiet pulses before Devadatta grants stillness handoff to Śiva.
-pub const DEVADATTA_REST_THRESHOLD: u32 = 3;
+/// Consecutive pressure events before Utsarga vents excess flow.
+pub const UTSARGA_VENT_THRESHOLD: u16 = 3;
+/// Glitch strikes inside `SAMVARA_WINDOW_TICKS` before Saṁvara closes the shutter.
+pub const SAMVARA_BLINK_THRESHOLD: u8 = 3;
+/// Rolling window (in trusted ticks) for counting Saṁvara strikes.
+pub const SAMVARA_WINDOW_TICKS: u64 = 8;
+/// Cooldown duration (in trusted ticks) while a Saṁvara shutter stays closed.
+pub const SAMVARA_COOLDOWN_TICKS: u64 = 4;
+/// Consecutive irritant events before Bodha signals ejection.
+pub const BODHA_EJECT_THRESHOLD: u8 = 3;
+/// Active pulses between Viśrānti restorative stretches (*Ekādaśa* cycle).
+pub const VISHRANTI_STRETCH_CADENCE: u32 = 11;
+/// Consecutive quiet pulses before Viśrānti grants stillness handoff to Śiva.
+pub const VISHRANTI_REST_THRESHOLD: u32 = 3;
 
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
 
-/// Pressure-relief cue emitted by [`Naga`].
+/// Pressure-relief cue emitted by [`Utsarga`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum NagaEvent {
+pub enum UtsargaEvent {
     /// Trapped burst pressure crossed threshold; caller should shed lower flow.
     Vent {
         /// Saturated cadence band.
         band: CadenceBand,
-        /// Cumulative vents performed by Nāga.
+        /// Cumulative vents performed by Utsarga.
         relief_count: u32,
     },
 }
 
-/// Nāga (नाग): sudden expulsion of trapped burst pressure.
+/// Utsarga (नाग): sudden expulsion of trapped burst pressure.
 ///
 /// *Śiva–Śakti pair:* Ānandamaya simply holds bounded rings and returns
-/// `RingError::Full`; it never decides what to shed. Nāga senses pressure
+/// `RingError::Full`; it never decides what to shed. Utsarga senses pressure
 /// streaks per band and signals relief before congestion spreads.
-pub struct Naga {
+pub struct Utsarga {
     streaks: [u16; 4],
     pressured_mask: u8,
     vents: u32,
 }
 
-impl Naga {
-    /// Calm Nāga with zero pressure streaks.
+impl Utsarga {
+    /// Calm Utsarga with zero pressure streaks.
     pub const fn new() -> Self {
         Self {
             streaks: [0; 4],
@@ -94,15 +94,15 @@ impl Naga {
         (self.pressured_mask & (1u8 << (band as u8))) != 0
     }
 
-    /// True when Nāga recommends shedding non-critical `Background` flow.
+    /// True when Utsarga recommends shedding non-critical `Background` flow.
     /// Higher bands (`Reflex`, `Vital`, `Intelligence`) are never shed here.
     pub const fn should_shed_background(&self, band: CadenceBand) -> bool {
         matches!(band, CadenceBand::Background)
-            && self.streaks[CadenceBand::Background as usize] >= NAGA_VENT_THRESHOLD
+            && self.streaks[CadenceBand::Background as usize] >= UTSARGA_VENT_THRESHOLD
     }
 
     /// Records a ring-full or saturation observation for `band`.
-    pub fn observe_pressure(&mut self, band: CadenceBand, saturated: bool) -> Option<NagaEvent> {
+    pub fn observe_pressure(&mut self, band: CadenceBand, saturated: bool) -> Option<UtsargaEvent> {
         if !saturated {
             self.observe_clear(band);
             return None;
@@ -110,9 +110,9 @@ impl Naga {
         let idx = band as usize;
         self.streaks[idx] = self.streaks[idx].saturating_add(1);
         self.pressured_mask |= 1u8 << (band as u8);
-        if self.streaks[idx] >= NAGA_VENT_THRESHOLD {
+        if self.streaks[idx] >= UTSARGA_VENT_THRESHOLD {
             self.vents = self.vents.saturating_add(1);
-            Some(NagaEvent::Vent {
+            Some(UtsargaEvent::Vent {
                 band,
                 relief_count: self.vents,
             })
@@ -132,26 +132,26 @@ impl Naga {
     }
 }
 
-impl Default for Naga {
+impl Default for Utsarga {
     fn default() -> Self {
         Self::new()
     }
 }
 
-/// Result of reporting a glitch/fault burst to [`Kurma`].
+/// Result of reporting a glitch/fault burst to [`Samvara`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum KurmaState {
+pub enum SamvaraState {
     /// Eye remains open; flow may continue.
     Open,
     /// Eyelid blinked shut until `until` (trusted tick) to shield stillness.
     Shuttered {
-        /// Earliest tick at which Kūrma automatically reopens.
+        /// Earliest tick at which Saṁvara automatically reopens.
         until: u64,
     },
 }
 
 #[derive(Clone, Copy)]
-struct KurmaGate {
+struct SamvaraGate {
     entity: EntityId,
     window_start: u64,
     strikes: u8,
@@ -159,21 +159,21 @@ struct KurmaGate {
     shuttered: bool,
 }
 
-/// Kūrma (कूर्म): involuntary protective blink shielding Ānandamaya from storms.
+/// Saṁvara (कूर्म): involuntary protective blink shielding Ānandamaya from storms.
 ///
 /// *Śiva–Śakti pair:* Ānandamaya waits quietly in `HLT`/`WFI` and does not count
-/// wake or fault storms. Kūrma closes the shutter on a noisy entity for a
+/// wake or fault storms. Saṁvara closes the shutter on a noisy entity for a
 /// bounded cooldown, then automatically reopens once ticks advance past calm.
-pub struct Kurma {
-    gates: [Option<KurmaGate>; MAX_ADMITTED],
+pub struct Samvara {
+    gates: [Option<SamvaraGate>; MAX_ADMITTED],
     active_shutters: u8,
     overflow_active: bool,
     overflow_until: u64,
     blinks: u32,
 }
 
-impl Kurma {
-    /// Wide-open Kūrma with no active shutters.
+impl Samvara {
+    /// Wide-open Saṁvara with no active shutters.
     pub const fn new() -> Self {
         Self {
             gates: [None; MAX_ADMITTED],
@@ -184,7 +184,7 @@ impl Kurma {
         }
     }
 
-    /// Total times Kūrma closed a protective shutter.
+    /// Total times Saṁvara closed a protective shutter.
     pub const fn blinks(&self) -> u32 {
         self.blinks
     }
@@ -218,7 +218,7 @@ impl Kurma {
     }
 
     /// Records a glitch or storm event for `entity` at trusted tick `now`.
-    pub fn record_glitch(&mut self, entity: EntityId, now: u64) -> KurmaState {
+    pub fn record_glitch(&mut self, entity: EntityId, now: u64) -> SamvaraState {
         let slot = self
             .gates
             .iter()
@@ -228,13 +228,13 @@ impl Kurma {
             // Table saturated: latch symmetric protective shutter until cooldown elapses.
             let until = self
                 .overflow_until
-                .max(now.saturating_add(KURMA_COOLDOWN_TICKS));
+                .max(now.saturating_add(SAMVARA_COOLDOWN_TICKS));
             self.overflow_active = true;
             self.overflow_until = until;
             self.blinks = self.blinks.saturating_add(1);
-            return KurmaState::Shuttered { until };
+            return SamvaraState::Shuttered { until };
         };
-        let mut gate = self.gates[idx].unwrap_or(KurmaGate {
+        let mut gate = self.gates[idx].unwrap_or(SamvaraGate {
             entity,
             window_start: now,
             strikes: 0,
@@ -242,7 +242,7 @@ impl Kurma {
             shuttered: false,
         });
         if gate.shuttered && now < gate.shuttered_until {
-            return KurmaState::Shuttered {
+            return SamvaraState::Shuttered {
                 until: gate.shuttered_until,
             };
         }
@@ -252,21 +252,21 @@ impl Kurma {
             gate.window_start = now;
             gate.strikes = 0;
         }
-        if now.saturating_sub(gate.window_start) > KURMA_WINDOW_TICKS {
+        if now.saturating_sub(gate.window_start) > SAMVARA_WINDOW_TICKS {
             gate.window_start = now;
             gate.strikes = 0;
         }
         gate.strikes = gate.strikes.saturating_add(1);
-        let state = if gate.strikes >= KURMA_BLINK_THRESHOLD {
-            let until = now.saturating_add(KURMA_COOLDOWN_TICKS);
+        let state = if gate.strikes >= SAMVARA_BLINK_THRESHOLD {
+            let until = now.saturating_add(SAMVARA_COOLDOWN_TICKS);
             gate.shuttered = true;
             gate.shuttered_until = until;
             gate.strikes = 0;
             self.active_shutters = self.active_shutters.saturating_add(1);
             self.blinks = self.blinks.saturating_add(1);
-            KurmaState::Shuttered { until }
+            SamvaraState::Shuttered { until }
         } else {
-            KurmaState::Open
+            SamvaraState::Open
         };
         self.gates[idx] = Some(gate);
         state
@@ -296,7 +296,7 @@ impl Kurma {
         reopened
     }
 
-    /// Removes all Kūrma state for `entity` (called on `Apāna` release/forget).
+    /// Removes all Saṁvara state for `entity` (called on `Vairāgya` release/forget).
     #[inline(always)]
     pub fn clear(&mut self, entity: EntityId) {
         if let Some(idx) = self
@@ -312,13 +312,13 @@ impl Kurma {
     }
 }
 
-impl Default for Kurma {
+impl Default for Samvara {
     fn default() -> Self {
         Self::new()
     }
 }
 
-/// Foreign irritant class detected by [`Krkara`].
+/// Foreign irritant class detected by [`Bodha`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IrritantKind {
     /// Invalid or revoked capability/handle/destination rejected by L1.
@@ -329,9 +329,9 @@ pub enum IrritantKind {
     BadTick,
 }
 
-/// Dual vital reflex alert emitted by [`Krkara`].
+/// Dual vital reflex alert emitted by [`Bodha`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum KrkaraAlert {
+pub enum BodhaAlert {
     /// Irritant streak is below sneeze threshold (noted cleanly).
     Irritated {
         /// Offending entity.
@@ -341,7 +341,7 @@ pub enum KrkaraAlert {
         /// Consecutive irritants observed.
         count: u8,
     },
-    /// Forceful sneeze/cough: irritant threshold reached, escalate to Apāna/Kūrma.
+    /// Forceful sneeze/cough: irritant threshold reached, escalate to Vairāgya/Saṁvara.
     Eject {
         /// Offending entity.
         entity: EntityId,
@@ -377,20 +377,20 @@ struct IrritantTrack {
     last_kind: IrritantKind,
 }
 
-/// Kṛkara (कृकर): sneezing/coughing out irritants and signaling hunger/thirst.
+/// Bodha (कृकर): sneezing/coughing out irritants and signaling hunger/thirst.
 ///
 /// *Śiva–Śakti pair:* Ānandamaya rejects bad seals cleanly without remembering
-/// offenders or entity energy reserves. Kṛkara notices repeated irritants and
+/// offenders or entity energy reserves. Bodha notices repeated irritants and
 /// raises early hunger/thirst alarms before deadlock or silent expiry.
-pub struct Krkara {
+pub struct Bodha {
     tracks: [Option<IrritantTrack>; MAX_ADMITTED],
     active_irritants: u8,
     ejections: u32,
     hunger_alerts: u32,
 }
 
-impl Krkara {
-    /// Clear Kṛkara with no active irritant streaks.
+impl Bodha {
+    /// Clear Bodha with no active irritant streaks.
     pub const fn new() -> Self {
         Self {
             tracks: [None; MAX_ADMITTED],
@@ -417,7 +417,7 @@ impl Krkara {
     }
 
     /// Records a foreign irritant event for `entity`.
-    pub fn record_irritant(&mut self, entity: EntityId, kind: IrritantKind) -> KrkaraAlert {
+    pub fn record_irritant(&mut self, entity: EntityId, kind: IrritantKind) -> BodhaAlert {
         let slot = self
             .tracks
             .iter()
@@ -425,10 +425,10 @@ impl Krkara {
             .or_else(|| self.tracks.iter().position(Option::is_none));
         let Some(idx) = slot else {
             self.ejections = self.ejections.saturating_add(1);
-            return KrkaraAlert::Eject {
+            return BodhaAlert::Eject {
                 entity,
                 kind,
-                count: KRKARA_SNEEZE_THRESHOLD,
+                count: BODHA_EJECT_THRESHOLD,
             };
         };
         let is_new = self.tracks[idx].is_none();
@@ -443,15 +443,15 @@ impl Krkara {
         if is_new {
             self.active_irritants = self.active_irritants.saturating_add(1);
         }
-        if count >= KRKARA_SNEEZE_THRESHOLD {
+        if count >= BODHA_EJECT_THRESHOLD {
             self.ejections = self.ejections.saturating_add(1);
-            KrkaraAlert::Eject {
+            BodhaAlert::Eject {
                 entity,
                 kind,
                 count,
             }
         } else {
-            KrkaraAlert::Irritated {
+            BodhaAlert::Irritated {
                 entity,
                 kind,
                 count,
@@ -468,11 +468,11 @@ impl Krkara {
         last_heartbeat: u64,
         now: u64,
         timeout: u64,
-    ) -> Option<KrkaraAlert> {
+    ) -> Option<BodhaAlert> {
         let age = now.saturating_sub(last_heartbeat);
         if timeout > 0 && age >= timeout.saturating_sub(1) && age <= timeout {
             self.hunger_alerts = self.hunger_alerts.saturating_add(1);
-            return Some(KrkaraAlert::Thirst {
+            return Some(BodhaAlert::Thirst {
                 entity,
                 age,
                 timeout,
@@ -480,7 +480,7 @@ impl Krkara {
         }
         if energy_budget > 0 && u64::from(energy_remaining) * 4 <= u64::from(energy_budget) {
             self.hunger_alerts = self.hunger_alerts.saturating_add(1);
-            return Some(KrkaraAlert::Hunger {
+            return Some(BodhaAlert::Hunger {
                 entity,
                 remaining: energy_remaining,
                 budget: energy_budget,
@@ -518,36 +518,36 @@ impl Krkara {
     }
 }
 
-impl Default for Krkara {
+impl Default for Bodha {
     fn default() -> Self {
         Self::new()
     }
 }
 
-/// Restorative or stillness cue emitted by [`Devadatta`].
+/// Restorative or stillness cue emitted by [`Viśrānti`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DevadattaCue {
+pub enum ViśrāntiCue {
     /// Active cycle reached *Ekādaśa* cadence (11): stretch/refresh `Ojas` epoch.
     RefreshEpoch,
     /// Quiet streak reached threshold: Śakti relaxes so Śiva may hold `HLT`/`WFI`.
     EnterStillness,
 }
 
-/// Devadatta (देवदत्त): yawn / restorative stretch relieving fatigue and
+/// Viśrānti (देवदत्त): yawn / restorative stretch relieving fatigue and
 /// opening the door to Ānandamaya stillness.
 ///
 /// *Śiva–Śakti pair:* Ānandamaya provides pure hardware stillness (`idle_once`
-/// / `run_cycle`). Devadatta senses stagnation or prolonged quiet, triggers
+/// / `run_cycle`). Viśrānti senses stagnation or prolonged quiet, triggers
 /// timely renewal, and signals when the core can rest at zero frequency.
-pub struct Devadatta {
+pub struct Viśrānti {
     idle_streak: u32,
     pulses_since_epoch: u32,
     stretches: u32,
     rest_granted: bool,
 }
 
-impl Devadatta {
-    /// Fresh Devadatta awaiting the first pulse.
+impl Viśrānti {
+    /// Fresh Viśrānti awaiting the first pulse.
     pub const fn new() -> Self {
         Self {
             idle_streak: 0,
@@ -573,22 +573,22 @@ impl Devadatta {
     }
 
     /// Observes one `Spanda` pulse and returns any restorative/stillness cue.
-    pub fn observe_pulse(&mut self, did_work: bool) -> Option<DevadattaCue> {
+    pub fn observe_pulse(&mut self, did_work: bool) -> Option<ViśrāntiCue> {
         if did_work {
             self.idle_streak = 0;
             self.rest_granted = false;
             self.pulses_since_epoch = self.pulses_since_epoch.saturating_add(1);
-            if self.pulses_since_epoch >= DEVADATTA_STRETCH_CADENCE {
+            if self.pulses_since_epoch >= VISHRANTI_STRETCH_CADENCE {
                 self.pulses_since_epoch = 0;
                 self.stretches = self.stretches.saturating_add(1);
-                return Some(DevadattaCue::RefreshEpoch);
+                return Some(ViśrāntiCue::RefreshEpoch);
             }
             None
         } else {
             self.idle_streak = self.idle_streak.saturating_add(1);
-            if self.idle_streak >= DEVADATTA_REST_THRESHOLD && !self.rest_granted {
+            if self.idle_streak >= VISHRANTI_REST_THRESHOLD && !self.rest_granted {
                 self.rest_granted = true;
-                Some(DevadattaCue::EnterStillness)
+                Some(ViśrāntiCue::EnterStillness)
             } else {
                 None
             }
@@ -596,33 +596,33 @@ impl Devadatta {
     }
 }
 
-impl Default for Devadatta {
+impl Default for Viśrānti {
     fn default() -> Self {
         Self::new()
     }
 }
 
-/// Lifecycle transition tag folded into [`Dhananjaya`]'s continuity digest.
+/// Lifecycle transition tag folded into [`Dhrti`]'s continuity digest.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum TransitionTag {
-    /// Entity admitted into Prāṇamaya and Ānandamaya.
+    /// Entity admitted into Vijñānamaya and Ānandamaya.
     Admit = 1,
-    /// Entity quarantined/dissolved by Apāna.
+    /// Entity quarantined/dissolved by Vairāgya.
     Quarantine = 2,
     /// Containment failed and remained pending.
     ContainmentFailed = 3,
-    /// Udāna attempted recovery.
+    /// Niścaya attempted recovery.
     Recovery = 4,
     /// Orderly exit or `Śānta` stillness began.
     Linger = 5,
-    /// Udāna began a fresh recovery cycle while preserving the *bīja* boot-slot ledger.
+    /// Niścaya began a fresh recovery cycle while preserving the *bīja* boot-slot ledger.
     ResetCycle = 6,
-    /// Udāna evaluated an A/B boot-slot rollback verdict.
+    /// Niścaya evaluated an A/B boot-slot rollback verdict.
     RollbackVerdict = 7,
 }
 
-/// Forensic/teardown witness retained by [`Dhananjaya`] after other Prāṇas stop.
+/// Forensic/teardown witness retained by [`Dhrti`] after other Pramāṇas stop.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ExitWitness {
     /// Trusted tick when lingering began.
@@ -637,22 +637,22 @@ pub struct ExitWitness {
     pub digest: u64,
 }
 
-/// Dhanañjaya (धनञ्जय): pervasive nourishment and last-to-depart witness.
+/// Dhṛti (धनञ्जय): pervasive nourishment and last-to-depart witness.
 ///
 /// *Śiva–Śakti pair:* Ānandamaya preserves the immutable boot seal and retired
-/// `u64` generations (`0`). Dhanañjaya maintains an unbroken non-cryptographic
+/// `u64` generations (`0`). Dhṛti maintains an unbroken non-cryptographic
 /// FNV-1a continuity digest for accidental drift detection across transitions
 /// (adversarial attestation belongs behind a keyed MAC at the hardware edge)
 /// and lingers after `Śānta`/shutdown to verify every L1 slot returned cleanly
 /// to *Śiva*.
-pub struct Dhananjaya {
+pub struct Dhrti {
     digest: u64,
     transitions: u64,
     lingering: bool,
     exit: Option<ExitWitness>,
 }
 
-impl Dhananjaya {
+impl Dhrti {
     /// Fresh continuity witness seeded at the FNV-1a offset basis.
     pub const fn new() -> Self {
         Self {
@@ -673,7 +673,7 @@ impl Dhananjaya {
         self.transitions
     }
 
-    /// True once Dhanañjaya entered lingering post-halt watch.
+    /// True once Dhṛti entered lingering post-halt watch.
     pub const fn is_lingering(&self) -> bool {
         self.lingering
     }
@@ -748,56 +748,56 @@ impl Dhananjaya {
     }
 }
 
-impl Default for Dhananjaya {
+impl Default for Dhrti {
     fn default() -> Self {
         Self::new()
     }
 }
 
-/// All five Upaprāṇas carried by L4 Prāṇamaya (*Śakti*).
-pub struct Upaprana {
+/// All five Pratibhās carried by L4 Vijñānamaya (*Śakti*).
+pub struct Pratibha {
     /// Sudden burst-pressure relief valve.
-    pub naga: Naga,
+    pub utsarga: Utsarga,
     /// Protective blink shutter against wake/fault storms.
-    pub kurma: Kurma,
+    pub samvara: Samvara,
     /// Irritant sneeze reflex and hunger/thirst early warning.
-    pub krkara: Krkara,
+    pub bodha: Bodha,
     /// *Ekādaśa* restorative stretch and stillness handoff cue.
-    pub devadatta: Devadatta,
+    pub vishranti: Viśrānti,
     /// Abiding continuity digest and lingering teardown witness.
-    pub dhananjaya: Dhananjaya,
+    pub dhrti: Dhrti,
 }
 
-impl Upaprana {
-    /// Calm initial state for all five Upaprāṇas.
+impl Pratibha {
+    /// Calm initial state for all five Pratibhās.
     pub const fn new() -> Self {
         Self {
-            naga: Naga::new(),
-            kurma: Kurma::new(),
-            krkara: Krkara::new(),
-            devadatta: Devadatta::new(),
-            dhananjaya: Dhananjaya::new(),
+            utsarga: Utsarga::new(),
+            samvara: Samvara::new(),
+            bodha: Bodha::new(),
+            vishranti: Viśrānti::new(),
+            dhrti: Dhrti::new(),
         }
     }
 
-    /// True when Nāga, Kūrma, and Kṛkara are all completely quiet.
+    /// True when Utsarga, Saṁvara, and Bodha are all completely quiet.
     /// Gives the steady `spanda_send` fast path near-zero friction at rest.
     #[inline(always)]
     pub const fn is_calm(&self) -> bool {
-        self.naga.pressured_mask() == 0
-            && !self.kurma.has_shutters()
-            && self.krkara.active_irritants() == 0
+        self.utsarga.pressured_mask() == 0
+            && !self.samvara.has_shutters()
+            && self.bodha.active_irritants() == 0
     }
 
-    /// Clears per-entity reflex state when an entity leaves Prāṇamaya.
+    /// Clears per-entity reflex state when an entity leaves Vijñānamaya.
     #[inline(always)]
     pub fn forget_entity(&mut self, entity: EntityId) {
-        self.kurma.clear(entity);
-        self.krkara.clear(entity);
+        self.samvara.clear(entity);
+        self.bodha.clear(entity);
     }
 }
 
-impl Default for Upaprana {
+impl Default for Pratibha {
     fn default() -> Self {
         Self::new()
     }
@@ -824,67 +824,70 @@ const fn mix_u64(hash: u64, value: u64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::{
-        Devadatta, DevadattaCue, Dhananjaya, IrritantKind, Krkara, KrkaraAlert, Kurma, KurmaState,
-        Naga, NagaEvent, TransitionTag, Upaprana, DEVADATTA_REST_THRESHOLD,
-        DEVADATTA_STRETCH_CADENCE, KRKARA_SNEEZE_THRESHOLD, KURMA_BLINK_THRESHOLD,
-        KURMA_COOLDOWN_TICKS, NAGA_VENT_THRESHOLD,
+        Bodha, BodhaAlert, Dhrti, IrritantKind, Pratibha, Samvara, SamvaraState, TransitionTag,
+        Utsarga, UtsargaEvent, Viśrānti, ViśrāntiCue, BODHA_EJECT_THRESHOLD,
+        SAMVARA_BLINK_THRESHOLD, SAMVARA_COOLDOWN_TICKS, UTSARGA_VENT_THRESHOLD,
+        VISHRANTI_REST_THRESHOLD, VISHRANTI_STRETCH_CADENCE,
     };
     use aios_contracts::{CadenceBand, EntityId};
 
     #[test]
-    fn naga_vents_pressure_and_only_sheds_background() {
-        let mut naga = Naga::new();
-        for i in 1..NAGA_VENT_THRESHOLD {
-            assert_eq!(naga.observe_pressure(CadenceBand::Background, true), None);
-            assert!(naga.is_pressured(CadenceBand::Background));
-            assert!(!naga.should_shed_background(CadenceBand::Background));
+    fn utsarga_vents_pressure_and_only_sheds_background() {
+        let mut utsarga = Utsarga::new();
+        for i in 1..UTSARGA_VENT_THRESHOLD {
+            assert_eq!(
+                utsarga.observe_pressure(CadenceBand::Background, true),
+                None
+            );
+            assert!(utsarga.is_pressured(CadenceBand::Background));
+            assert!(!utsarga.should_shed_background(CadenceBand::Background));
             let _ = i;
         }
         assert_eq!(
-            naga.observe_pressure(CadenceBand::Background, true),
-            Some(NagaEvent::Vent {
+            utsarga.observe_pressure(CadenceBand::Background, true),
+            Some(UtsargaEvent::Vent {
                 band: CadenceBand::Background,
                 relief_count: 1
             })
         );
-        assert!(naga.should_shed_background(CadenceBand::Background));
-        assert!(!naga.should_shed_background(CadenceBand::Reflex));
-        naga.observe_clear(CadenceBand::Background);
-        assert!(!naga.is_pressured(CadenceBand::Background));
-        assert!(!naga.should_shed_background(CadenceBand::Background));
+        assert!(utsarga.should_shed_background(CadenceBand::Background));
+        assert!(!utsarga.should_shed_background(CadenceBand::Reflex));
+        utsarga.observe_clear(CadenceBand::Background);
+        assert!(!utsarga.is_pressured(CadenceBand::Background));
+        assert!(!utsarga.should_shed_background(CadenceBand::Background));
     }
 
     #[test]
-    fn kurma_blinks_shut_on_storm_and_reopens_after_cooldown() {
-        let mut kurma = Kurma::new();
+    fn samvara_shutters_on_storm_and_reopens_after_cooldown() {
+        let mut samvara = Samvara::new();
         let e = EntityId::SAMPLE;
-        for _ in 0..(KURMA_BLINK_THRESHOLD - 1) {
-            assert_eq!(kurma.record_glitch(e, 10), KurmaState::Open);
-            assert!(!kurma.is_shuttered(e, 10));
+        for _ in 0..(SAMVARA_BLINK_THRESHOLD - 1) {
+            assert_eq!(samvara.record_glitch(e, 10), SamvaraState::Open);
+            assert!(!samvara.is_shuttered(e, 10));
         }
         assert_eq!(
-            kurma.record_glitch(e, 10),
-            KurmaState::Shuttered {
-                until: 10 + KURMA_COOLDOWN_TICKS
+            samvara.record_glitch(e, 10),
+            SamvaraState::Shuttered {
+                until: 10 + SAMVARA_COOLDOWN_TICKS
             }
         );
-        assert!(kurma.is_shuttered(e, 10));
-        assert!(kurma.is_shuttered(e, 10 + KURMA_COOLDOWN_TICKS - 1));
-        assert_eq!(kurma.poll_reopen(10 + KURMA_COOLDOWN_TICKS - 1), 0);
-        assert_eq!(kurma.poll_reopen(10 + KURMA_COOLDOWN_TICKS), 1);
-        assert!(!kurma.is_shuttered(e, 10 + KURMA_COOLDOWN_TICKS));
-        assert_eq!(kurma.active_shutters(), 0);
-        assert_eq!(kurma.blinks(), 1);
+        assert!(samvara.is_shuttered(e, 10));
+        assert!(samvara.is_shuttered(e, 10 + SAMVARA_COOLDOWN_TICKS - 1));
+        assert_eq!(samvara.poll_reopen(10 + SAMVARA_COOLDOWN_TICKS - 1), 0);
+        assert_eq!(samvara.poll_reopen(10 + SAMVARA_COOLDOWN_TICKS), 1);
+        assert!(!samvara.is_shuttered(e, 10 + SAMVARA_COOLDOWN_TICKS));
+        assert_eq!(samvara.active_shutters(), 0);
+        assert_eq!(samvara.blinks(), 1);
     }
 
     #[test]
-    fn krkara_sneezes_on_irritants_and_warns_hunger_and_thirst() {
-        let mut krkara = Krkara::new();
+    fn bodha_ejects_irritants_and_warns_hunger_and_thirst() {
+        let mut bodha = Bodha::new();
         let e = EntityId::CORE;
-        for i in 1..KRKARA_SNEEZE_THRESHOLD {
+        for i in 1..BODHA_EJECT_THRESHOLD {
             assert_eq!(
-                krkara.record_irritant(e, IrritantKind::Rejected),
-                KrkaraAlert::Irritated {
+                bodha.record_irritant(e, IrritantKind::Rejected),
+                BodhaAlert::Irritated {
                     entity: e,
                     kind: IrritantKind::Rejected,
                     count: i
@@ -892,27 +895,27 @@ mod tests {
             );
         }
         assert_eq!(
-            krkara.record_irritant(e, IrritantKind::Rejected),
-            KrkaraAlert::Eject {
+            bodha.record_irritant(e, IrritantKind::Rejected),
+            BodhaAlert::Eject {
                 entity: e,
                 kind: IrritantKind::Rejected,
-                count: KRKARA_SNEEZE_THRESHOLD
+                count: BODHA_EJECT_THRESHOLD
             }
         );
-        assert_eq!(krkara.last_irritant(e), Some(IrritantKind::Rejected));
-        krkara.clear(e);
-        assert_eq!(krkara.last_irritant(e), None);
+        assert_eq!(bodha.last_irritant(e), Some(IrritantKind::Rejected));
+        bodha.clear(e);
+        assert_eq!(bodha.last_irritant(e), None);
         assert_eq!(
-            krkara.check_deficit(e, 2, 8, 10, 10, 4),
-            Some(KrkaraAlert::Hunger {
+            bodha.check_deficit(e, 2, 8, 10, 10, 4),
+            Some(BodhaAlert::Hunger {
                 entity: e,
                 remaining: 2,
                 budget: 8
             })
         );
         assert_eq!(
-            krkara.check_deficit(e, 8, 8, 10, 13, 4),
-            Some(KrkaraAlert::Thirst {
+            bodha.check_deficit(e, 8, 8, 10, 13, 4),
+            Some(BodhaAlert::Thirst {
                 entity: e,
                 age: 3,
                 timeout: 4
@@ -921,26 +924,26 @@ mod tests {
     }
 
     #[test]
-    fn devadatta_stretches_on_eleven_and_grants_stillness_on_quiet() {
-        let mut dev = Devadatta::new();
-        for _ in 0..(DEVADATTA_STRETCH_CADENCE - 1) {
+    fn vishranti_stretches_on_eleven_and_grants_stillness_on_quiet() {
+        let mut dev = Viśrānti::new();
+        for _ in 0..(VISHRANTI_STRETCH_CADENCE - 1) {
             assert_eq!(dev.observe_pulse(true), None);
         }
-        assert_eq!(dev.observe_pulse(true), Some(DevadattaCue::RefreshEpoch));
+        assert_eq!(dev.observe_pulse(true), Some(ViśrāntiCue::RefreshEpoch));
         assert_eq!(dev.stretches(), 1);
-        for _ in 0..(DEVADATTA_REST_THRESHOLD - 1) {
+        for _ in 0..(VISHRANTI_REST_THRESHOLD - 1) {
             assert_eq!(dev.observe_pulse(false), None);
             assert!(!dev.ready_for_stillness());
         }
-        assert_eq!(dev.observe_pulse(false), Some(DevadattaCue::EnterStillness));
+        assert_eq!(dev.observe_pulse(false), Some(ViśrāntiCue::EnterStillness));
         assert!(dev.ready_for_stillness());
         assert_eq!(dev.observe_pulse(true), None);
         assert!(!dev.ready_for_stillness());
     }
 
     #[test]
-    fn dhananjaya_preserves_lineage_and_verifies_clean_exit() {
-        let mut dh = Dhananjaya::new();
+    fn dhrti_preserves_lineage_and_verifies_clean_exit() {
+        let mut dh = Dhrti::new();
         let initial = dh.digest();
         dh.record_transition(TransitionTag::Admit, EntityId::CORE, 1, 2);
         assert_ne!(dh.digest(), initial);
@@ -954,39 +957,42 @@ mod tests {
     }
 
     #[test]
-    fn upaprana_forget_clears_per_entity_reflex_state() {
-        let mut u = Upaprana::new();
+    fn pratibha_forget_clears_per_entity_reflex_state() {
+        let mut u = Pratibha::new();
         let e = EntityId::SAMPLE;
-        for _ in 0..KURMA_BLINK_THRESHOLD {
-            let _ = u.kurma.record_glitch(e, 1);
+        for _ in 0..SAMVARA_BLINK_THRESHOLD {
+            let _ = u.samvara.record_glitch(e, 1);
         }
-        let _ = u.krkara.record_irritant(e, IrritantKind::Denied);
-        assert!(u.kurma.is_shuttered(e, 1));
-        assert_eq!(u.krkara.last_irritant(e), Some(IrritantKind::Denied));
+        let _ = u.bodha.record_irritant(e, IrritantKind::Denied);
+        assert!(u.samvara.is_shuttered(e, 1));
+        assert_eq!(u.bodha.last_irritant(e), Some(IrritantKind::Denied));
         u.forget_entity(e);
-        assert!(!u.kurma.is_shuttered(e, 1));
-        assert_eq!(u.krkara.last_irritant(e), None);
+        assert!(!u.samvara.is_shuttered(e, 1));
+        assert_eq!(u.bodha.last_irritant(e), None);
     }
 
     #[test]
-    fn kurma_overflow_is_symmetric_and_reopens() {
-        let mut kurma = Kurma::new();
-        for id in 0..crate::prana::MAX_ADMITTED as u64 {
-            assert_eq!(kurma.record_glitch(EntityId(id + 1), 10), KurmaState::Open);
+    fn samvara_overflow_is_symmetric_and_reopens() {
+        let mut samvara = Samvara::new();
+        for id in 0..crate::pramana::MAX_ADMITTED as u64 {
+            assert_eq!(
+                samvara.record_glitch(EntityId(id + 1), 10),
+                SamvaraState::Open
+            );
         }
         let extra = EntityId(999);
         assert_eq!(
-            kurma.record_glitch(extra, 10),
-            KurmaState::Shuttered {
-                until: 10 + KURMA_COOLDOWN_TICKS
+            samvara.record_glitch(extra, 10),
+            SamvaraState::Shuttered {
+                until: 10 + SAMVARA_COOLDOWN_TICKS
             }
         );
-        assert!(kurma.has_shutters());
-        assert!(kurma.is_shuttered(extra, 10));
-        assert!(kurma.is_shuttered(extra, 10 + KURMA_COOLDOWN_TICKS - 1));
-        assert_eq!(kurma.poll_reopen(10 + KURMA_COOLDOWN_TICKS - 1), 0);
-        assert_eq!(kurma.poll_reopen(10 + KURMA_COOLDOWN_TICKS), 1);
-        assert!(!kurma.has_shutters());
-        assert!(!kurma.is_shuttered(extra, 10 + KURMA_COOLDOWN_TICKS));
+        assert!(samvara.has_shutters());
+        assert!(samvara.is_shuttered(extra, 10));
+        assert!(samvara.is_shuttered(extra, 10 + SAMVARA_COOLDOWN_TICKS - 1));
+        assert_eq!(samvara.poll_reopen(10 + SAMVARA_COOLDOWN_TICKS - 1), 0);
+        assert_eq!(samvara.poll_reopen(10 + SAMVARA_COOLDOWN_TICKS), 1);
+        assert!(!samvara.has_shutters());
+        assert!(!samvara.is_shuttered(extra, 10 + SAMVARA_COOLDOWN_TICKS));
     }
 }

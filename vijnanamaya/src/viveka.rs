@@ -1,4 +1,4 @@
-//! Samāna: Reflex priority with burst hysteresis and deficit fairness.
+//! Viveka: Reflex priority with burst hysteresis and deficit fairness.
 
 use core::num::NonZeroU32;
 
@@ -22,7 +22,7 @@ pub struct Work {
 
 /// Queue or governor failure.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SamanaError {
+pub enum VivekaError {
     /// No work is queued.
     Empty,
     /// Governor refused the enqueue because the band is saturated.
@@ -94,7 +94,7 @@ const LOWER_BANDS: [CadenceBand; 3] = [
 ];
 
 /// Deterministic cadence scheduler.
-pub struct Samana {
+pub struct Viveka {
     queues: [[Option<Work>; QUEUE_DEPTH]; 4],
     lens: [usize; 4],
     reflex_streak: u8,
@@ -103,7 +103,7 @@ pub struct Samana {
     lower_cursor: u8,
 }
 
-impl Samana {
+impl Viveka {
     /// Empty scheduler.
     pub const fn new() -> Self {
         Self {
@@ -132,14 +132,14 @@ impl Samana {
     }
 
     /// Enqueues work unless the band is saturated.
-    pub fn enqueue(&mut self, work: Work) -> Result<(), SamanaError> {
+    pub fn enqueue(&mut self, work: Work) -> Result<(), VivekaError> {
         let index = work.band as usize;
         let occupancy = self.lens[index];
         if occupancy >= QUEUE_DEPTH
             || self.governors[index].observe(occupancy, QUEUE_DEPTH) == Backpressure::Saturated
         {
             self.governors[index].observe(occupancy, QUEUE_DEPTH);
-            return Err(SamanaError::Backpressure);
+            return Err(VivekaError::Backpressure);
         }
         self.queues[index][occupancy] = Some(work);
         self.lens[index] += 1;
@@ -148,13 +148,13 @@ impl Samana {
     }
 
     /// Next work item without removing it or mutating scheduler cursors.
-    pub fn peek(&self) -> Result<Work, SamanaError> {
-        let band = self.choose_band().ok_or(SamanaError::Empty)?;
-        self.queues[band as usize][0].ok_or(SamanaError::Empty)
+    pub fn peek(&self) -> Result<Work, VivekaError> {
+        let band = self.choose_band().ok_or(VivekaError::Empty)?;
+        self.queues[band as usize][0].ok_or(VivekaError::Empty)
     }
 
     /// Dispatches the next work item.
-    pub fn dispatch(&mut self) -> Result<Work, SamanaError> {
+    pub fn dispatch(&mut self) -> Result<Work, VivekaError> {
         self.dispatch_where(|_| DispatchDecision::Run)
     }
 
@@ -162,7 +162,7 @@ impl Samana {
     pub fn dispatch_where(
         &mut self,
         mut decide: impl FnMut(&Work) -> DispatchDecision,
-    ) -> Result<Work, SamanaError> {
+    ) -> Result<Work, VivekaError> {
         let mut deferred = false;
         let mut skipped = [false; 4];
         let mut guard = 0usize;
@@ -170,15 +170,15 @@ impl Samana {
             guard += 1;
             let Some(band) = self.choose_band_skipping(&skipped) else {
                 return if deferred {
-                    Err(SamanaError::Deferred)
+                    Err(VivekaError::Deferred)
                 } else {
-                    Err(SamanaError::Empty)
+                    Err(VivekaError::Empty)
                 };
             };
             let mut index = 0usize;
             let mut band_deferred = false;
             while index < self.lens[band as usize] {
-                let work = self.queues[band as usize][index].ok_or(SamanaError::Empty)?;
+                let work = self.queues[band as usize][index].ok_or(VivekaError::Empty)?;
                 match decide(&work) {
                     DispatchDecision::Drop => {
                         let _ = self.remove_at(band, index);
@@ -189,7 +189,7 @@ impl Samana {
                         index += 1;
                     }
                     DispatchDecision::Run => {
-                        let work = self.remove_at(band, index).ok_or(SamanaError::Empty)?;
+                        let work = self.remove_at(band, index).ok_or(VivekaError::Empty)?;
                         self.note_dispatch(band);
                         return Ok(work);
                     }
@@ -200,9 +200,9 @@ impl Samana {
             }
         }
         if deferred {
-            Err(SamanaError::Deferred)
+            Err(VivekaError::Deferred)
         } else {
-            Err(SamanaError::Empty)
+            Err(VivekaError::Empty)
         }
     }
 
@@ -250,7 +250,7 @@ impl Samana {
     }
 
     /// Chooses the next band from an L1 `pending_mask` without mutating scheduler state.
-    /// Zero duplicate queues: Samāna conducts fairness directly over Ānandamaya's rings.
+    /// Zero duplicate queues: Viveka conducts fairness directly over Ānandamaya's rings.
     pub fn peek_band_from_mask(&self, mask: u8) -> Option<CadenceBand> {
         if mask == 0 {
             return None;
@@ -330,7 +330,7 @@ impl Samana {
     }
 }
 
-impl Default for Samana {
+impl Default for Viveka {
     fn default() -> Self {
         Self::new()
     }
@@ -338,7 +338,7 @@ impl Default for Samana {
 
 #[cfg(test)]
 mod tests {
-    use super::{BackpressureGovernor, Samana, Work, QUEUE_DEPTH, REFLEX_BURST};
+    use super::{BackpressureGovernor, Viveka, Work, QUEUE_DEPTH, REFLEX_BURST};
     use aios_contracts::{Backpressure, CadenceBand, EntityId};
     use core::num::NonZeroU32;
 
@@ -352,24 +352,24 @@ mod tests {
 
     #[test]
     fn reflex_runs_first_under_mixed_load() {
-        let mut samana = Samana::new();
-        samana.enqueue(work(CadenceBand::Background, 1)).unwrap();
-        samana.enqueue(work(CadenceBand::Intelligence, 2)).unwrap();
-        samana.enqueue(work(CadenceBand::Vital, 3)).unwrap();
-        samana.enqueue(work(CadenceBand::Reflex, 4)).unwrap();
-        assert_eq!(samana.dispatch().unwrap().band, CadenceBand::Reflex);
+        let mut viveka = Viveka::new();
+        viveka.enqueue(work(CadenceBand::Background, 1)).unwrap();
+        viveka.enqueue(work(CadenceBand::Intelligence, 2)).unwrap();
+        viveka.enqueue(work(CadenceBand::Vital, 3)).unwrap();
+        viveka.enqueue(work(CadenceBand::Reflex, 4)).unwrap();
+        assert_eq!(viveka.dispatch().unwrap().band, CadenceBand::Reflex);
     }
 
     #[test]
     fn sustained_reflex_cannot_starve_background() {
-        let mut samana = Samana::new();
+        let mut viveka = Viveka::new();
         for i in 0..8 {
-            samana.enqueue(work(CadenceBand::Reflex, i)).unwrap();
+            viveka.enqueue(work(CadenceBand::Reflex, i)).unwrap();
         }
-        samana.enqueue(work(CadenceBand::Background, 99)).unwrap();
+        viveka.enqueue(work(CadenceBand::Background, 99)).unwrap();
         let mut saw_background = false;
         for step in 0..8 {
-            let next = samana.dispatch().unwrap();
+            let next = viveka.dispatch().unwrap();
             if next.band == CadenceBand::Background {
                 saw_background = true;
                 assert!(step as u8 >= REFLEX_BURST);
@@ -382,17 +382,17 @@ mod tests {
 
     #[test]
     fn steady_reflex_and_vital_cannot_starve_intelligence_or_background() {
-        let mut samana = Samana::new();
-        samana.enqueue(work(CadenceBand::Intelligence, 1)).unwrap();
-        samana.enqueue(work(CadenceBand::Background, 2)).unwrap();
+        let mut viveka = Viveka::new();
+        viveka.enqueue(work(CadenceBand::Intelligence, 1)).unwrap();
+        viveka.enqueue(work(CadenceBand::Background, 2)).unwrap();
         for i in 0..24u64 {
-            let _ = samana.enqueue(work(CadenceBand::Reflex, 10 + i));
-            let _ = samana.enqueue(work(CadenceBand::Vital, 40 + i));
-            let _ = samana.dispatch();
+            let _ = viveka.enqueue(work(CadenceBand::Reflex, 10 + i));
+            let _ = viveka.enqueue(work(CadenceBand::Vital, 40 + i));
+            let _ = viveka.dispatch();
         }
-        assert!(samana.dispatched(CadenceBand::Intelligence) >= 1);
-        assert!(samana.dispatched(CadenceBand::Background) >= 1);
-        assert!(samana.dispatched(CadenceBand::Reflex) >= 1);
+        assert!(viveka.dispatched(CadenceBand::Intelligence) >= 1);
+        assert!(viveka.dispatched(CadenceBand::Background) >= 1);
+        assert!(viveka.dispatched(CadenceBand::Reflex) >= 1);
     }
 
     #[test]
@@ -414,36 +414,36 @@ mod tests {
 
     #[test]
     fn saturated_band_applies_backpressure() {
-        let mut samana = Samana::new();
+        let mut viveka = Viveka::new();
         for i in 0..QUEUE_DEPTH as u64 {
-            samana.enqueue(work(CadenceBand::Background, i)).unwrap();
+            viveka.enqueue(work(CadenceBand::Background, i)).unwrap();
         }
         assert_eq!(
-            samana.enqueue(work(CadenceBand::Background, 99)),
-            Err(super::SamanaError::Backpressure)
+            viveka.enqueue(work(CadenceBand::Background, 99)),
+            Err(super::VivekaError::Backpressure)
         );
     }
 
     #[test]
     fn peek_is_read_only_across_lower_band_rotation() {
-        let mut samana = Samana::new();
-        samana.enqueue(work(CadenceBand::Vital, 1)).unwrap();
-        samana.enqueue(work(CadenceBand::Intelligence, 2)).unwrap();
-        samana.enqueue(work(CadenceBand::Background, 3)).unwrap();
+        let mut viveka = Viveka::new();
+        viveka.enqueue(work(CadenceBand::Vital, 1)).unwrap();
+        viveka.enqueue(work(CadenceBand::Intelligence, 2)).unwrap();
+        viveka.enqueue(work(CadenceBand::Background, 3)).unwrap();
         for _ in 0..3 {
-            let peeked = samana.peek().unwrap();
-            assert_eq!(samana.peek().unwrap(), peeked);
-            let dispatched = samana.dispatch().unwrap();
+            let peeked = viveka.peek().unwrap();
+            assert_eq!(viveka.peek().unwrap(), peeked);
+            let dispatched = viveka.dispatch().unwrap();
             assert_eq!(dispatched, peeked);
         }
     }
 
     #[test]
     fn dispatch_where_drops_unrunnable_head_and_runs_the_next_item() {
-        let mut samana = Samana::new();
-        samana.enqueue(work(CadenceBand::Background, 1)).unwrap();
-        samana.enqueue(work(CadenceBand::Background, 2)).unwrap();
-        let ran = samana
+        let mut viveka = Viveka::new();
+        viveka.enqueue(work(CadenceBand::Background, 1)).unwrap();
+        viveka.enqueue(work(CadenceBand::Background, 2)).unwrap();
+        let ran = viveka
             .dispatch_where(|item| {
                 if item.entity == EntityId(1) {
                     super::DispatchDecision::Drop
@@ -453,6 +453,6 @@ mod tests {
             })
             .unwrap();
         assert_eq!(ran.entity, EntityId(2));
-        assert_eq!(samana.occupancy(CadenceBand::Background), 0);
+        assert_eq!(viveka.occupancy(CadenceBand::Background), 0);
     }
 }

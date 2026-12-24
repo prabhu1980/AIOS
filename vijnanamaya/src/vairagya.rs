@@ -1,11 +1,11 @@
-//! Apāna: quarantine, Laya dissolution, and leak-free slot reclamation.
+//! Vairāgya: quarantine, Laya dissolution, and leak-free slot reclamation.
 
 use aios_contracts::EntityId;
 
 use crate::kernel_api::VitalKernel;
-use crate::prana::{Prana, MAX_ADMITTED};
+use crate::pramana::{Pramana, MAX_ADMITTED};
 
-/// Ekādaśa clearance cadence: every 11th pulse checks whether Apāna can reopen flow.
+/// Ekādaśa clearance cadence: every 11th pulse checks whether Vairāgya can reopen flow.
 pub const CYCLE_CADENCE: u32 = 11;
 
 /// Snapshot of L1 occupancy used to prove zero leaks.
@@ -32,7 +32,7 @@ impl SlotSnapshot {
 
 /// Quarantine failure.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ApanaError {
+pub enum VairagyaError {
     /// L1 revocation failed.
     RevokeFailed,
     /// Quarantine ledger is full. Admissions are frozen.
@@ -40,7 +40,7 @@ pub enum ApanaError {
 }
 
 /// Quarantine ledger. Dissolution always goes through L1 `revoke_entity`.
-pub struct Apana {
+pub struct Vairagya {
     quarantined: [Option<EntityId>; MAX_ADMITTED],
     overflow_ring: [Option<EntityId>; MAX_ADMITTED],
     overflow_head: usize,
@@ -48,7 +48,7 @@ pub struct Apana {
     overflow_count: u32,
 }
 
-impl Apana {
+impl Vairagya {
     /// Empty quarantine table.
     pub const fn new() -> Self {
         Self {
@@ -112,20 +112,20 @@ impl Apana {
         self.quarantined.iter().all(Option::is_some)
     }
 
-    /// Idempotent dual release of L1 holder and Prāṇa record.
+    /// Idempotent dual release of L1 holder and Pramāṇa record.
     pub fn release_both<K: VitalKernel>(
         &self,
         kernel: &mut K,
         authority: K::Authority,
-        prana: &mut Prana,
+        pramana: &mut Pramana,
         entity: EntityId,
-    ) -> Result<(), ApanaError> {
+    ) -> Result<(), VairagyaError> {
         if kernel.is_admitted(entity) && !kernel.revoke_entity(authority, entity) {
-            return Err(ApanaError::RevokeFailed);
+            return Err(VairagyaError::RevokeFailed);
         }
-        prana.release(entity);
+        pramana.release(entity);
         if kernel.is_admitted(entity) || kernel.pending_len(entity) != 0 {
-            return Err(ApanaError::RevokeFailed);
+            return Err(VairagyaError::RevokeFailed);
         }
         Ok(())
     }
@@ -137,10 +137,10 @@ impl Apana {
         &mut self,
         kernel: &mut K,
         authority: K::Authority,
-        prana: &mut Prana,
+        pramana: &mut Pramana,
         entity: EntityId,
-    ) -> Result<(), ApanaError> {
-        self.release_both(kernel, authority, prana, entity)?;
+    ) -> Result<(), VairagyaError> {
+        self.release_both(kernel, authority, pramana, entity)?;
         if self.quarantined.contains(&Some(entity)) {
             return Ok(());
         }
@@ -154,7 +154,7 @@ impl Apana {
             self.overflow_ring[self.overflow_head] = Some(entity);
             self.overflow_head = (self.overflow_head + 1) % MAX_ADMITTED;
         }
-        Err(ApanaError::QuarantineFull)
+        Err(VairagyaError::QuarantineFull)
     }
 
     /// Clears a quarantine mark (or overflow tombstone) so a fresh admission can proceed.
@@ -180,7 +180,7 @@ impl Apana {
     }
 }
 
-impl Default for Apana {
+impl Default for Vairagya {
     fn default() -> Self {
         Self::new()
     }
@@ -188,8 +188,8 @@ impl Default for Apana {
 
 #[cfg(test)]
 mod tests {
-    use super::{Apana, SlotSnapshot};
-    use crate::prana::{Prana, DEFAULT_ENERGY};
+    use super::{SlotSnapshot, Vairagya};
+    use crate::pramana::{Pramana, DEFAULT_ENERGY};
     use aios_contracts::{CadenceBand, EntityId, FlowMeta, IpcMessage, IpcOp, RingError};
     use aios_kernel::{Kernel, VitalityAuthority};
 
@@ -202,13 +202,13 @@ mod tests {
     #[test]
     fn quarantine_purges_queued_and_stashed_ipc_and_restores_slots() {
         let (mut kernel, authority) = armed();
-        let mut prana = Prana::new();
-        let mut apana = Apana::new();
+        let mut pramana = Pramana::new();
+        let mut vairagya = Vairagya::new();
         let baseline = SlotSnapshot::capture(&kernel);
         let (sample, sample_cap) = kernel.admit(authority, EntityId::SAMPLE).unwrap();
         let (core, core_cap) = kernel.admit(authority, EntityId::CORE).unwrap();
-        prana.admit(EntityId::SAMPLE, DEFAULT_ENERGY).unwrap();
-        prana.admit(EntityId::CORE, DEFAULT_ENERGY).unwrap();
+        pramana.admit(EntityId::SAMPLE, DEFAULT_ENERGY).unwrap();
+        pramana.admit(EntityId::CORE, DEFAULT_ENERGY).unwrap();
         let stream = kernel.alloc_stream(sample).unwrap();
         kernel.stream_write(sample, stream, b"vital").unwrap();
         let granted = kernel
@@ -231,10 +231,10 @@ mod tests {
             .unwrap();
         assert_eq!(kernel.ipc_recv(sample, sample_cap), Err(RingError::Empty));
         assert_eq!(kernel.pending_len(EntityId::CORE), 1);
-        apana
-            .quarantine(&mut kernel, authority, &mut prana, EntityId::SAMPLE)
+        vairagya
+            .quarantine(&mut kernel, authority, &mut pramana, EntityId::SAMPLE)
             .unwrap();
-        assert!(apana.is_quarantined(EntityId::SAMPLE));
+        assert!(vairagya.is_quarantined(EntityId::SAMPLE));
         assert!(!kernel.is_admitted(EntityId::SAMPLE));
         assert_eq!(kernel.pending_len(EntityId::CORE), 0);
         assert_eq!(kernel.ipc_recv(core, core_cap), Err(RingError::Empty));
@@ -242,11 +242,11 @@ mod tests {
             kernel.ipc_recv(sample, sample_cap),
             Err(RingError::Denied)
         ));
-        apana
-            .release_both(&mut kernel, authority, &mut prana, EntityId::CORE)
+        vairagya
+            .release_both(&mut kernel, authority, &mut pramana, EntityId::CORE)
             .unwrap();
-        apana
-            .release_both(&mut kernel, authority, &mut prana, EntityId::CORE)
+        vairagya
+            .release_both(&mut kernel, authority, &mut pramana, EntityId::CORE)
             .unwrap();
         assert_eq!(SlotSnapshot::capture(&kernel), baseline);
     }
@@ -254,75 +254,75 @@ mod tests {
     #[test]
     fn full_quarantine_ledger_still_contains_the_entity() {
         let (mut kernel, authority) = armed();
-        let mut prana = Prana::new();
-        let mut apana = Apana::new();
+        let mut pramana = Pramana::new();
+        let mut vairagya = Vairagya::new();
         for id in 0..12u64 {
-            apana
-                .quarantine(&mut kernel, authority, &mut prana, EntityId(100 + id))
+            vairagya
+                .quarantine(&mut kernel, authority, &mut pramana, EntityId(100 + id))
                 .unwrap();
         }
-        assert!(apana.is_full());
+        assert!(vairagya.is_full());
         kernel.admit(authority, EntityId::SAMPLE).unwrap();
-        prana.admit(EntityId::SAMPLE, DEFAULT_ENERGY).unwrap();
+        pramana.admit(EntityId::SAMPLE, DEFAULT_ENERGY).unwrap();
         assert_eq!(
-            apana.quarantine(&mut kernel, authority, &mut prana, EntityId::SAMPLE),
-            Err(super::ApanaError::QuarantineFull)
+            vairagya.quarantine(&mut kernel, authority, &mut pramana, EntityId::SAMPLE),
+            Err(super::VairagyaError::QuarantineFull)
         );
-        assert!(apana.is_admission_frozen());
+        assert!(vairagya.is_admission_frozen());
         assert!(!kernel.is_admitted(EntityId::SAMPLE));
-        assert!(!prana.is_admitted(EntityId::SAMPLE));
+        assert!(!pramana.is_admitted(EntityId::SAMPLE));
         // Overflow tombstone keeps the faulted entity quarantined even after unfreeze.
-        assert!(apana.is_quarantined(EntityId::SAMPLE));
+        assert!(vairagya.is_quarantined(EntityId::SAMPLE));
         kernel.admit(authority, EntityId::CORE).unwrap();
-        prana.admit(EntityId::CORE, DEFAULT_ENERGY).unwrap();
-        assert!(prana.is_live(EntityId::CORE));
-        assert!(!apana.is_quarantined(EntityId::CORE));
+        pramana.admit(EntityId::CORE, DEFAULT_ENERGY).unwrap();
+        assert!(pramana.is_live(EntityId::CORE));
+        assert!(!vairagya.is_quarantined(EntityId::CORE));
     }
 
     #[test]
     fn repeated_fault_revoke_readmit_never_leaks_slots() {
         let (mut kernel, authority) = armed();
-        let mut prana = Prana::new();
-        let mut apana = Apana::new();
+        let mut pramana = Pramana::new();
+        let mut vairagya = Vairagya::new();
         let baseline = SlotSnapshot::capture(&kernel);
         for _ in 0..64 {
             let (caller, _) = kernel.admit(authority, EntityId::SAMPLE).unwrap();
-            prana.admit(EntityId::SAMPLE, DEFAULT_ENERGY).unwrap();
+            pramana.admit(EntityId::SAMPLE, DEFAULT_ENERGY).unwrap();
             let stream = kernel.alloc_stream(caller).unwrap();
             kernel.stream_write(caller, stream, b"cycle").unwrap();
-            apana
-                .quarantine(&mut kernel, authority, &mut prana, EntityId::SAMPLE)
+            vairagya
+                .quarantine(&mut kernel, authority, &mut pramana, EntityId::SAMPLE)
                 .unwrap();
             assert_eq!(SlotSnapshot::capture(&kernel), baseline);
-            assert!(apana.lift(EntityId::SAMPLE));
+            assert!(vairagya.lift(EntityId::SAMPLE));
         }
     }
 
     #[test]
     fn overflow_tracks_count_and_unfreezes_once_space_returns() {
         let (mut kernel, authority) = armed();
-        let mut prana = Prana::new();
-        let mut apana = Apana::new();
+        let mut pramana = Pramana::new();
+        let mut vairagya = Vairagya::new();
         for id in 0..12u64 {
-            apana
-                .quarantine(&mut kernel, authority, &mut prana, EntityId(500 + id))
+            vairagya
+                .quarantine(&mut kernel, authority, &mut pramana, EntityId(500 + id))
                 .unwrap();
         }
-        assert!(apana
-            .quarantine(&mut kernel, authority, &mut prana, EntityId(900))
+        assert!(vairagya
+            .quarantine(&mut kernel, authority, &mut pramana, EntityId(900))
             .is_err());
-        assert_eq!(apana.overflow_count(), 1);
-        assert!(apana.is_admission_frozen());
+        assert_eq!(vairagya.overflow_count(), 1);
+        assert!(vairagya.is_admission_frozen());
         // Cannot unfreeze while still full.
-        assert!(!apana.unfreeze_if_space());
-        assert!(apana.is_admission_frozen());
+        assert!(!vairagya.unfreeze_if_space());
+        assert!(vairagya.is_admission_frozen());
         // Once one slot is reclaimed, unfreezing reopens admission cleanly,
         // while the overflowed entity remains quarantined via its tombstone.
-        assert!(apana.lift(EntityId(500)));
-        assert!(apana.unfreeze_if_space());
-        assert!(!apana.is_admission_frozen());
-        assert!(apana.is_quarantined(EntityId(900)));
-        assert!(apana.lift(EntityId(900)));
-        assert!(!apana.is_quarantined(EntityId(900)));
+        assert!(vairagya.lift(EntityId(500)));
+        assert!(vairagya.unfreeze_if_space());
+        assert!(!vairagya.is_admission_frozen());
+        assert!(vairagya.is_quarantined(EntityId(900)));
+        assert!(vairagya.lift(EntityId(900)));
+        assert!(!vairagya.is_quarantined(EntityId(900)));
     }
 }

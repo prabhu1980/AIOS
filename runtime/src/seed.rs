@@ -1,4 +1,4 @@
-//! Cycle 2 seed loop: L1 first breath, then the Prāṇamaya vital proofs.
+//! Cycle 2 seed loop: L1 first breath, then the Vijñānamaya vital proofs.
 
 use aios_contracts::{
     CadenceBand, CapabilityHandle, EntityId, FlowMeta, Health, IpcMessage, IpcOp, SignalHandle,
@@ -12,7 +12,7 @@ use crate::storage::MemoryStore;
 use crate::supervisor::Supervisor;
 
 /// Kernel-facing services the seed loop needs.
-pub use aios_pranamaya::VitalKernel as SeedKernel;
+pub use aios_vijnanamaya::VitalKernel as SeedKernel;
 
 /// Runs the Cycle 1 seed loop. Returns true when every step succeeds.
 ///
@@ -192,7 +192,7 @@ struct ConsoleAdapter<'a, P: Platform> {
     platform: &'a mut P,
 }
 
-impl<P: Platform> aios_pranamaya::engine::VitalConsole for ConsoleAdapter<'_, P> {
+impl<P: Platform> aios_vijnanamaya::buddhi::BuddhiConsole for ConsoleAdapter<'_, P> {
     fn writeln(&mut self, text: &str) {
         self.platform.writeln(text);
     }
@@ -209,12 +209,12 @@ fn run_cycle2<P: Platform, K: SeedKernel>(
 ) -> bool {
     let mut console = ConsoleAdapter { platform };
     // Deterministic vital clock. Hardware TSC stays on the platform seam.
-    let mut clock = aios_pranamaya::clock::StepClock::new(1);
-    aios_pranamaya::run_vital_loop(
+    let mut clock = aios_vijnanamaya::kala::StepClock::new(1);
+    aios_vijnanamaya::run_buddhi_loop(
         &mut console,
         kernel,
         &mut clock,
-        aios_pranamaya::engine::BoundCallers {
+        aios_vijnanamaya::buddhi::BoundCallers {
             authority,
             core,
             core_cap,
@@ -257,7 +257,7 @@ mod tests {
     use aios_contracts::{
         CapabilityHandle, EntityId, RingError, Signal, SignalHandle, StreamError,
     };
-    use aios_pranamaya::VitalKernel;
+    use aios_vijnanamaya::VitalKernel;
 
     struct FakePlatform {
         log: std::string::String,
@@ -430,10 +430,10 @@ mod tests {
         assert!(platform.log.contains("IPC round-trip ok"));
         assert!(platform.log.contains("stream buffer zero-copy ok"));
         assert!(platform.log.contains("user record persisted"));
-        assert!(platform.log.contains("prana: admission bounded"));
-        assert!(platform.log.contains("samana: cadence balance ok"));
-        assert!(platform.log.contains("vyana: isolated circulation ok"));
-        assert!(platform.log.contains("udana: rung 5 santa"));
+        assert!(platform.log.contains("pramana: admission bounded"));
+        assert!(platform.log.contains("viveka: cadence balance ok"));
+        assert!(platform.log.contains("pratyaksha: isolated perception ok"));
+        assert!(platform.log.contains("niscaya: rung 5 santa"));
         assert!(platform.log.contains("stillness: enter"));
         assert!(!platform.log.contains("AIOS_CYCLE2_COMPLETE"));
         assert_eq!(store.get(), b"user-durable:cycle1");

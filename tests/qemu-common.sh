@@ -6,7 +6,7 @@ require_markers() {
   local markers=(
     "boot slot A"
     "boot slot contract: A active, B reserved"
-    "AIOS 0.2 Pranamaya vital sheath"
+    "AIOS 0.2 Vijnanamaya intuition sheath"
     "AIOS 0.1 Anandamaya core"
     "stillness: armed"
     "cadence rings: reflex vital intelligence background"
@@ -19,20 +19,20 @@ require_markers() {
     "recovery restart"
     "health verified"
     "AIOS status: sample entity healthy after bounded restart"
-    "prana: admission bounded"
-    "prana: heartbeat live"
-    "prana: energy budget enforced"
-    "samana: cadence balance ok"
-    "vyana: isolated circulation ok"
-    "apana: quarantine clean"
-    "udana: fault injected"
-    "udana: rung 1 retry"
-    "udana: rung 2 restart"
-    "udana: rung 3 quarantine fallback"
-    "udana: rung 4 ab rollback verdict"
-    "udana: rung 5 santa"
-    "pranamaya: health verified"
-    "AIOS status: pranamaya vital sheath healthy"
+    "pramana: admission bounded"
+    "pramana: heartbeat live"
+    "pramana: ojas budget enforced"
+    "viveka: cadence balance ok"
+    "pratyaksha: isolated perception ok"
+    "vairagya: detachment clean"
+    "niscaya: fault injected"
+    "niscaya: rung 1 retry"
+    "niscaya: rung 2 restart"
+    "niscaya: rung 3 quarantine fallback"
+    "niscaya: rung 4 ab rollback verdict"
+    "niscaya: rung 5 santa"
+    "vijnanamaya: intuition verified"
+    "AIOS status: vijnanamaya intuition sheath healthy"
     "stillness: enter"
     "AIOS_CYCLE2_COMPLETE"
   )
@@ -55,7 +55,7 @@ require_markers() {
     fi
     last_line="$line"
   done
-  if grep -E -q "panic contained|seed loop failed|pranamaya failed|exception contained|watchdog disable failed" "$log"; then
+  if grep -E -q "panic contained|seed loop failed|vijnanamaya failed|exception contained|watchdog disable failed" "$log"; then
     echo "unexpected panic or error output" >&2
     echo "---- serial log ----" >&2
     cat "$log" >&2

@@ -73,9 +73,20 @@ Each entity has an address-space identity in the Cycle 1 contract. Cycle 1 gates
 
 The boot stub is a UEFI application. Slot A is the default Cycle 1 image at `EFI/BOOT/BOOTX64.EFI` or `EFI/BOOT/BOOTAA64.EFI`. Slot B is reserved at `EFI/AIOS/BOOTB.EFI` for later A/B rollback. The stub initializes serial output, disables the UEFI watchdog or fails boot, runs the seed loop, disables the watchdog again, prints completion, and enters stillness.
 
-## L2 · Vijñānamaya — discernment
+## L2 · Vijñānamaya — intuition & discernment (Śakti)
 
-Vijñānamaya reads introspection reports, flow metadata, and the audit ledger. Cycle 1 publishes the report shape and live sample data. Full diagnostics and disposable-QEMU self-coding arrive in Cycle 4.
+Vijñānamaya is the second implemented sheath directly around Ānandamaya (`vijnanamaya` crate). It preserves the pure `Ojas` energy mechanics while structuring every faculty around classical Sanskrit *Buddhi* / *Pratibhā* intuition:
+
+| Faculty | Invariant |
+| --- | --- |
+| **Pramāṇa** (*Aiśvarya / Ojas*) | Bounded witnessed admission (`12`), monotonic `Kāla` heartbeats, conserved `Ojas` budgets (`[1, 64]`) with atomic `charge` + `refund` |
+| **Vairāgya** | Non-clinging quarantine ledger with overflow tombstones, leak-free `Laya` dissolution, 11-beat (*Ekādaśa*) reopen check |
+| **Viveka** | Discriminating balance (`Reflex > Vital > Intelligence > Background`) with anti-starvation hysteresis directly over L1 `pending_mask` |
+| **Pratyakṣa** | Direct capability-scoped perceptual conduits (serial, block, clock, entropy, VirtIO seam) plus `StreamBuffer` circulation |
+| **Niścaya** | Decisive 5-rung ascent (`Retry → Restart → QuarantineFallback → AbRollback → Śānta`), owning *Kāla* backoff and *Bīja* slot memory |
+| **Pratibhā** | 5-fold *Ṛtaṁbharā* intuitive reflexes guarding *Śiva*: `Utsarga` (pressure vent/shed), `Saṁvara` (storm shutter), `Bodha` (irritant/deficit knowing), `Viśrānti` (11-beat renewal + stillness cue), `Dhṛti` (lineage digest + lingering exit witness) |
+
+It calls L1 only through sealed `CallerContext` and boot-minted `VitalityAuthority` tokens.
 
 ## L3 · Manomaya — mind and memory
 
@@ -86,19 +97,11 @@ Manomaya holds four durable classes:
 - `service-state`
 - `ephemeral-scratch`
 
-Cycle 1 writes one `user-durable` record through the runtime storage abstraction. That record stays outside L1. The stillness/focus governor hardens in Cycle 3.
+Cycle 1 writes one `user-durable` record through the runtime storage abstraction. That record stays outside L1. The Tri-Guṇa mind and focus governor arrive in Cycle 3.
 
-## L4 · Prāṇamaya — vitality
+## L4 · Prāṇamaya — vital currents
 
-Prāṇamaya lives outside L1. The `pranamaya` crate owns one living `VitalEngine::spanda_tick` pulse: Ojas energy, heartbeat liveness, cadence scheduling, isolated Nāḍī transports, quarantine, and the Udāna 5-rung ladder. It calls L1 only through sealed `CallerContext` and boot-minted `VitalityAuthority` tokens. The concrete kernel adapter lives in the trusted runtime layer.
-
-| Prāṇa | Invariant |
-| --- | --- |
-| Prāṇa | Bounded admission, heartbeat liveness, dispatch energy so no entity starves or monopolizes |
-| Apāna | Quarantine and `Laya` dissolution with zero leaked slots or stale messages |
-| Samāna | `Reflex > Vital > Intelligence > Background` with anti-starvation and hysteresis backpressure |
-| Vyāna | Capability-scoped serial, block, clock, entropy, and VirtIO-class transports plus `StreamBuffer` circulation |
-| Udāna | Offline retry, restart, quarantine fallback, A/B rollback verdict, and `Śānta` |
+The pure energy (`Ojas`) and rhythm mechanics live in Vijñānamaya's core seam today while outer vitality / driver expansion matures alongside Cycle 3–5.
 
 ## L5 · Annamaya — outer world
 
@@ -111,9 +114,9 @@ Annamaya is the human and device surface. Cycle 1 uses a serial text console onl
 | `contracts` | All | Shared `no_std` types and state machines |
 | `boot` | L1 | UEFI entry and A/B stub |
 | `kernel` | L1 | HAL, stillness, capabilities, rings, streams, revocation |
-| `pranamaya` | L4 | Supervisor, scheduler, isolated transport, 5-rung ladder |
-| `runtime` | L4/L5 seed | Sample entity, supervisor, storage, console text, vital loop |
+| `vijnanamaya` | L2 | *Buddhi* intuition & discernment sheath over pure `Ojas` energy |
+| `runtime` | L2/L5 seed | Sample entity, supervisor, storage, console text, Cycle 2 loop |
 
 ## Unsafe policy
 
-`unsafe` lives in HAL seams: port I/O, MMIO, interrupt tables, and UEFI table walks. Each block carries a `// SAFETY:` comment. Pure logic crates `contracts`, kernel logic modules, `pranamaya`, and `runtime` use `#![forbid(unsafe_code)]`.
+`unsafe` lives in HAL seams: port I/O, MMIO, interrupt tables, and UEFI table walks. Each block carries a `// SAFETY:` comment. Pure logic crates `contracts`, kernel logic modules, `vijnanamaya`, and `runtime` use `#![forbid(unsafe_code)]`.

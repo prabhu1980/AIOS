@@ -1,4 +1,4 @@
-//! Vyāna / Nāḍī: isolated transports and leak-proof StreamBuffer circulation.
+//! Pratyakṣa / Nāḍī: isolated transports and leak-proof StreamBuffer circulation.
 
 use aios_contracts::{
     CapabilityHandle, EntityId, Rights, SignalHandle, StreamError, STREAM_CAPACITY,
@@ -393,8 +393,8 @@ mod tests {
     #[test]
     fn transport_ports_enforce_capability_and_kind() {
         let mut serial = IsolatedDriver::new(DriverKind::Serial);
-        serial.serial_write(b"vyana").unwrap();
-        assert_eq!(serial.serial_read().unwrap(), b"vyana");
+        serial.serial_write(b"pratyaksha").unwrap();
+        assert_eq!(serial.serial_read().unwrap(), b"pratyaksha");
         assert!(serial.block_write(b"nope").is_err());
 
         let (mut kernel, authority) = armed();
