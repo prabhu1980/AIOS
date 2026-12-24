@@ -12,6 +12,26 @@ fn run(t: &mut Table, id: Id, start: u64, end: u64, stop: ProcessStop) -> Result
 }
 
 #[test]
+fn handoff_requires_a_valid_clock_and_successful_scrubbing() {
+    let mut t = table();
+    assert!(t.is_drained());
+    let id = make(&mut t);
+    assert!(!t.is_drained());
+    t.revoke(id).unwrap();
+    assert_eq!(t.reclaim(id, |_| false), Err(Error::Platform));
+    assert!(!t.is_drained());
+    t.reclaim(id, |_| true).unwrap();
+    assert!(t.is_drained());
+    let id = make(&mut t);
+    assert_eq!(
+        run(&mut t, id, 101, 100, ProcessStop::Preempted),
+        Err(Error::Clock)
+    );
+    t.reclaim(id, |_| true).unwrap();
+    assert!(!t.is_drained());
+}
+
+#[test]
 fn entry_validation_and_capacity_precede_mapping() {
     let mut t = table();
     for (entry, size) in [(0, 0), (0, 257), (2, 2), (usize::MAX, 1)] {

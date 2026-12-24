@@ -6,6 +6,8 @@
 #![cfg_attr(target_os = "uefi", no_main)]
 
 #[cfg(target_os = "uefi")]
+mod execution;
+#[cfg(target_os = "uefi")]
 mod uefi_boot {
     use aios_runtime::{
         continuity::Service,
@@ -32,6 +34,8 @@ mod uefi_boot {
     const ENTRIES: usize = if cfg!(feature = "diagnostics") { 4 } else { 1 };
     extern "C" {
         static aios_user_images: [[[u8; 16]; ENTRIES]; 2];
+        #[cfg(feature = "diagnostics")]
+        static aios_resume_image: [[u8; 16]; 256];
     }
 
     /// *Ekādaśa* (`11`) real hardware timer IRQs observed to prove live `Kāla` & wake.
@@ -287,18 +291,44 @@ mod uefi_boot {
         console: &mut impl Write,
         service: &mut Service,
         map: &MemoryMap<'_>,
+        clock: time::Calibration,
     ) -> bool {
+        use crate::execution;
         use aios_runtime::workloads::TaskOp;
-        use arch::{DispatchBank, TaskExit};
+        use arch::{ProcessBank, TaskExit};
+        let Ok(limit) = aios_kernel::process::Limit::new(
+            clock.per_irq(),
+            execution::QUANTUM,
+            execution::PERIOD,
+        ) else {
+            return false;
+        };
         // SAFETY: the selected assembly supplies exactly two immutable images.
         // Each image contains ENTRIES aligned 16-byte blocks in read-only data.
         let images = unsafe { &aios_user_images };
         let code: [arch::Image; 2] = [&images[0], &images[1]];
-        let Some(mut bank) = DispatchBank::install(code, |pa| map.image_page(pa)) else {
+        let Some(mut bank) = ProcessBank::install(code, limit, |pa| map.image_page(pa)) else {
+            return false;
+        };
+        #[cfg(feature = "diagnostics")]
+        // SAFETY: each diagnostic assembler emits an immutable page of 256 blocks.
+        let fixture = unsafe { &aios_resume_image };
+        if let Err(reason) = execution::qualify(
+            &mut bank,
+            code,
+            clock,
+            console,
+            #[cfg(feature = "diagnostics")]
+            fixture,
+        ) {
+            let _ = writeln!(console, "K3_REJECT {reason:?}");
+            return false;
+        }
+        let Some(mut bank) = bank.into_workers() else {
             return false;
         };
         if bank.call(0, ENTRIES, 0) != TaskExit::Unavailable
-            || DispatchBank::install(code, |pa| map.image_page(pa)).is_some()
+            || ProcessBank::install(code, limit, |pa| map.image_page(pa)).is_some()
         {
             return false;
         }
@@ -524,7 +554,7 @@ mod uefi_boot {
         };
         #[cfg(feature="diagnostics")]
         serial::writeln("K7_REPLAY revoked=1 held=1 scrubbed=1 duplicate=refused reserve=intact frames=0 pinned=0");
-        if !prepare_contexts(&mut console, &mut service, &memory) {
+        if !prepare_contexts(&mut console, &mut service, &memory, clock) {
             serial::writeln("baremetal failed: protected context");
             fail_boot()
         }

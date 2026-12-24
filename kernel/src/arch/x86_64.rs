@@ -1,12 +1,12 @@
 //! x86_64 HAL for QEMU q35. COM1 serial, TSC time, OS-owned IDT,
 //! remapped 8259 PIC + PIT 100 Hz timer IRQ, watchdog enforcement, panic containment.
 
-use core::arch::{asm, global_asm};
+use core::arch::asm;
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 mod tasks;
-pub(super) use tasks::{prepare_tasks, reset_task, task_call, user_top};
+pub(super) use tasks::{prepare_tasks, process_run, reset_task, task_call, user_top};
 pub use tasks::{writable_identity, TASK_PAGES};
 
 const COM1: u16 = 0x3F8;
@@ -78,44 +78,7 @@ unsafe impl Sync for IdtCell {}
 
 static IDT: IdtCell = IdtCell(UnsafeCell::new([IdtEntry::missing(); IDT_LEN]));
 
-global_asm!(
-    ".global aios_x86_64_timer_stub",
-    "aios_x86_64_timer_stub:",
-    "push rax",
-    "push rcx",
-    "push rdx",
-    "push r8",
-    "push r9",
-    "push r10",
-    "push r11",
-    "push rbp",
-    "mov rbp, rsp",
-    "and rsp, -16",
-    "sub rsp, 544",
-    "fxsave64 [rsp + 32]",
-    "cld",
-    "call aios_x86_64_timer_handler",
-    "fxrstor64 [rsp + 32]",
-    // Eight pushed words + RIP precede the interrupted CS.
-    "test eax, eax",
-    "jz 2f",
-    "cmp word ptr [rbp + 72], 0x1b",
-    "je aios_task_preempt",
-    "2:",
-    "mov rsp, rbp",
-    "pop rbp",
-    "pop r11",
-    "pop r10",
-    "pop r9",
-    "pop r8",
-    "pop rdx",
-    "pop rcx",
-    "pop rax",
-    "iretq",
-    ".global aios_x86_64_spurious_stub",
-    "aios_x86_64_spurious_stub:",
-    "iretq",
-);
+// The IRQ stub and CPL3 gates share the register layout in x86_64/entry.S.
 
 extern "C" {
     fn aios_x86_64_timer_stub();

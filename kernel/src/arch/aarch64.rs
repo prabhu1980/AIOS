@@ -6,7 +6,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use super::TaskExit;
 mod tasks;
-pub(super) use tasks::{prepare_tasks, reset_task, task_call, user_top};
+pub(super) use tasks::{prepare_tasks, process_run, reset_task, task_call, user_top};
 pub use tasks::{writable_identity, TASK_PAGES};
 
 const UART_BASE: usize = 0x0900_0000;

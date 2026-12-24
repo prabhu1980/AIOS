@@ -1,4 +1,4 @@
-// Single privileged identity page shared by both private TTBR0 roots.
+// Single privileged identity page shared by all private TTBR0 roots.
 // SP_EL1 points at the slot's private EL1-only frame while this VBAR is live.
 // No calls to Rust, nor accesses outside these two pages, under a task TTBR.
 .text
@@ -29,8 +29,8 @@ aios_aa64_task_vectors:
     isb
 .endm
 
-// x0 frame, x1 private root, x2 entry, x3 stack, x4 input, x5 reserved
-// address (Probe only), x6 timer budget. The caller provides exclusive ownership.
+// x0 private frame, x1 private root, x2 timer budget. The dispatcher supplied
+// a checked initial context or a previously suspended EL0 register file.
 .global aios_aa64_enter
 aios_aa64_enter:
     mrs x7, daif
@@ -56,72 +56,22 @@ aios_aa64_enter:
     mrs x7, cpacr_el1
     mrs x8, ttbr0_el1
     stp x7, x8, [sp, #208]
-    stp x1, x6, [sp, #224]
+    stp x1, x2, [sp, #224]
 
-    // EL0 has no TLS or SIMD state. Trap FP/SIMD at EL0, allow it at EL1.
+
+    // FPEN=01 permits EL1 FP/SIMD and traps EL0. Do not grant EL0
+    // scalable vector or matrix state on CPUs where those fields exist.
     bic x7, x7, #0x200000
     orr x7, x7, #0x100000
+    bic x7, x7, #0x30000
+    bic x7, x7, #0x3000000
     msr cpacr_el1, x7
-    msr tpidr_el0, xzr
     msr tpidrro_el0, xzr
-    msr sp_el0, x3
-    msr elr_el1, x2
-    mov x7, #0x340             // EL0t, IRQ enabled, D/A/F masked
-    msr spsr_el1, x7
-    adr x7, aios_aa64_task_vectors
-    msr vbar_el1, x7
-    isb
-    switch_root x1
+    b .Lrestore_user
 
-    mov x0, x4
-    mov x1, x5
-    mov x2, xzr
-    mov x3, xzr
-    mov x4, xzr
-    mov x5, xzr
-    mov x6, xzr
-    mov x7, xzr
-    mov x8, xzr
-    mov x9, xzr
-    mov x10, xzr
-    mov x11, xzr
-    mov x12, xzr
-    mov x13, xzr
-    mov x14, xzr
-    mov x15, xzr
-    mov x16, xzr
-    mov x17, xzr
-    mov x18, xzr
-    mov x19, xzr
-    mov x20, xzr
-    mov x21, xzr
-    mov x22, xzr
-    mov x23, xzr
-    mov x24, xzr
-    mov x25, xzr
-    mov x26, xzr
-    mov x27, xzr
-    mov x28, xzr
-    mov x29, xzr
-    mov x30, xzr
-    eret
-
-.Lsync:
-    mrs x1, esr_el1
-    mrs x2, far_el1
-    mrs x3, elr_el1
-    mrs x4, sp_el0
-    stp x0, x1, [sp]
-    stp x2, x3, [sp, #16]
-    mov x5, #1
-    stp x5, x4, [sp, #32]
-    ldr x8, [sp, #216]
-    switch_root x8
-    b .Lleave
-
-.Lirq:
-    // An IRQ may hit any user instruction. Save all general registers and
-    // the architectural exception return state before acknowledging it.
+// SP_EL1 is the frame base. Neither saving nor restoring the context
+// depends on a usable user stack. Store every GPR before using any.
+.macro save_user
     stp x0, x1, [sp, #256]
     stp x2, x3, [sp, #272]
     stp x4, x5, [sp, #288]
@@ -142,6 +92,26 @@ aios_aa64_enter:
     mrs x2, spsr_el1
     str x1, [sp, #504]
     str x2, [sp, #512]
+    mrs x1, sp_el0
+    mrs x2, tpidr_el0
+    str x1, [sp, #520]
+    str x2, [sp, #528]
+.endm
+
+.Lsync:
+    save_user
+    mrs x1, esr_el1
+    mrs x2, far_el1
+    str x1, [sp, #8]
+    str x2, [sp, #16]
+    mov x5, #1
+    str x5, [sp, #32]
+    ldr x8, [sp, #216]
+    switch_root x8
+    b .Lleave
+
+.Lirq:
+    save_user
     ldr x8, [sp, #216]
     switch_root x8
     mov x19, sp
@@ -157,15 +127,21 @@ aios_aa64_enter:
     cbz x0, .Lpreempt
     str x0, [sp, #232]
 
+.Lrestore_user:
     adr x7, aios_aa64_task_vectors
     msr vbar_el1, x7
     isb
     ldr x8, [sp, #224]
     switch_root x8
+    ldr x3, [sp, #520]
+    ldr x4, [sp, #528]
+    msr sp_el0, x3
+    msr tpidr_el0, x4
     ldr x1, [sp, #504]
     ldr x2, [sp, #512]
     msr elr_el1, x1
     msr spsr_el1, x2
+    clrex
     ldp x0, x1, [sp, #256]
     ldp x2, x3, [sp, #272]
     ldp x4, x5, [sp, #288]
@@ -188,6 +164,7 @@ aios_aa64_enter:
     mov x5, #2
     str x5, [sp, #32]
 .Lleave:
+    clrex
     ldp x7, x8, [sp, #176]
     msr sp_el0, x7
     msr vbar_el1, x8

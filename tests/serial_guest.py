@@ -93,7 +93,8 @@ class Probe:
         contexts = port = False
         pool = short = replay = counter = False
         proof = False
-        exited = handoff = armed = grounded = calibrated = False
+        exited = handoff = armed = grounded = calibrated = ready3 = processes = False
+        units = 0
         while time.monotonic() < deadline:
             line = self.read(deadline - time.monotonic())
             check(not line.startswith(("Synchronous Exception at ", "ASSERT [")), f"firmware fault: {line}")
@@ -117,6 +118,7 @@ class Probe:
             elif line.startswith("K2_CLOCK "):
                 m = re.fullmatch(r"K2_CLOCK intervals=10 counter_per_irq=([1-9]\d*) target_hz=100", line)
                 check(grounded and not counter and m, f"invalid K2 clock: {line}")
+                units = int(m[1])
                 counter = True
             elif line.startswith("MAP_SHORT "):
                 check(self.args.diagnostics and grounded and not short and not pool
@@ -125,23 +127,37 @@ class Probe:
             elif line.startswith("MAP_POOL "):
                 check(counter and not pool and not contexts, "unexpected frame pool installation")
                 if self.args.diagnostics:
-                    m = re.fullmatch(r"MAP_POOL source=final ordinary=(\d+),(\d+),(\d+),(\d+) reserve=(\d+) skipped=(\d+) task_pages=20", line)
+                    m = re.fullmatch(r"MAP_POOL source=final ordinary=(\d+),(\d+),(\d+),(\d+) reserve=(\d+) skipped=(\d+) task_pages=30", line)
                     check(short and m, f"missing pool evidence: {line}")
                     *ordinary, reserve, skipped = map(int, m.groups())
                     pages = [reserve, skipped, *ordinary]
                     check(sorted(set(pages)) == pages and all(pa > 0 and pa % 4096 == 0 for pa in pages),
                           f"invalid frame selection: {line}")
                 else:
-                    check(line == "MAP_POOL source=final ordinary=4 reserve=1 task_pages=20", f"bad pool: {line}")
+                    check(line == "MAP_POOL source=final ordinary=4 reserve=1 task_pages=30", f"bad pool: {line}")
                 pool = True
             elif line.startswith("K7_REPLAY "):
                 check(self.args.diagnostics and pool and not replay and not contexts and
                       line == "K7_REPLAY revoked=1 held=1 scrubbed=1 duplicate=refused reserve=intact frames=0 pinned=0",
                       f"invalid ownership trace: {line}")
                 replay = True
+            elif line.startswith("K3_READY "):
+                check(pool and not contexts and not ready3 and replay == self.args.diagnostics
+                      and line == "K3_READY slots=3 exits=3 q=4 t=20", f"incorrect process readiness: {line}")
+                ready3 = True
+            elif line.startswith("K3_PROCESS "):
+                m = re.fullmatch(r"K3_PROCESS preempted=3 blocked=3 resumed=3 cycles=1000 stale=1000 faults=([12]) denied=2 max_over=(\d+) limit=(\d+) ns=(\d+)", line)
+                check(ready3 and self.args.diagnostics and not processes and not protected and m,
+                      f"bad lifecycle order or evidence: {line}")
+                faults, over, limit, ns = map(int, m.groups())
+                check(faults == (1 if self.args.arch == "x86_64" else 2)
+                      and over <= limit == 4 * units and ns <= 40_000_100,
+                      f"unexpected fault count or overrun: {line}")
+                processes = True
+                print(f"K3 {self.args.arch} {line}", flush=True)
             elif line.startswith("PROTECT "):
                 m = re.fullmatch(r"PROTECT slot=([01]) code=(\d+) address=(\d+) preempt=(\d+) peer=([01])", line)
-                check(m and replay and self.args.diagnostics, "invalid protection evidence")
+                check(m and replay and processes and self.args.diagnostics, "invalid protection evidence")
                 slot, code, address, ticks, peer = map(int, m.groups())
                 x86 = self.args.arch == "x86_64"
                 expected = ((1 << 39) + (4 + 2*peer)*4096 - 8) if x86 else (0x21000 + 0x4000*peer - 16)
@@ -150,7 +166,7 @@ class Probe:
                 protected.add(slot)
                 print(f"K3 {self.args.arch} {line}", flush=True)
             elif line.startswith("CONTEXTS "):
-                check(grounded and pool and replay == self.args.diagnostics and not contexts and line == f"CONTEXTS arch={self.args.arch} slots=2", line)
+                check(grounded and pool and ready3 and processes == self.args.diagnostics and replay == self.args.diagnostics and not contexts and line == f"CONTEXTS arch={self.args.arch} slots=2", line)
                 contexts = True
             elif line.startswith("IRQ_PROOF "):
                 m = re.fullmatch(r"IRQ_PROOF captured=(\d+) late=(\d+) lost=0", line)

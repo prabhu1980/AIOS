@@ -30,18 +30,65 @@ impl Layout {
     }
 }
 
-/// Unique dispatch handle. Cannot be minted by cloning or reacquired on reset.
-/// Boot owns the only installation. Dispatch cannot change the loaded images.
+#[cfg(target_os = "uefi")]
+use crate::process::{Error, Id, Limit, Reading, Receipt, Table};
+
+/// Sole owner of the private address spaces. User programs cannot supply
+/// their own clock, resume PC, mappings or saved registers.
+#[cfg(target_os = "uefi")]
+pub struct ProcessBank {
+    layout: Layout,
+    table: Table,
+}
+
+#[cfg(target_os = "uefi")]
+impl ProcessBank {
+    pub fn install(
+        images: [Image; 2],
+        limit: Limit,
+        image_page: impl Fn(u64) -> bool,
+    ) -> Option<Self> {
+        let layout = Layout::checked(images)?;
+        let table = Table::new(crate::time::ticks(), limit).ok()?;
+        target::prepare_tasks(images, image_page).then_some(Self { layout, table })
+    }
+    pub fn create(&mut self, image: Image, entry: usize, input: u64) -> Result<Id, Error> {
+        self.table
+            .create(entry, image.len(), input, |i| target::reset_task(i, image))
+    }
+    pub fn run(&mut self, id: Id) -> Result<Receipt, Error> {
+        self.table.run(id, crate::time::ticks, target::process_run)
+    }
+    pub fn inspect(&mut self, id: Id) -> Result<Reading, Error> {
+        self.table.inspect(id)
+    }
+    pub fn wake(&mut self, id: Id) -> Result<(), Error> {
+        self.table.wake(id)
+    }
+    pub fn revoke(&mut self, id: Id) -> Result<(), Error> {
+        self.table.revoke(id)
+    }
+    pub fn reclaim(&mut self, id: Id) -> Result<(), Error> {
+        // Restore the immutable startup image and wipe all private state.
+        // Slot two is inaccessible after handoff.
+        let images = self.layout.images;
+        self.table.reclaim(id, |i| {
+            target::reset_task(i, images.get(i).unwrap_or(&images[0]))
+        })
+    }
+    /// One-way handoff. A failed boot must never release a live bank.
+    pub fn into_workers(self) -> Option<DispatchBank> {
+        self.table.is_drained().then_some(DispatchBank(self.layout))
+    }
+}
+
+/// Unique fixed-image handle for the original one-shot service. Its methods
+/// cannot run concurrently with, reset, or resume a live process.
 #[cfg(target_os = "uefi")]
 pub struct DispatchBank(Layout);
 
 #[cfg(target_os = "uefi")]
 impl DispatchBank {
-    pub fn install(images: [Image; 2], image_page: impl Fn(u64) -> bool) -> Option<Self> {
-        let layout = Layout::checked(images)?;
-        target::prepare_tasks(images, image_page).then_some(Self(layout))
-    }
-
     pub fn reset(&mut self, slot: usize) -> bool {
         self.0
             .images

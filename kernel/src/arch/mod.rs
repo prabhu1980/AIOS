@@ -12,7 +12,7 @@ mod x86_64;
 #[cfg(any(test, target_os = "uefi"))]
 mod dispatch;
 #[cfg(target_os = "uefi")]
-pub use dispatch::{DispatchBank, Image};
+pub use dispatch::{DispatchBank, Image, ProcessBank};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TaskExit {

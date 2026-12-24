@@ -122,6 +122,11 @@ pub struct Table {
 }
 
 impl Table {
+    /// Ownership transfers only when all contexts have been scrubbed.
+    pub fn is_drained(&self) -> bool {
+        self.valid && self.slots.iter().all(|s| s.phase == Phase::Free)
+    }
+
     pub fn new(origin: u64, limit: Limit) -> Result<Self, Error> {
         Ok(Self {
             bank: crate::vitality::fresh_seal().ok_or(Error::Capacity)?,

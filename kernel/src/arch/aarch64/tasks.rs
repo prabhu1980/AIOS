@@ -1,11 +1,11 @@
-//! Two bounded EL0 workers for single-CPU QEMU virt after ExitBootServices.
+//! Three bounded EL0 contexts for single-CPU QEMU virt after ExitBootServices.
 //!
 //! Each slot owns ten image-resident 4 KiB frames. Its TTBR0 maps only
 //! four pages: private user RX and RW/NX stack, privileged RX trampoline
 //! and privileged RW/NX exception frame. Both stack neighbours are invalid.
 //! No kernel RAM direct map, MMIO or page tables are present at EL0.
 
-use super::super::Image;
+use super::super::{Image, ProcessStop};
 use super::TaskExit;
 use core::arch::{asm, global_asm};
 use core::cell::UnsafeCell;
@@ -16,20 +16,32 @@ global_asm!(include_str!("transition.S"));
 extern "C" {
     static aios_aa64_task_vectors: u8;
     static aios_aa64_task_vectors_end: u8;
-    fn aios_aa64_enter(
-        frame: *mut Page,
-        root: u64,
-        entry: u64,
-        sp: u64,
-        input: u64,
-        reserved: u64,
-        budget: u64,
-    );
+    fn aios_aa64_enter(frame: *mut Page, root: u64, budget: u64);
 }
 
 const PAGE: u64 = 4096;
 const CODE: u64 = 0x1_0000;
-const STACK: [u64; 2] = [0x2_0000, 0x2_4000];
+const SLOTS: usize = 3;
+const STACK: [u64; SLOTS] = [0x2_0000, 0x2_4000, 0x2_8000];
+
+// transition.S byte offsets divided by eight. EL1 scratch occupies words
+// 0..32. Only the frame's own slot can restore its saved EL0 registers.
+const ESR: usize = 1;
+const FAR: usize = 16 / 8;
+const REASON: usize = 32 / 8;
+const X0: usize = 256 / 8;
+const PC: usize = 504 / 8;
+const PSTATE: usize = 512 / 8;
+const SP: usize = 520 / 8;
+// Word 66 holds TPIDR_EL0. Words 67 onward belong to Rust.
+const PHASE: usize = 67;
+const EXTENT: usize = 68;
+const FRESH: u64 = 0;
+const BLOCKED: u64 = 1;
+const PREEMPTED: u64 = 2;
+const TERMINAL: u64 = 3;
+const EL0T: u64 = 0x340; // IRQ enabled, D/A/F masked
+const NZCV: u64 = 0xf000_0000;
 const SLICE: u64 = 2;
 const TABLE: u64 = 3;
 const USER: u64 = 1 << 6;
@@ -74,7 +86,7 @@ struct Slot {
     frame: Page,
 }
 
-pub const TASK_PAGES: usize = core::mem::size_of::<[Slot; 2]>() / PAGE as usize;
+pub const TASK_PAGES: usize = core::mem::size_of::<[Slot; SLOTS]>() / PAGE as usize;
 
 impl Slot {
     const EMPTY: Self = Self {
@@ -111,6 +123,7 @@ impl Slot {
 
     fn reset(&mut self, image: Image) {
         self.frame.scrub();
+        self.frame.0[EXTENT] = core::mem::size_of_val(image) as u64;
         self.stack.scrub();
         self.code.0.fill(0);
         // SAFETY: the bounded immutable image fits this exclusive
@@ -133,33 +146,120 @@ impl Slot {
         }
     }
 
-    fn run(&mut self, index: usize, offset: u64, input: u64) -> TaskExit {
-        let sp = user_top(index);
+    fn start(&mut self, index: usize, offset: u64, input: u64) -> bool {
+        let f = &mut self.frame.0;
+        if f[PHASE] != FRESH || offset % 16 != 0 || offset >= f[EXTENT] {
+            return false;
+        }
+        f[X0] = input;
+        f[PC] = CODE + offset;
+        f[PSTATE] = EL0T;
+        f[SP] = user_top(index);
+        true
+    }
+
+    fn valid_saved_state(&self, index: usize) -> bool {
+        let f = &self.frame.0;
+        (CODE..CODE + f[EXTENT]).contains(&f[PC])
+            && f[PC] & 3 == 0
+            && f[PSTATE] & !NZCV == EL0T
+            && (STACK[index] + 16..=user_top(index)).contains(&f[SP])
+            && f[SP] & 15 == 0
+    }
+
+    fn enter(&mut self, budget: u64) {
         let root = self.root.pa();
-        // SAFETY: Exclusive slot, page alignment/attributes and CPU regime
-        // checked at preparation. The dispatcher checked the entry range.
-        // The trampoline restores EL1 TTBR, VBAR, stack and IRQ masks.
-        unsafe {
-            aios_aa64_enter(&mut self.frame, root, CODE + offset, sp, input, 0, SLICE);
+        self.frame.0[REASON] = 0;
+        // SAFETY: The slot and its aligned frame are exclusive under BUSY.
+        // Fresh and resumed entries validate PC, state and stack before ERET.
+        // The trampoline restores EL1 TTBR, VBAR, stack and access controls.
+        unsafe { aios_aa64_enter(&mut self.frame, root, budget) };
+    }
+
+    fn fault(&self) -> (u64, u64) {
+        let f = &self.frame.0;
+        let address = if matches!(f[ESR] >> 26, 0x20 | 0x24) {
+            f[FAR]
+        } else {
+            f[PC]
+        };
+        (f[ESR], address)
+    }
+
+    fn run(&mut self, index: usize, offset: u64, input: u64) -> TaskExit {
+        if !self.start(index, offset, input) {
+            return TaskExit::Unavailable;
         }
-        // transition.S frame words 0..5: x0, ESR, FAR, PC, reason, SP_EL0.
-        let [value, esr, far, pc, reason, user_sp, ..] = self.frame.0;
-        self.frame.scrub();
-        match reason {
+        self.enter(SLICE);
+        let f = &self.frame.0;
+        let result = match f[REASON] {
             2 => TaskExit::Preempted,
-            1 if esr >> 26 == 0x15 && esr & 0xffff == 0 && pc == CODE + 16 && user_sp == sp => {
-                TaskExit::Returned(value)
+            1 if f[ESR] >> 26 == 0x15
+                && f[ESR] & 0xffff == 0
+                && f[PC] == CODE + 16
+                && f[SP] == user_top(index) =>
+            {
+                TaskExit::Returned(f[X0])
             }
-            1 => TaskExit::Fault {
-                code: esr,
-                address: if matches!(esr >> 26, 0x20 | 0x24) {
-                    far
-                } else {
-                    pc
-                },
-            },
+            1 => {
+                let (code, address) = self.fault();
+                TaskExit::Fault { code, address }
+            }
             _ => TaskExit::Unavailable,
+        };
+        // A legacy call is always one-shot, even when interrupted.
+        let extent = f[EXTENT];
+        self.frame.scrub();
+        self.frame.0[EXTENT] = extent;
+        result
+    }
+
+    fn process(&mut self, index: usize, start: Option<(u64, u64)>, slice: u8) -> ProcessStop {
+        match start {
+            Some((offset, input)) => {
+                if !self.start(index, offset, input) {
+                    return ProcessStop::Unavailable;
+                }
+            }
+            None => {
+                if !matches!(self.frame.0[PHASE], BLOCKED | PREEMPTED)
+                    || !self.valid_saved_state(index)
+                {
+                    return ProcessStop::Unavailable;
+                }
+                // The bottom word is explicitly reserved by the process ABI.
+                if self.frame.0[PHASE] == PREEMPTED {
+                    self.stack.0[0] = 1;
+                }
+            }
         }
+
+        self.enter(u64::from(slice));
+        let f = &self.frame.0;
+        let value = f[X0];
+        let result = match (f[REASON], f[ESR] >> 26, f[ESR] & 0xffff) {
+            (2, _, _) if self.valid_saved_state(index) => {
+                self.frame.0[PHASE] = PREEMPTED;
+                return ProcessStop::Preempted;
+            }
+            (1, 0x15, 1) if self.valid_saved_state(index) => {
+                self.frame.0[PHASE] = BLOCKED;
+                return ProcessStop::Blocked(value);
+            }
+            // Only the exact worker return site supports the original ABI.
+            (1, 0x15, 0) if f[PC] == CODE + 16 && f[SP] == user_top(index) => {
+                ProcessStop::Exited(value)
+            }
+            (1, 0x15, 2) if f[SP] == user_top(index) => ProcessStop::Exited(value),
+            (1, _, _) => {
+                let (code, address) = self.fault();
+                ProcessStop::Fault { code, address }
+            }
+            _ => ProcessStop::Unavailable,
+        };
+        self.frame.scrub();
+        self.frame.0[PHASE] = TERMINAL;
+        result
     }
 }
 
@@ -223,15 +323,15 @@ fn supported() -> bool {
         && crate::watchdog::irq_ticks() >= 11
 }
 
-struct Pool(UnsafeCell<[Slot; 2]>);
+struct Pool(UnsafeCell<[Slot; SLOTS]>);
 // SAFETY: Only with_slots dereferences this cell, under BUSY. IRQs operate
 // on watchdog atomics, never the Rust slot references.
 unsafe impl Sync for Pool {}
-static POOL: Pool = Pool(UnsafeCell::new([Slot::EMPTY, Slot::EMPTY]));
+static POOL: Pool = Pool(UnsafeCell::new([const { Slot::EMPTY }; SLOTS]));
 static BUSY: AtomicBool = AtomicBool::new(false);
 static READY: AtomicBool = AtomicBool::new(false);
 
-fn with_slots<T>(f: impl FnOnce(&mut [Slot; 2]) -> T) -> Option<T> {
+fn with_slots<T>(f: impl FnOnce(&mut [Slot; SLOTS]) -> T) -> Option<T> {
     if BUSY.swap(true, Ordering::Acquire) {
         return None;
     }
@@ -241,7 +341,7 @@ fn with_slots<T>(f: impl FnOnce(&mut [Slot; 2]) -> T) -> Option<T> {
     Some(result)
 }
 
-/// Install both private roots only after the kernel timer is known live.
+/// Install all private roots only after the kernel timer is known live.
 pub(in crate::arch) fn prepare_tasks(images: [Image; 2], image_page: impl Fn(u64) -> bool) -> bool {
     if !supported() {
         return false;
@@ -260,8 +360,8 @@ pub(in crate::arch) fn prepare_tasks(images: [Image; 2], image_page: impl Fn(u64
         {
             return false;
         }
-        // Require every page in both slots to be loader-owned before
-        // constructing either root. The frame alias indexes L1 entry 1.
+        // Require every page in all slots to be loader-owned before
+        // constructing any root. The frame alias indexes L1 entry 1.
         for slot in slots.iter() {
             if !PRIVILEGED_WINDOW.contains(&slot.frame.pa()) {
                 return false;
@@ -274,7 +374,11 @@ pub(in crate::arch) fn prepare_tasks(images: [Image; 2], image_page: impl Fn(u64
             }
         }
         for (index, slot) in slots.iter_mut().enumerate() {
-            slot.build(index, start, images[index]);
+            slot.build(
+                index,
+                start,
+                images.get(index).copied().unwrap_or(images[0]),
+            );
         }
         READY.store(true, Ordering::Release);
         true
@@ -284,7 +388,11 @@ pub(in crate::arch) fn prepare_tasks(images: [Image; 2], image_page: impl Fn(u64
 
 /// Wipe the chosen task's data and reload its immutable worker.
 pub(in crate::arch) fn reset_task(index: usize, image: Image) -> bool {
-    if index >= 2 || !READY.load(Ordering::Acquire) {
+    if index >= SLOTS
+        || image.is_empty()
+        || core::mem::size_of_val(image) > PAGE as usize
+        || !READY.load(Ordering::Acquire)
+    {
         return false;
     }
     with_slots(|slots| slots[index].reset(image)).is_some()
@@ -296,6 +404,19 @@ pub(in crate::arch) fn task_call(index: usize, offset: u64, input: u64) -> TaskE
         return TaskExit::Unavailable;
     }
     with_slots(|slots| slots[index].run(index, offset, input)).unwrap_or(TaskExit::Unavailable)
+}
+
+/// The checked dispatcher owns the slot lifetime and wake policy.
+pub(in crate::arch) fn process_run(
+    slot: usize,
+    start: Option<(u64, u64)>,
+    slice: u8,
+) -> ProcessStop {
+    if slot >= SLOTS || !(1..=3).contains(&slice) || !READY.load(Ordering::Acquire) || !supported()
+    {
+        return ProcessStop::Unavailable;
+    }
+    with_slots(|slots| slots[slot].process(slot, start, slice)).unwrap_or(ProcessStop::Unavailable)
 }
 
 #[no_mangle]
