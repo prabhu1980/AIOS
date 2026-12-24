@@ -21,31 +21,12 @@ fi
 cp "$VARS_SRC" "$FW/OVMF_VARS.fd"
 chmod u+w "$FW/OVMF_VARS.fd"
 
-cargo build -p aios-boot --release --target x86_64-unknown-uefi --offline --frozen
+build_guest x86_64-unknown-uefi
 make_esp "$IMG" "$ROOT/target/x86_64-unknown-uefi/release/aios-boot.efi" "BOOTX64.EFI"
 
-rm -f "$LOG"
-qemu-system-x86_64 \
+run_guest x86_64 "$LOG" qemu-system-x86_64 \
   -machine q35 -m 256M \
   -drive if=pflash,format=raw,readonly=on,file="$CODE" \
   -drive if=pflash,format=raw,file="$FW/OVMF_VARS.fd" \
   -drive if=none,id=esp,format=raw,file="$IMG" \
-  -device virtio-blk-pci,drive=esp \
-  -display none -serial file:"$LOG" -monitor none -no-reboot \
-  >/dev/null 2>"$OUT/qemu-x86_64${SUFFIX}.err" &
-pid=$!
-
-if ! wait_for_complete "$LOG" "$pid" 40; then
-  kill "$pid" 2>/dev/null || true
-  wait "$pid" 2>/dev/null || true
-  echo "x86_64 QEMU boot did not complete" >&2
-  cat "$LOG" >&2 || true
-  cat "$OUT/qemu-x86_64${SUFFIX}.err" >&2 || true
-  exit 1
-fi
-
-kill "$pid" 2>/dev/null || true
-wait "$pid" 2>/dev/null || true
-require_markers "$LOG"
-echo "x86_64 QEMU seed loop verified"
-cat "$LOG"
+  -device virtio-blk-pci,drive=esp

@@ -4,7 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
-description = "Cycle 2 seed runtime: sample entity, supervisor, storage, console"
+description = "Retained AIOS supervisor, coordinating mind and diagnostic fixtures"
+
+[features]
+diagnostics = []
 
 [lib]
 name = "aios_runtime"

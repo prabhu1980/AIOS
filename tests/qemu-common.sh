@@ -1,5 +1,16 @@
 #!/usr/bin/env bash
-# Shared helpers for Cycle 2 QEMU boots.
+# Shared build and serial probes for normal and diagnostic QEMU boots.
+
+build_guest() {
+  local target="$1"
+  local features=()
+  if [[ "${AIOS_DIAGNOSTICS:-0}" == 1 ]]; then
+    features=(--features diagnostics)
+  fi
+  AIOS_BUILD_ID="$(git rev-parse --short=12 HEAD)"
+  export AIOS_BUILD_ID
+  cargo build -p aios-boot "${features[@]}" --release --target "$target" --offline --frozen
+}
 
 require_markers() {
   local log="$1"
@@ -89,30 +100,31 @@ make_esp() {
   work="$(mktemp -d)"
   mkdir -p "$work/EFI/BOOT" "$work/EFI/AIOS"
   cp "$efi_src" "$work/EFI/BOOT/$efi_dst"
-  # Slot B is reserved; Cycle 1 copies the same image so the A/B layout exists.
+  # Slot B is a layout placeholder. These tests boot only slot A.
   cp "$efi_src" "$work/EFI/AIOS/BOOTB.EFI"
   rm -f "$image"
   dd if=/dev/zero of="$image" bs=1M count=64 status=none
   mkfs.vfat -F 32 "$image" >/dev/null
   mcopy -i "$image" -s "$work/EFI" ::/
   rm -rf "$work"
+  sha256sum "$efi_src" "$image"
 }
 
-wait_for_complete() {
-  local log="$1"
-  local pid="$2"
-  local seconds="$3"
-  local i
-  for i in $(seq 1 "$seconds"); do
-    if [[ -f "$log" ]] && grep -F -q "AIOS_CYCLE35_GROUNDED" "$log"; then
-      return 0
-    fi
-    if ! kill -0 "$pid" 2>/dev/null; then
-      return 1
-    fi
-    sleep 1
-  done
-  return 1
+run_guest() {
+  local arch="$1" log="$2"
+  shift 2
+  local options=()
+  if [[ "${AIOS_DIAGNOSTICS:-0}" == 1 ]]; then
+    options=(--diagnostics)
+  fi
+  if ! python3 "$ROOT/tests/serial_guest.py" --arch "$arch" --log "$log" \
+      --build "$AIOS_BUILD_ID" "${options[@]}" -- "$@"; then
+    tail -n 40 "$log" "${log%.log}.err" >&2 || true
+    return 1
+  fi
+  if [[ "${AIOS_DIAGNOSTICS:-0}" == 1 ]]; then
+    require_markers "$log"
+  fi
 }
 
 run_suffix() {

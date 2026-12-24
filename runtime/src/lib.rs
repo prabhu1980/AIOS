@@ -8,6 +8,8 @@
 #![forbid(unsafe_code)]
 
 pub mod console;
+pub mod continuity;
+pub mod handoff;
 pub mod kernel_api;
 pub mod manas_loop;
 pub mod platform;

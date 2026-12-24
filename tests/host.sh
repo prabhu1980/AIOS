@@ -19,11 +19,8 @@ unit L3 -p aios-manomaya --lib -- --skip full_l1_l2_l3_union
 unit pairs -p aios-runtime --test layer_pairs
 echo "=== L1 + L2 + L3 and full regression ==="
 cargo test --workspace --exclude aios-boot --offline --frozen
-echo "=== 3.5R reproduction only. All nine known failures must be observed ==="
-if cargo test --workspace --exclude aios-boot --offline --frozen --no-fail-fast -- --ignored >"$report" 2>&1; then
-  echo "Re-evaluate the baseline. No failures surfaced." >&2
+echo "=== All 3.5R regressions must run in the normal suite ==="
+if git grep -En '#\[ignore([^a-z_]|$)' -- '*/src/*.rs' '*/tests/*.rs'; then
+  echo "A layer test is disabled" >&2
   exit 1
 fi
-grep -E '^test .* \.\.\. FAILED$' "$report"
-test "$(grep -cE '^test .* \.\.\. FAILED$' "$report")" = 9
-test "$(grep -cE '^thread .*panicked at' "$report")" = 9

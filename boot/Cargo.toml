@@ -4,7 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
-description = "UEFI A/B boot stub for AIOS Cycle 2"
+description = "AIOS UEFI handoff and persistent serial service"
+
+[features]
+diagnostics = ["aios-runtime/diagnostics"]
 
 [[bin]]
 name = "aios-boot"

@@ -23,41 +23,19 @@ if [[ -f "$VARS_SRC" ]]; then
   chmod u+w "$FW/AAVMF_VARS.fd"
 fi
 
-cargo build -p aios-boot --release --target aarch64-unknown-uefi --offline --frozen
+build_guest aarch64-unknown-uefi
 make_esp "$IMG" "$ROOT/target/aarch64-unknown-uefi/release/aios-boot.efi" "BOOTAA64.EFI"
 
-rm -f "$LOG"
 if [[ -f "$FW/AAVMF_VARS.fd" && -f "$CODE" && "$CODE" == *AAVMF* ]]; then
-  qemu-system-aarch64 \
-    -machine virt -cpu cortex-a72 -m 512M \
-    -drive if=pflash,format=raw,readonly=on,file="$CODE" \
-    -drive if=pflash,format=raw,file="$FW/AAVMF_VARS.fd" \
-    -drive if=none,id=esp,format=raw,file="$IMG" \
-    -device virtio-blk-device,drive=esp \
-    -display none -serial file:"$LOG" -monitor none -no-reboot \
-    >/dev/null 2>"$OUT/qemu-aarch64${SUFFIX}.err" &
+  firmware=(
+    -drive if=pflash,format=raw,readonly=on,file="$CODE"
+    -drive if=pflash,format=raw,file="$FW/AAVMF_VARS.fd"
+  )
 else
-  qemu-system-aarch64 \
-    -machine virt -cpu cortex-a72 -m 512M \
-    -bios "$CODE" \
-    -drive if=none,id=esp,format=raw,file="$IMG" \
-    -device virtio-blk-device,drive=esp \
-    -display none -serial file:"$LOG" -monitor none -no-reboot \
-    >/dev/null 2>"$OUT/qemu-aarch64${SUFFIX}.err" &
-fi
-pid=$!
-
-if ! wait_for_complete "$LOG" "$pid" 60; then
-  kill "$pid" 2>/dev/null || true
-  wait "$pid" 2>/dev/null || true
-  echo "AArch64 QEMU boot did not complete" >&2
-  cat "$LOG" >&2 || true
-  cat "$OUT/qemu-aarch64${SUFFIX}.err" >&2 || true
-  exit 1
+  firmware=(-bios "$CODE")
 fi
 
-kill "$pid" 2>/dev/null || true
-wait "$pid" 2>/dev/null || true
-require_markers "$LOG"
-echo "AArch64 QEMU seed loop verified"
-cat "$LOG"
+run_guest aarch64 "$LOG" qemu-system-aarch64 \
+  -machine virt -cpu cortex-a72 -m 512M "${firmware[@]}" \
+  -drive if=none,id=esp,format=raw,file="$IMG" \
+  -device virtio-blk-device,drive=esp

@@ -1,0 +1,704 @@
+//! One retained, single-core service. No firmware callbacks, dynamic allocation or model.
+//! A serial frame is a local observation. It can only ask the two fixed workers to
+//! transform a number. Operator controls are handled outside the ordinary focus queue.
+
+use aios_contracts::{
+    BootSlot, CadenceBand, EffectorKind, EntityId, EpistemicSource, FlowMeta, IpcMessage, IpcOp,
+    LadderOutcome, SensoryChannel, SensoryEvent, Signal, SignalKind, SlotHealth,
+};
+use aios_kernel::{CallerContext, Kernel, VitalityAuthority};
+use aios_manomaya::{
+    EffectError, EffectOutcome, IntentProposal, KarmendriyaPort, ManasEngine, SamkalpaOutcome,
+};
+use aios_vijnanamaya::{
+    kala::SampledTick,
+    niscaya::{DiscernedEntity, FaultKind},
+    BuddhiEngine,
+};
+use core::{fmt::Write, num::NonZeroU32};
+
+type Supervisor = BuddhiEngine<CallerContext, VitalityAuthority>;
+const CLIENT: EntityId = EntityId(800);
+const WORKER: EntityId = EntityId(801);
+const PEER: EntityId = EntityId(802);
+const BACKUP: EntityId = EntityId(803);
+const BAND: CadenceBand = CadenceBand::Reflex;
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Error {
+    Admission,
+    Time,
+    Supervisor,
+    Evidence,
+    Transport,
+    Correlation,
+    Recovery,
+    Output,
+}
+
+impl From<core::fmt::Error> for Error {
+    fn from(_: core::fmt::Error) -> Self {
+        Self::Output
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Command {
+    Request(u8, u32),
+    Stop,
+    Resume,
+    Status,
+    Reject,
+    #[cfg(any(test, feature = "diagnostics"))]
+    Stall(bool),
+}
+
+#[derive(Default)]
+struct Console {
+    data: [u8; 9],
+    len: usize,
+    discard: bool,
+}
+
+impl Console {
+    fn push(&mut self, byte: u8) -> Option<Command> {
+        if byte == b'!' {
+            self.len = 0;
+            self.discard = false;
+            return Some(Command::Stop);
+        }
+        if byte != b'\n' && byte != b'\r' {
+            if self.len == self.data.len() {
+                self.discard = true;
+            } else {
+                self.data[self.len] = byte;
+                self.len += 1;
+            }
+            return None;
+        }
+        let frame = &self.data[..self.len];
+        self.len = 0;
+        if core::mem::take(&mut self.discard) {
+            return Some(Command::Reject);
+        }
+        Some(match frame {
+            b"" => return None,
+            b"?" => Command::Status,
+            b"R" => Command::Resume,
+            #[cfg(any(test, feature = "diagnostics"))]
+            b"F" | b"X" => Command::Stall(frame == b"X"),
+            [lane @ (b'Q' | b'P' | b'B'), digits @ ..]
+                if digits.len() == 8 && digits.iter().all(u8::is_ascii_hexdigit) =>
+            {
+                let n = digits
+                    .iter()
+                    .fold(0, |n, b| (n << 4) | (*b as char).to_digit(16).unwrap_or(0));
+                Command::Request(*lane, n)
+            }
+            _ => Command::Reject,
+        })
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Health {
+    Ready,
+    #[cfg_attr(not(any(test, feature = "diagnostics")), allow(dead_code))]
+    Withheld {
+        fatal: bool,
+        earliest: u64,
+    },
+    Recovering {
+        earliest: u64,
+    },
+    Contained,
+}
+
+#[derive(Clone, Copy)]
+struct Transfer {
+    from: EntityId,
+    to: EntityId,
+    op: IpcOp,
+    word: u64,
+    trace: u64,
+}
+
+impl Transfer {
+    fn issue(
+        b: &mut Supervisor,
+        k: &mut Kernel,
+        from: EntityId,
+        to: EntityId,
+        op: IpcOp,
+        word: u64,
+        seq: u64,
+    ) -> Result<Self, Error> {
+        let (_, capability) = b.caller(from).ok_or(Error::Admission)?;
+        let msg = IpcMessage {
+            capability,
+            from,
+            to,
+            op,
+            flow: FlowMeta::new(BAND, seq, from),
+            stream: None,
+            word,
+        };
+        // L1 assigns the actual mailbox trace independently of the decision number.
+        let trace = b
+            .spanda_send(k, msg, NonZeroU32::MIN)
+            .map_err(|_| Error::Transport)?;
+        Ok(Self {
+            from,
+            to,
+            op,
+            word,
+            trace,
+        })
+    }
+    fn verify(self, s: Signal) -> Result<Signal, Error> {
+        if s.flow.source_entity != self.from
+            || s.destination != self.to
+            || s.kind != SignalKind::Ipc(self.op)
+            || s.flow.trace_id != self.trace
+            || s.flow.cadence_band != BAND
+            || s.word != self.word
+            || s.stream.is_some()
+        {
+            return Err(Error::Correlation);
+        }
+        Ok(s)
+    }
+    fn receive(self, b: &mut Supervisor, k: &mut Kernel) -> Result<Signal, Error> {
+        self.verify(b.spanda_recv(k, self.to).map_err(|_| Error::Transport)?)
+    }
+}
+
+struct Port<'a> {
+    b: &'a mut Supervisor,
+    k: &'a mut Kernel,
+    target: EntityId,
+    issued: Option<Transfer>,
+}
+
+impl KarmendriyaPort for Port<'_> {
+    fn speak(
+        &mut self,
+        entity: EntityId,
+        band: CadenceBand,
+        seq: u64,
+        word: u64,
+    ) -> Result<(), EffectError> {
+        if entity != CLIENT || band != BAND || self.issued.is_some() {
+            return Err(EffectError::PortRejected);
+        }
+        self.issued = Some(
+            Transfer::issue(self.b, self.k, entity, self.target, IpcOp::Ping, word, seq)
+                .map_err(|_| EffectError::PortRejected)?,
+        );
+        Ok(())
+    }
+    fn route(&mut self, _: EntityId, _: CadenceBand, _: u64, _: u64) -> Result<(), EffectError> {
+        Err(EffectError::PortRejected)
+    }
+    fn spawn(&mut self, _: EntityId, _: u64) -> Result<EntityId, EffectError> {
+        Err(EffectError::PortRejected)
+    }
+}
+
+struct Pending {
+    seq: u64,
+    decision: u64,
+    generation: u32,
+    request: Transfer,
+}
+
+impl Pending {
+    // A worker can only act on a request actually received from L1.
+    fn respond(&self, b: &mut Supervisor, k: &mut Kernel) -> Result<Transfer, Error> {
+        let received = self.request.receive(b, k)?;
+        let delta = match received.destination {
+            WORKER => 1,
+            PEER => 2,
+            _ => return Err(Error::Correlation),
+        };
+        Transfer::issue(
+            b,
+            k,
+            received.destination,
+            CLIENT,
+            IpcOp::Pong,
+            received.word + delta,
+            self.seq,
+        )
+    }
+}
+
+pub struct Service {
+    b: Supervisor,
+    mind: ManasEngine,
+    console: Console,
+    worker: DiscernedEntity,
+    fallback: DiscernedEntity,
+    health: Health,
+    generation: u32,
+    paused: bool,
+    tick: u64,
+    seq: u64,
+    decisions: u64,
+    completed: u64,
+    quiet: u64,
+    wakes: u64,
+    observed: u8,
+}
+
+impl Service {
+    pub fn start(k: &mut Kernel) -> Result<Self, Error> {
+        let mut b = Supervisor::new(k.mint_vitality().ok_or(Error::Admission)?);
+        for id in [CLIENT, WORKER, PEER] {
+            b.admit(k, id, 64).map_err(|_| Error::Admission)?;
+        }
+        Ok(Self {
+            b,
+            mind: ManasEngine::new(),
+            console: Console::default(),
+            worker: DiscernedEntity::new(WORKER),
+            fallback: DiscernedEntity::new(BACKUP),
+            health: Health::Ready,
+            generation: 1,
+            paused: false,
+            tick: 0,
+            seq: 0,
+            decisions: 0,
+            completed: 0,
+            quiet: 0,
+            wakes: 0,
+            observed: 0,
+        })
+    }
+
+    fn generation(&self, worker: EntityId) -> u32 {
+        if worker == WORKER {
+            self.generation
+        } else {
+            1
+        }
+    }
+
+    fn issue(&mut self, k: &mut Kernel, target: EntityId, n: u32) -> Result<Pending, Error> {
+        let seq = self.seq.checked_add(1).ok_or(Error::Evidence)?;
+        let event = SensoryEvent {
+            channel: SensoryChannel::Tvak,
+            source_entity: CLIENT,
+            band: BAND,
+            trace_id: seq,
+            word: u64::from(n),
+            tick: self.tick,
+            epistemic: EpistemicSource::Pratyaksha,
+            well_formed: true,
+        };
+        // The retained ingress entity is generation one. A restarted destination has
+        // its own generation which is checked again at completion.
+        let p = self
+            .mind
+            .perceive_witnessed(&event, 1, 1, self.tick)
+            .map_err(|_| Error::Evidence)?;
+        let focus = self
+            .mind
+            .step(false, false)
+            .focused
+            .ok_or(Error::Evidence)?;
+        if focus.trace_id != seq || focus.entity != CLIENT {
+            return Err(Error::Evidence);
+        }
+        let proposal = IntentProposal {
+            entity: p.source_entity,
+            effector: EffectorKind::Vak,
+            band: p.band,
+            vritti: p.vritti,
+            source: p.epistemic,
+            risk_override: None,
+            cost: 1,
+            trace_id: p.trace_id,
+            word: p.word,
+        };
+        let SamkalpaOutcome::Cleared(approved) =
+            self.mind.propose_from(&self.b, &p, 1, self.tick, proposal)
+        else {
+            return Err(Error::Evidence);
+        };
+        if approved.is_constrained() || *approved.proposal() != proposal {
+            return Err(Error::Evidence);
+        }
+        self.seq = seq;
+        self.decisions = self.decisions.checked_add(1).ok_or(Error::Evidence)?;
+        let mut port = Port {
+            b: &mut self.b,
+            k,
+            target,
+            issued: None,
+        };
+        let action = self
+            .mind
+            .execute_approved(approved, &mut port, 1, self.tick, &[], None)
+            .map_err(|_| Error::Transport)?;
+        if action != EffectOutcome::Spoken {
+            return Err(Error::Transport);
+        }
+        let request = port.issued.ok_or(Error::Transport)?;
+        Ok(Pending {
+            seq,
+            decision: self.decisions,
+            generation: self.generation(target),
+            request,
+        })
+    }
+
+    fn complete(
+        &mut self,
+        k: &mut Kernel,
+        out: &mut impl Write,
+        p: Pending,
+        reply: Transfer,
+    ) -> Result<(), Error> {
+        let s = reply.receive(&mut self.b, k)?;
+        let target = p.request.to;
+        let lane = if target == WORKER { 'Q' } else { 'P' };
+        if s.flow.source_entity != target
+            || s.destination != CLIENT
+            || s.word != p.request.word + if target == WORKER { 1 } else { 2 }
+            || s.kind != SignalKind::Ipc(IpcOp::Pong)
+            || self.generation(target) != p.generation
+        {
+            return Err(Error::Correlation);
+        }
+        self.completed += 1;
+        self.observed |= if target == WORKER { 1 } else { 2 };
+        if self.observed == 3 {
+            // Independent evidence of both services before any diagnostic fault.
+            self.b.record_slot_health(BootSlot::A, SlotHealth::Healthy);
+            self.observed |= 4;
+        }
+        writeln!(
+            out,
+            "REPLY lane={} input={} output={} seq={} decision={} gen={} sent={} recv={} tick={}",
+            lane,
+            p.request.word,
+            s.word,
+            p.seq,
+            p.decision,
+            p.generation,
+            p.request.trace,
+            reply.trace,
+            self.tick
+        )?;
+        Ok(())
+    }
+
+    fn request(
+        &mut self,
+        k: &mut Kernel,
+        out: &mut impl Write,
+        lane: u8,
+        n: u32,
+    ) -> Result<(), Error> {
+        if self.paused {
+            writeln!(out, "PAUSED")?;
+            return Ok(());
+        }
+        if lane != b'P' && self.health != Health::Ready {
+            writeln!(out, "UNAVAILABLE")?;
+            return Ok(());
+        }
+        let count = if lane == b'B' { 2 } else { 1 };
+        if self.b.credits(CLIENT) < count
+            || (lane != b'P' && self.b.credits(WORKER) == 0)
+            || (lane != b'Q' && self.b.credits(PEER) == 0)
+        {
+            writeln!(out, "DEFERRED")?;
+            return Ok(());
+        }
+        let first = self.issue(k, if lane == b'P' { PEER } else { WORKER }, n)?;
+        if lane == b'B' {
+            // Both real IPC requests are outstanding before either worker runs.
+            let second = self.issue(k, PEER, n)?;
+            let r2 = second.respond(&mut self.b, k)?;
+            let r1 = first.respond(&mut self.b, k)?;
+            self.complete(k, out, second, r2)?;
+            self.complete(k, out, first, r1)?;
+        } else {
+            let r = first.respond(&mut self.b, k)?;
+            self.complete(k, out, first, r)?;
+        }
+        Ok(())
+    }
+
+    fn recover(&mut self, k: &mut Kernel, out: &mut impl Write) -> Result<(), Error> {
+        match self
+            .b
+            .request_recovery(k, &mut self.worker, &mut self.fallback)
+        {
+            LadderOutcome::Waiting { .. } => (),
+            LadderOutcome::AwaitingProbe => {
+                let challenge = self.tick;
+                let ping = Transfer::issue(
+                    &mut self.b,
+                    k,
+                    PEER,
+                    WORKER,
+                    IpcOp::Ping,
+                    challenge,
+                    self.tick,
+                )?;
+                let input = ping.receive(&mut self.b, k)?;
+                let pong = Transfer::issue(
+                    &mut self.b,
+                    k,
+                    WORKER,
+                    PEER,
+                    IpcOp::Pong,
+                    input.word + 1,
+                    self.tick,
+                )?;
+                let reply = pong.receive(&mut self.b, k)?;
+                if !self
+                    .b
+                    .confirm_restart(k, &mut self.worker, reply, pong.trace, challenge + 1)
+                    || self.worker.generation() <= self.generation
+                {
+                    return Err(Error::Recovery);
+                }
+                self.generation = self.worker.generation();
+                self.health = Health::Ready;
+                writeln!(out, "RECOVERED gen={} tick={}", self.generation, self.tick)?;
+            }
+            LadderOutcome::Contained => {
+                self.health = Health::Contained;
+                writeln!(out, "CONTAINED gen={} tick={}", self.generation, self.tick)?;
+            }
+            _ => return Err(Error::Recovery),
+        }
+        Ok(())
+    }
+
+    fn status(&self, k: &Kernel, out: &mut impl Write) -> Result<(), Error> {
+        let queued: usize = [CLIENT, WORKER, PEER, BACKUP]
+            .into_iter()
+            .map(|id| k.pending_len(id))
+            .sum();
+        let reason = match self.health {
+            Health::Ready if self.generation == 1 => "ok",
+            Health::Ready => "restarted",
+            Health::Withheld { .. } => "stalled",
+            Health::Recovering { .. } => "recovering",
+            Health::Contained => "contained",
+        };
+        writeln!(out,"STATUS tick={} paused={} holders={} caps={} streams={} queued={} outstanding={} credits={} completed={} quiet={} wakes={} gen={} reason={}",
+            self.tick,u8::from(self.paused),k.holder_slots_in_use(),k.capability_slots_in_use(),k.stream_slots_in_use(),
+            queued,self.seq-self.completed,self.b.credits(CLIENT),self.completed,self.quiet,self.wakes,self.generation,reason)?;
+        Ok(())
+    }
+
+    fn control(&mut self, k: &mut Kernel, out: &mut impl Write, cmd: Command) -> Result<(), Error> {
+        match cmd {
+            Command::Stop => {
+                self.paused = true;
+                writeln!(out, "STOPPED")?;
+            }
+            Command::Resume => {
+                self.paused = false;
+                writeln!(out, "RESUMED")?;
+            }
+            Command::Status => self.status(k, out)?,
+            Command::Request(lane, n) => self.request(k, out, lane, n)?,
+            #[cfg(any(test, feature = "diagnostics"))]
+            Command::Stall(fatal) if self.health == Health::Ready && self.observed == 7 => {
+                self.health = Health::Withheld {
+                    fatal,
+                    earliest: self.tick.saturating_add(30),
+                };
+                writeln!(out, "STALLED")?;
+            }
+            #[cfg(any(test, feature = "diagnostics"))]
+            Command::Stall(_) => writeln!(out, "REJECTED")?,
+            Command::Reject => writeln!(out, "REJECTED")?,
+        }
+        Ok(())
+    }
+
+    /// One sampled IRQ wake. A complete frame uses at most two sends and two replies.
+    /// The caller only refreshes the watchdog after a successful foreground pulse.
+    pub fn pulse(
+        &mut self,
+        k: &mut Kernel,
+        now: u64,
+        mut read: impl FnMut() -> Option<u8>,
+        out: &mut impl Write,
+    ) -> Result<(), Error> {
+        if now <= self.tick {
+            return Err(Error::Time);
+        }
+        self.tick = now;
+        self.wakes += 1;
+        let at = SampledTick(now);
+        for id in [CLIENT, PEER, WORKER] {
+            if id == WORKER && self.health != Health::Ready {
+                continue;
+            }
+            // These are cooperative workers. Reach their idle poll and check the
+            // current caller before reporting progress. No interrupt pets a worker.
+            let (caller, _) = self.b.caller(id).ok_or(Error::Admission)?;
+            if !k.caller_is_live(caller) || k.pending_len(id) != 0 {
+                return Err(Error::Transport);
+            }
+            self.b
+                .record_heartbeat(id, &at)
+                .map_err(|_| Error::Supervisor)?;
+        }
+        let state = self
+            .b
+            .self_heal_cycle(k, &at, || {})
+            .map_err(|_| Error::Supervisor)?;
+        for id in state.expired.into_iter().flatten() {
+            if id != WORKER {
+                return Err(Error::Supervisor);
+            }
+            let Health::Withheld { fatal, earliest } = self.health else {
+                return Err(Error::Supervisor);
+            };
+            self.mind.forget_entity(WORKER);
+            self.worker.inject(if fatal {
+                FaultKind::Fatal
+            } else {
+                FaultKind::Persistent
+            });
+            if fatal {
+                self.fallback.inject(FaultKind::Fatal)
+            }
+            self.health = Health::Recovering { earliest };
+        }
+        if matches!(self.health,Health::Recovering{earliest} if now>=earliest) {
+            self.recover(k, out)?;
+        }
+        for _ in 0..16 {
+            let Some(byte) = read() else { break };
+            if let Some(cmd) = self.console.push(byte) {
+                return self.control(k, out, cmd);
+            }
+        }
+        self.quiet += 1;
+        self.mind.step(false, false);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn step(service: &mut Service, k: &mut Kernel, input: &str) -> String {
+        let now = service.tick + 1;
+        let mut bytes = input.bytes();
+        let mut out = String::new();
+        service
+            .pulse(k, now, || bytes.next(), &mut out)
+            .unwrap_or_else(|e| panic!("tick {now}, {input:?}: {e:?}"));
+        out
+    }
+
+    #[test]
+    fn j4_real_l1_assigns_both_legs_before_reverse_completion() {
+        let mut k = Kernel::new();
+        let mut s = Service::start(&mut k).unwrap();
+        let out = step(&mut s, &mut k, "Bffffffff\n");
+        assert_eq!(out,"REPLY lane=P input=4294967295 output=4294967297 seq=2 decision=2 gen=1 sent=2 recv=3 tick=1\nREPLY lane=Q input=4294967295 output=4294967296 seq=1 decision=1 gen=1 sent=1 recv=4 tick=1\n");
+        for _ in 0..700 {
+            assert!(step(&mut s, &mut k, "").is_empty());
+        }
+        assert!(step(&mut s, &mut k, "Q00000007\n").contains("input=7 output=8 seq=3"));
+        assert!(step(&mut s, &mut k, "?\n")
+            .contains("holders=3 caps=3 streams=0 queued=0 outstanding=0"));
+    }
+
+    #[test]
+    fn j4_two_distinct_worker_failures_leave_the_peer_live() {
+        let mut k = Kernel::new();
+        let mut s = Service::start(&mut k).unwrap();
+        let (original, _) = s.b.caller(WORKER).unwrap();
+        step(&mut s, &mut k, "B00000008\n");
+        for (fault, notice) in [("F\n", "RECOVERED gen=2"), ("X\n", "CONTAINED gen=2")] {
+            assert_eq!(step(&mut s, &mut k, fault), "STALLED\n");
+            assert!(step(&mut s, &mut k, "P0000000a\n").contains("lane=P input=10 output=12"));
+            let mut log = String::new();
+            for _ in 0..65 {
+                log.push_str(&step(&mut s, &mut k, ""));
+            }
+            assert!(log.starts_with(notice), "{log}");
+            assert!(!k.caller_is_live(original));
+            let q = step(&mut s, &mut k, "Q00000011\n");
+            if fault == "F\n" {
+                assert!(q.contains("gen=2"));
+                assert_eq!(k.holder_slots_in_use(), 3);
+            } else {
+                assert_eq!(q, "UNAVAILABLE\n");
+                assert_eq!(k.holder_slots_in_use(), 2);
+            }
+            assert!(step(&mut s, &mut k, "P00000003\n").contains("output=5"));
+        }
+    }
+
+    #[test]
+    fn stop_and_status_bypass_a_full_mind_even_during_a_partial_frame() {
+        let mut k = Kernel::new();
+        let mut s = Service::start(&mut k).unwrap();
+        assert!(step(&mut s, &mut k, "Q0000").is_empty());
+        for i in 0..11 {
+            s.mind
+                .perceive_event(&SensoryEvent {
+                    channel: SensoryChannel::Rasana,
+                    source_entity: CLIENT,
+                    band: BAND,
+                    trace_id: i + 1,
+                    word: i,
+                    tick: s.tick,
+                    epistemic: EpistemicSource::Pratyaksha,
+                    well_formed: true,
+                })
+                .unwrap();
+        }
+        assert_eq!(s.mind.focus().normal_count(), 11);
+        assert_eq!(step(&mut s, &mut k, "!"), "STOPPED\n");
+        assert_eq!(step(&mut s, &mut k, "Q0000000a\n"), "PAUSED\n");
+        assert!(step(&mut s, &mut k, "?\n").contains("paused=1"));
+        assert_eq!(s.completed, 0);
+        assert_eq!(s.mind.focus().normal_count(), 11);
+        assert_eq!(step(&mut s, &mut k, "R\n"), "RESUMED\n");
+    }
+
+    #[test]
+    fn partial_malformed_and_overlong_commands_cannot_issue_work() {
+        let mut k = Kernel::new();
+        let mut s = Service::start(&mut k).unwrap();
+        for input in ["Q12\n", "Q0000000g\n", "B000000000\n", "X\n"] {
+            assert_eq!(step(&mut s, &mut k, input), "REJECTED\n");
+        }
+        assert_eq!(s.seq, 0);
+        assert!(step(&mut s, &mut k, "Q000").is_empty());
+        assert!(step(&mut s, &mut k, "0000A\n").contains("input=10 output=11"));
+        assert_eq!(
+            s.pulse(&mut k, s.tick, || None, &mut String::new()),
+            Err(Error::Time)
+        );
+    }
+
+    #[test]
+    fn same_payload_with_a_different_l1_trace_never_completes() {
+        let mut k = Kernel::new();
+        let mut s = Service::start(&mut k).unwrap();
+        let a = Transfer::issue(&mut s.b, &mut k, CLIENT, PEER, IpcOp::Ping, 1, 5).unwrap();
+        let b = Transfer::issue(&mut s.b, &mut k, CLIENT, PEER, IpcOp::Ping, 1, 6).unwrap();
+        let first = a.receive(&mut s.b, &mut k).unwrap();
+        assert_eq!(b.verify(first), Err(Error::Correlation));
+        b.receive(&mut s.b, &mut k).unwrap();
+        assert_eq!(s.completed, 0);
+    }
+}

@@ -1,6 +1,4 @@
-//! UEFI A/B boot stub. Slot A runs Cycles 1–3, exits UEFI Boot Services,
-//! arms OS-owned exceptions, 100 Hz timer IRQ, deadman watchdog, live
-//! `HardwareKalaClock`, and enters Ānandamaya's infinite `stillness::run_cycle`.
+//! AIOS 3.6. Hand one initialized service to the OS-owned interrupt loop.
 //!
 //! Made by Purpledrops from heaven.
 
@@ -9,6 +7,11 @@
 
 #[cfg(target_os = "uefi")]
 mod uefi_boot {
+    use aios_runtime::{
+        continuity::Service,
+        handoff::{inspect_map, MapSummary},
+    };
+    use core::fmt::{self, Write};
     use core::panic::PanicInfo;
 
     use aios_kernel::arch;
@@ -17,17 +20,28 @@ mod uefi_boot {
     use aios_kernel::time;
     use aios_kernel::watchdog;
     use aios_kernel::Kernel;
-    use aios_runtime::platform::{HardwareKalaClock, Platform};
-    use aios_runtime::run_seed_loop;
+    use aios_runtime::platform::HardwareKalaClock;
+    #[cfg(feature = "diagnostics")]
+    use aios_runtime::platform::Platform;
 
     /// *Ekādaśa* (`11`) real hardware timer IRQs observed to prove live `Kāla` & wake.
     const GROUNDING_IRQ_BEATS: u64 = 11;
-    /// Generous bound on `cycle_step` iterations while awaiting `GROUNDING_IRQ_BEATS`.
+    /// Static, aligned storage for the final firmware map.
+    #[repr(align(8))]
+    struct FirmwareMap([u8; MEM_MAP_BUF_LEN]);
     const MEM_MAP_BUF_LEN: usize = 32 * 1024;
     const EXIT_BS_RETRIES: usize = 4;
 
     struct KernelPlatform;
 
+    impl Write for KernelPlatform {
+        fn write_str(&mut self, text: &str) -> fmt::Result {
+            serial::write(text);
+            Ok(())
+        }
+    }
+
+    #[cfg(feature = "diagnostics")]
     impl Platform for KernelPlatform {
         fn write(&mut self, text: &str) {
             serial::write(text);
@@ -124,7 +138,7 @@ mod uefi_boot {
         image: *mut core::ffi::c_void,
         table: *mut SystemTable,
         map_buf: &mut [u8],
-    ) -> Result<(), ()> {
+    ) -> Result<MapSummary, ()> {
         if table.is_null() {
             return Err(());
         }
@@ -151,9 +165,11 @@ mod uefi_boot {
                 if status != 0 {
                     return Err(());
                 }
+                let map = inspect_map(map_buf.get(..map_size).ok_or(())?, desc_size, desc_ver)
+                    .ok_or(())?;
                 let exit_status = ((*boot).exit_boot_services)(image, map_key);
                 if exit_status == 0 {
-                    return Ok(());
+                    return Ok(map);
                 }
             }
         }
@@ -181,27 +197,20 @@ mod uefi_boot {
     }
 
     static KERNEL: BootCell<Kernel> = BootCell::new(Kernel::new());
-    static STORE: BootCell<aios_runtime::storage::MemoryStore> =
-        BootCell::new(aios_runtime::storage::MemoryStore::new());
-    static MEM_MAP: BootCell<[u8; MEM_MAP_BUF_LEN]> = BootCell::new([0u8; MEM_MAP_BUF_LEN]);
+    static MEM_MAP: BootCell<FirmwareMap> = BootCell::new(FirmwareMap([0; MEM_MAP_BUF_LEN]));
     static BOOT_ENTERED: core::sync::atomic::AtomicBool =
         core::sync::atomic::AtomicBool::new(false);
 
-    fn boot_statics() -> (
-        &'static mut Kernel,
-        &'static mut aios_runtime::storage::MemoryStore,
-        &'static mut [u8; MEM_MAP_BUF_LEN],
-    ) {
-        // SAFETY: `efi_main` is the unique UEFI entry and sets `BOOT_ENTERED`
-        // before this call. Boot is single-threaded. These statics live for the
-        // image lifetime and are not aliased after the references are created.
-        unsafe {
-            (
-                &mut *KERNEL.as_mut_ptr(),
-                &mut *STORE.as_mut_ptr(),
-                &mut *MEM_MAP.as_mut_ptr(),
-            )
-        }
+    #[cfg(feature = "diagnostics")]
+    fn diagnostics() -> bool {
+        // The seed has its own kernel and storage. Its callers never enter live service.
+        static DEMO: BootCell<Kernel> = BootCell::new(Kernel::new());
+        static STORE: BootCell<aios_runtime::storage::MemoryStore> =
+            BootCell::new(aios_runtime::storage::MemoryStore::new());
+        // SAFETY: Only efi_main runs this once after acquiring BOOT_ENTERED.
+        let (raw, store) = unsafe { (&mut *DEMO.as_mut_ptr(), &mut *STORE.as_mut_ptr()) };
+        let mut adapter = aios_runtime::kernel_api::KernelAdapter::new(raw);
+        aios_runtime::run_seed_loop(&mut KernelPlatform, &mut adapter, store)
     }
 
     fn write_u64(mut v: u64) {
@@ -236,25 +245,31 @@ mod uefi_boot {
         }
         serial::writeln("boot slot A");
         serial::writeln("boot slot contract: A active, B reserved");
-        let mut platform = KernelPlatform;
-        let (kernel, store, map_buf) = boot_statics();
-        let mut adapter = aios_runtime::kernel_api::KernelAdapter::new(kernel);
-        let seed_ok = run_seed_loop(&mut platform, &mut adapter, store);
-        if disable_watchdog(sys).is_err() {
-            fail_boot();
-        }
-        if !seed_ok {
-            fail_boot();
+        #[cfg(feature = "diagnostics")]
+        if !diagnostics() || disable_watchdog(sys).is_err() {
+            fail_boot()
         }
 
-        // Cycle 3.5 bare-metal grounding: exit UEFI Boot Services, claim exceptions
-        // and the 100 Hz hardware timer IRQ, arm the deadman watchdog, prove 11 real
-        // IRQ beats advance `HardwareKalaClock`, then enter infinite `stillness::run_cycle`.
-        if exit_boot_services(image, sys, map_buf).is_err() {
+        // SAFETY: Exactly one entry has acquired BOOT_ENTERED, and no IRQ handler
+        // aliases either static. No pointer to firmware is stored in Service.
+        let (kernel, map_buf) = unsafe { (&mut *KERNEL.as_mut_ptr(), &mut *MEM_MAP.as_mut_ptr()) };
+        let Ok(mut service) = Service::start(kernel) else {
+            serial::writeln("baremetal failed: service admission");
+            fail_boot()
+        };
+        let boot_id = time::ticks();
+        let arch_name = arch::name();
+        let Ok(map) = exit_boot_services(image, sys, &mut map_buf.0) else {
             serial::writeln("baremetal failed: exit_boot_services");
             fail_boot();
-        }
+        };
         serial::writeln("baremetal: exit_boot_services ok");
+        let mut console = KernelPlatform;
+        let _ = writeln!(
+            console,
+            "HANDOFF arch={} descriptors={} conventional={} reserved={} target_hz=100",
+            arch_name, map.entries, map.conventional_pages, map.reserved_pages
+        );
 
         let el = arch::exception_level();
         serial::write("baremetal: privilege el=");
@@ -272,6 +287,7 @@ mod uefi_boot {
 
         let kala = HardwareKalaClock::new(time::irq_ticks);
         let start_tick = kala.sample();
+        let start_counter = time::ticks();
         let last_seen = core::cell::Cell::new(start_tick);
         let mut beats = 0u64;
         while beats < GROUNDING_IRQ_BEATS {
@@ -298,18 +314,44 @@ mod uefi_boot {
         } else {
             serial::writeln("stillness: irq masked");
         }
-        serial::writeln("AIOS_CYCLE2_COMPLETE");
-        serial::writeln("AIOS_CYCLE3_COMPLETE");
+        #[cfg(feature = "diagnostics")]
+        {
+            serial::writeln("AIOS_CYCLE2_COMPLETE");
+            serial::writeln("AIOS_CYCLE3_COMPLETE");
+        }
         serial::writeln("AIOS_CYCLE35_GROUNDED");
+        let mode = if cfg!(feature = "diagnostics") {
+            "diagnostics"
+        } else {
+            "normal"
+        };
+        let stamp = option_env!("AIOS_BUILD_ID").unwrap_or(env!("CARGO_PKG_VERSION"));
+        let _ = writeln!(
+            console,
+            "CALIBRATION ticks={} counter_delta={}",
+            kala.sample() - start_tick,
+            time::ticks().wrapping_sub(start_counter)
+        );
+        let _ = writeln!(
+            console,
+            "AIOS_36_READY build={} boot={} tick={} mode={}",
+            stamp,
+            boot_id,
+            kala.sample(),
+            mode
+        );
 
-        // Infinite Ānandamaya cycle: sleeps in hardware stillness (`HLT`/`WFI`),
-        // wakes on every real timer IRQ, refreshes the deadman watchdog, and
-        // returns immediately to stillness forever.
         let cycle_seen = core::cell::Cell::new(kala.sample());
         run_cycle(
             || time::irq_ticks() != cycle_seen.get(),
             || {
-                cycle_seen.set(kala.sample());
+                let now = kala.sample();
+                cycle_seen.set(now);
+                if let Err(reason) = service.pulse(kernel, now, serial::try_read_byte, &mut console)
+                {
+                    let _ = writeln!(console, "baremetal failed: foreground {:?}", reason);
+                    fail_boot();
+                }
                 watchdog::pet();
             },
         );

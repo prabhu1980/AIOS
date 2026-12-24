@@ -1,0 +1,309 @@
+#!/usr/bin/env python3
+"""Exercise a running AIOS guest over bidirectional QEMU serial stdio."""
+
+import argparse
+import os
+from pathlib import Path
+import queue
+import re
+import secrets
+import subprocess
+import sys
+import threading
+import time
+
+
+FAILURE = re.compile(
+    r"panic contained|seed loop failed|vijnanamaya failed|manomaya failed|"
+    r"baremetal failed|watchdog tripped|exception contained|watchdog disable failed"
+)
+READY = re.compile(r"AIOS_36_READY build=(\S+) boot=(\d+) tick=(\d+) mode=(normal|diagnostics)")
+HANDOFF = re.compile(
+    r"HANDOFF arch=(\S+) descriptors=(\d+) conventional=(\d+) reserved=(\d+) target_hz=100"
+)
+CALIBRATION = re.compile(r"CALIBRATION ticks=(\d+) counter_delta=(\d+)")
+REPLY = re.compile(
+    r"REPLY lane=([PQ]) input=(\d+) output=(\d+) seq=(\d+) decision=(\d+) "
+    r"gen=(\d+) sent=(\d+) recv=(\d+) tick=(\d+)"
+)
+STATUS = re.compile(
+    r"STATUS tick=(\d+) paused=([01]) holders=(\d+) caps=(\d+) streams=(\d+) "
+    r"queued=(\d+) outstanding=(\d+) credits=(\d+) completed=(\d+) "
+    r"quiet=(\d+) wakes=(\d+) gen=(\d+) reason=(\S+)"
+)
+
+
+def check(condition, message):
+    if not condition:
+        raise RuntimeError(message)
+
+
+def capture(pipe, log, lines):
+    """Keep a byte-exact guest transcript, separate from host commands and stderr."""
+    try:
+        while raw := pipe.readline(65536):
+            log.write(raw)
+            lines.put(raw.rstrip(b"\r\n").decode("ascii", errors="replace"))
+    finally:
+        lines.put(None)
+
+
+class Probe:
+    def __init__(self, proc, lines, commands, args):
+        self.proc = proc
+        self.lines = lines
+        self.commands = commands
+        self.args = args
+        self.mode = "diagnostics" if args.diagnostics else "normal"
+        self.generation = 1
+        self.tick = self.quiet = self.wakes = self.pairs = self.stops = 0
+        self.nonces = set()
+        self.sequences = set()
+        self.decisions = set()
+        self.traces = set()
+
+    def read(self, timeout=5):
+        try:
+            line = self.lines.get(timeout=max(0, timeout))
+        except queue.Empty:
+            raise RuntimeError("serial response timed out") from None
+        check(line is not None, f"serial EOF, QEMU exit={self.proc.poll()}")
+        check(not FAILURE.search(line), f"guest fault: {line}")
+        return line
+
+    def send(self, command):
+        print(f"{time.monotonic():.6f} {command}", file=self.commands, flush=True)
+        self.proc.stdin.write((command + "\n").encode("ascii"))
+        self.proc.stdin.flush()
+
+    def expect(self, value):
+        line = self.read()
+        check(line == value, f"expected {value!r}, got {line!r}")
+
+    def start(self):
+        deadline = time.monotonic() + (60 if self.args.arch == "aarch64" else 40)
+        exited = handoff = armed = grounded = calibrated = False
+        while time.monotonic() < deadline:
+            line = self.read(deadline - time.monotonic())
+            if not self.args.diagnostics:
+                check(line not in {"AIOS_CYCLE2_COMPLETE", "AIOS_CYCLE3_COMPLETE", "fault injected"},
+                      f"diagnostic fixture in normal boot: {line}")
+            if line == "baremetal: exit_boot_services ok":
+                check(not exited, "repeated firmware exit")
+                exited = True
+            elif line.startswith("HANDOFF "):
+                match = HANDOFF.fullmatch(line)
+                check(exited and match and match[1] == self.args.arch
+                      and all(int(x) > 0 for x in match.groups()[1:]), f"bad handoff: {line}")
+                handoff = True
+            elif line == "stillness: irq wake armed":
+                check(handoff, "wake armed before handoff")
+                armed = True
+            elif line == "AIOS_CYCLE35_GROUNDED":
+                check(armed and not grounded, "missing IRQ wake or duplicate grounding")
+                grounded = True
+            elif line.startswith("CALIBRATION "):
+                match = CALIBRATION.fullmatch(line)
+                check(grounded and match and int(match[1]) >= 11 and int(match[2]) > 0,
+                      f"invalid calibration: {line}")
+                calibrated = True
+            elif line.startswith("AIOS_36_READY"):
+                match = READY.fullmatch(line)
+                check(calibrated and match, f"invalid readiness or missing calibration: {line}")
+                build, boot, tick, mode = match.groups()
+                check(build == self.args.build and mode == self.mode, f"wrong image: {line}")
+                self.boot, self.tick = int(boot), int(tick)
+                return
+        raise RuntimeError("guest did not reach readiness")
+
+    def challenge(self, lane):
+        while True:
+            n = secrets.randbelow(0xFFFFFFFD) + 1
+            if n not in self.nonces:
+                self.nonces.add(n)
+                break
+        self.send(f"{lane}{n:08x}")
+        return n
+
+    def reply(self, lane, n, expected):
+        line = self.read()
+        match = REPLY.fullmatch(line)
+        check(match and match[1] == lane, f"expected {lane} reply, got {line!r}")
+        value, output, seq, decision, gen, sent, recv, tick = map(int, match.groups()[1:])
+        check(value == n and output == n + (1 if lane == "Q" else 2), f"bad response: {line}")
+        check(gen == (self.generation if lane == "Q" else 1), f"wrong generation: {line}")
+        check(seq == expected and seq not in self.sequences, f"invalid sequence: {line}")
+        check(decision and decision not in self.decisions, f"invalid decision: {line}")
+        check(sent and recv and sent != recv and self.traces.isdisjoint((sent, recv)),
+              f"invalid L1 traces: {line}")
+        check(tick >= self.tick, f"clock regressed: {line}")
+        self.tick = tick
+        self.sequences.add(seq)
+        self.decisions.add(decision)
+        self.traces.update((sent, recv))
+
+    def request(self, lane):
+        n = self.challenge(lane)
+        expected = len(self.sequences) + 1
+        if lane == "B":
+            self.reply("P", n, expected + 1)
+            self.reply("Q", n, expected)
+            self.pairs += 1
+        else:
+            self.reply(lane, n, expected)
+
+    def status(self, paused=False, holders=3):
+        self.send("?")
+        line = self.read()
+        match = STATUS.fullmatch(line)
+        check(match, f"expected STATUS, got {line!r}")
+        tick, stop, h, caps, streams, queued, pending, credits, done, quiet, wakes, gen = (
+            map(int, match.groups()[:-1])
+        )
+        check(tick >= self.tick and quiet >= self.quiet and wakes >= self.wakes,
+              f"progress counters regressed: {line}")
+        check(stop == paused and gen == self.generation, f"wrong state: {line}")
+        reason = "contained" if holders == 2 else "ok" if gen == 1 else "restarted"
+        check(match[13] == reason and credits <= 64, f"invalid service status: {line}")
+        check((h, caps, streams, queued, pending) == (holders, holders, 0, 0, 0),
+              f"resources did not return to baseline: {line}")
+        check(done == len(self.sequences), f"completed count differs from replies: {line}")
+        self.tick, self.quiet, self.wakes, self.credits = tick, quiet, wakes, credits
+
+    def override(self):
+        self.send("!")
+        self.expect("STOPPED")
+        self.challenge("Q")
+        self.expect("PAUSED")
+        self.status(paused=True)
+        self.send("R")
+        self.expect("RESUMED")
+        self.stops += 1
+        self.request("Q")
+        self.status()
+
+    def idle_probe(self):
+        self.status()
+        start, tick, quiet, wakes = time.monotonic(), self.tick, self.quiet, self.wakes
+        time.sleep(8)
+        # QEMU clocks can run slowly under host contention. Require both bounds.
+        self.status()
+        while self.tick - tick <= 660:
+            check(time.monotonic() - start < 40, "insufficient timer progress while idle")
+            time.sleep(0.5)
+            self.status()
+        check(self.quiet > quiet and self.wakes > wakes, "no idle/wake progress")
+        self.request("Q")
+        self.idle_ticks = self.tick - tick
+        self.idle_seconds = time.monotonic() - start
+        check(self.idle_seconds >= 8 and self.idle_ticks > 660, "idle challenge too early")
+
+    def fault(self, fault, outcome):
+        self.status()
+        start_tick = self.tick
+        start = time.monotonic()
+        self.send(fault)
+        self.expect("STALLED")
+        self.request("P")  # Must finish before the Q recovery/containment event.
+        peer_tick = self.tick
+        line = self.read()
+        match = re.fullmatch(outcome + r" gen=2 tick=(\d+)", line)
+        check(match, f"expected {outcome}, got {line!r}")
+        self.tick = int(match[1])
+        check(self.tick > peer_tick > start_tick and self.tick - start_tick >= 30,
+              f"invalid peer timing or early recovery: {line}")
+        self.generation = 2
+        print(f"J4 {self.args.arch} {outcome} elapsed_ms={(time.monotonic()-start)*1000:.1f} "
+              f"window_ticks={self.tick-start_tick} peer_tick={peer_tick}", flush=True)
+        if fault == "F":
+            self.request("Q")
+        else:
+            self.challenge("Q")
+            self.expect("UNAVAILABLE")
+        self.request("P")
+        self.status(holders=3 if fault == "F" else 2)
+
+    def soak(self):
+        start = time.monotonic()
+        deadline = start + self.args.soak
+        next_report = start + 60
+        while time.monotonic() < deadline:
+            quiet, wakes, tick = self.quiet, self.wakes, self.tick
+            time.sleep(5)
+            for _ in range(4):
+                self.request("B")
+            self.override()
+            check(self.tick > tick and self.quiet > quiet and self.wakes > wakes,
+                  "no idle/wake progress during soak")
+            if time.monotonic() >= next_report:
+                print(f"J4 {self.args.arch} soak={time.monotonic()-start:.1f}s "
+                      f"tick={self.tick} replies={len(self.sequences)}", flush=True)
+                next_report += 60
+
+    def run(self):
+        self.start()
+        start = time.monotonic()
+        self.request("Q")
+        self.request("P")
+        self.request("B")
+        self.idle_probe()
+        self.override()
+        if self.args.diagnostics:
+            self.fault("F", "RECOVERED")
+            self.fault("X", "CONTAINED")
+        else:
+            self.send("F")
+            self.expect("REJECTED")
+            self.status()
+            self.soak()
+        # One last counter snapshot also catches late duplicate responses.
+        self.status(holders=2 if self.args.diagnostics else 3)
+        check(self.proc.poll() is None, "guest exited prematurely")
+        return (f"J4 PASS arch={self.args.arch} mode={self.mode} build={self.args.build} "
+                f"boot={self.boot} elapsed={time.monotonic()-start:.1f}s tick={self.tick} "
+                f"idle={self.idle_seconds:.1f}s/{self.idle_ticks}ticks "
+                f"replies={len(self.sequences)} reversed_pairs={self.pairs} stops={self.stops} "
+                f"quiet={self.quiet} wakes={self.wakes} credits={self.credits}")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--arch", choices=["aarch64", "x86_64"], required=True)
+    parser.add_argument("--log", type=Path, required=True)
+    parser.add_argument("--build", required=True)
+    parser.add_argument("--diagnostics", action="store_true")
+    parser.add_argument("--soak", type=int, default=os.getenv("AIOS_SOAK_SECONDS", "0"))
+    parser.add_argument("qemu", nargs=argparse.REMAINDER)
+    args = parser.parse_args()
+    command = args.qemu[1:] if args.qemu[:1] == ["--"] else args.qemu
+    if not command or args.soak < 0 or (args.diagnostics and args.soak):
+        parser.error("provide a QEMU command and use a nonnegative soak on normal images only")
+    command += ["-display", "none", "-serial", "stdio", "-monitor", "none", "-no-reboot"]
+    args.log.parent.mkdir(parents=True, exist_ok=True)
+    lines = queue.Queue()
+    with (args.log.open("wb", buffering=0) as log,
+          args.log.with_suffix(".err").open("wb") as err,
+          args.log.with_suffix(".commands.log").open("w", encoding="ascii") as commands,
+          subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err) as proc):
+        reader = threading.Thread(target=capture, args=(proc.stdout, log, lines), daemon=True)
+        reader.start()
+        try:
+            summary = Probe(proc, lines, commands, args).run()
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+            reader.join()
+        check(lines.get_nowait() is None, "unexpected output after final status")
+    print(summary, flush=True)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, RuntimeError) as error:
+        sys.exit(f"J4 FAIL: {error}")
