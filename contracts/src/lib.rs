@@ -21,6 +21,7 @@ pub mod ring;
 pub mod signal;
 pub mod stream;
 pub mod udana;
+pub mod vijnana;
 pub mod vital;
 
 pub use boot_slot::{BootSlot, SlotHealth};
@@ -35,4 +36,7 @@ pub use ring::{RingError, SignalRing};
 pub use signal::{Signal, SignalKind};
 pub use stream::{SignalHandle, StreamBuffer, StreamError, STREAM_CAPACITY, STREAM_SLOTS};
 pub use udana::{LadderOutcome, RecoveryRung};
+pub use vijnana::{
+    DiscernmentGate, DiscernmentRequest, DiscernmentVerdict, EpistemicSource, RiskLevel,
+};
 pub use vital::VitalKernel;

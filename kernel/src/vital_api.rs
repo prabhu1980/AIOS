@@ -95,6 +95,15 @@ impl VitalKernel for Kernel {
         Kernel::stream_write(self, caller, handle, data)
     }
 
+    fn stream_with_mut<R>(
+        &mut self,
+        caller: Self::Caller,
+        handle: SignalHandle,
+        f: impl FnOnce(&mut [u8; aios_contracts::STREAM_CAPACITY], &mut usize) -> R,
+    ) -> Result<R, StreamError> {
+        Kernel::stream_with_mut(self, caller, handle, f)
+    }
+
     fn stream_read(
         &self,
         caller: Self::Caller,

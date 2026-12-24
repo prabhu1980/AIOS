@@ -4,7 +4,7 @@ use aios_contracts::{CapabilityHandle, EntityId, LadderOutcome, RecoveryRung};
 
 use crate::bija::{BootSlotLedger, RollbackVerdict};
 use crate::kernel_api::VitalKernel;
-use crate::pramana::{Pramana, DEFAULT_ENERGY};
+use crate::pramana::{Pramana, DEFAULT_ENERGY, MAX_ADMITTED};
 use crate::vairagya::Vairagya;
 
 /// Fault class injected into a supervised entity.
@@ -154,8 +154,8 @@ pub struct Niscaya {
     last_rung: RecoveryRung,
     slots: BootSlotLedger,
     resume: RecoveryRung,
-    recovery_entity: Option<EntityId>,
-    recovery_ready_at: u64,
+    backoffs: [Option<(EntityId, u64)>; MAX_ADMITTED],
+    last_ready_at: u64,
 }
 
 impl Niscaya {
@@ -168,8 +168,8 @@ impl Niscaya {
             last_rung: RecoveryRung::Retry,
             slots: BootSlotLedger::new(),
             resume: RecoveryRung::Retry,
-            recovery_entity: None,
-            recovery_ready_at: 0,
+            backoffs: [None; MAX_ADMITTED],
+            last_ready_at: 0,
         }
     }
 
@@ -193,29 +193,62 @@ impl Niscaya {
         &mut self.slots
     }
 
-    /// Earliest trusted tick at which the next backoff-gated recovery retry may proceed (Kāla).
+    /// Earliest trusted tick at which the most recently recorded recovery retry may proceed (Kāla).
     pub const fn recovery_ready_at(&self) -> u64 {
-        self.recovery_ready_at
+        self.last_ready_at
     }
 
-    /// True once `tick` has reached the retained recovery backoff deadline.
+    /// True once `tick` has reached the most recently recorded recovery backoff deadline.
     pub const fn recovery_ready(&self, tick: u64) -> bool {
-        tick >= self.recovery_ready_at
+        tick >= self.last_ready_at
     }
 
-    /// True when `entity` is currently gated by Kāla backoff and must wait until `now >= recovery_ready_at`.
+    /// Per-entity Kāla backoff deadline, if one is active for `entity`.
+    pub fn entity_ready_at(&self, entity: EntityId) -> Option<u64> {
+        self.backoffs
+            .iter()
+            .flatten()
+            .find(|(id, _)| *id == entity)
+            .map(|(_, ready_at)| *ready_at)
+    }
+
+    /// True when `entity` is currently gated by its own Kāla backoff deadline.
     pub fn is_backoff_gated(&self, entity: EntityId, now: u64) -> bool {
-        self.recovery_entity == Some(entity) && !self.recovery_ready(now)
+        self.entity_ready_at(entity)
+            .map(|ready_at| now < ready_at)
+            .unwrap_or(false)
     }
 
-    /// Records the Kāla backoff deadline after a recovery attempt.
+    /// Records the Kāla backoff deadline for `entity` without disturbing other entities.
     pub fn record_backoff(&mut self, entity: EntityId, outcome: LadderOutcome, ready_at: u64) {
-        self.recovery_ready_at = ready_at;
-        self.recovery_entity = if matches!(outcome, LadderOutcome::Recovered(_)) {
-            None
-        } else {
-            Some(entity)
-        };
+        self.last_ready_at = ready_at;
+        if matches!(outcome, LadderOutcome::Recovered(_)) {
+            self.clear_backoff(entity);
+            return;
+        }
+        if let Some(entry) = self
+            .backoffs
+            .iter_mut()
+            .flatten()
+            .find(|(id, _)| *id == entity)
+        {
+            entry.1 = ready_at;
+            return;
+        }
+        if let Some(slot) = self.backoffs.iter().position(Option::is_none) {
+            self.backoffs[slot] = Some((entity, ready_at));
+        }
+    }
+
+    /// Clears `entity`'s backoff entry (called on recovery or dissolution/forget).
+    pub fn clear_backoff(&mut self, entity: EntityId) {
+        if let Some(idx) = self
+            .backoffs
+            .iter()
+            .position(|entry| entry.map(|(id, _)| id) == Some(entity))
+        {
+            self.backoffs[idx] = None;
+        }
     }
 
     /// Begins a fresh recovery cycle after `Śānta` stillness, preserving the
@@ -226,8 +259,8 @@ impl Niscaya {
         self.santa = false;
         self.last_rung = RecoveryRung::Retry;
         self.resume = RecoveryRung::Retry;
-        self.recovery_entity = None;
-        self.recovery_ready_at = 0;
+        self.backoffs = [None; MAX_ADMITTED];
+        self.last_ready_at = 0;
     }
 
     /// Climbs the ladder until health is restored or Śānta is entered.
@@ -852,5 +885,23 @@ mod tests {
             }),
             LadderOutcome::Rollback(BootSlot::B)
         );
+    }
+
+    #[test]
+    fn per_entity_backoff_does_not_overwrite_other_entity() {
+        let mut niscaya = Niscaya::new(2, 1);
+        let a = EntityId::SAMPLE;
+        let b = EntityId::CORE;
+        niscaya.record_backoff(a, LadderOutcome::Escalate(RecoveryRung::Retry), 16);
+        assert!(niscaya.is_backoff_gated(a, 5));
+        assert!(!niscaya.is_backoff_gated(b, 5));
+        // B recovers at tick 3: A's backoff deadline at 16 must remain intact.
+        niscaya.record_backoff(b, LadderOutcome::Recovered(RecoveryRung::Retry), 3);
+        assert!(niscaya.is_backoff_gated(a, 5));
+        assert_eq!(niscaya.entity_ready_at(a), Some(16));
+        assert_eq!(niscaya.entity_ready_at(b), None);
+        assert!(!niscaya.is_backoff_gated(a, 16));
+        niscaya.clear_backoff(a);
+        assert_eq!(niscaya.entity_ready_at(a), None);
     }
 }

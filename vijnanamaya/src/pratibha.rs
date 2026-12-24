@@ -501,7 +501,30 @@ impl Bodha {
             .map(|t| t.last_kind)
     }
 
-    /// Clears irritant state for `entity` after clean flow resumes or on release.
+    /// Decays `entity`'s irritant count by one after clean flow so alternating
+    /// bad/good bursts cannot reset the streak to zero.
+    #[inline(always)]
+    pub fn decay(&mut self, entity: EntityId) {
+        if self.active_irritants == 0 {
+            return;
+        }
+        if let Some(idx) = self
+            .tracks
+            .iter()
+            .position(|t| t.map(|item| item.entity) == Some(entity))
+        {
+            if let Some(track) = self.tracks[idx].as_mut() {
+                if track.count <= 1 {
+                    self.tracks[idx] = None;
+                    self.active_irritants = self.active_irritants.saturating_sub(1);
+                } else {
+                    track.count -= 1;
+                }
+            }
+        }
+    }
+
+    /// Clears irritant state for `entity` on full dissolution/forget.
     #[inline(always)]
     pub fn clear(&mut self, entity: EntityId) {
         if self.active_irritants == 0 {
@@ -524,9 +547,9 @@ impl Default for Bodha {
     }
 }
 
-/// Restorative or stillness cue emitted by [`Viśrānti`].
+/// Restorative or stillness cue emitted by [`Vishranti`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ViśrāntiCue {
+pub enum VishrantiCue {
     /// Active cycle reached *Ekādaśa* cadence (11): stretch/refresh `Ojas` epoch.
     RefreshEpoch,
     /// Quiet streak reached threshold: Śakti relaxes so Śiva may hold `HLT`/`WFI`.
@@ -537,17 +560,17 @@ pub enum ViśrāntiCue {
 /// opening the door to Ānandamaya stillness.
 ///
 /// *Śiva–Śakti pair:* Ānandamaya provides pure hardware stillness (`idle_once`
-/// / `run_cycle`). Viśrānti senses stagnation or prolonged quiet, triggers
+/// / `run_cycle`). Vishranti senses stagnation or prolonged quiet, triggers
 /// timely renewal, and signals when the core can rest at zero frequency.
-pub struct Viśrānti {
+pub struct Vishranti {
     idle_streak: u32,
     pulses_since_epoch: u32,
     stretches: u32,
     rest_granted: bool,
 }
 
-impl Viśrānti {
-    /// Fresh Viśrānti awaiting the first pulse.
+impl Vishranti {
+    /// Fresh Vishranti awaiting the first pulse.
     pub const fn new() -> Self {
         Self {
             idle_streak: 0,
@@ -573,7 +596,7 @@ impl Viśrānti {
     }
 
     /// Observes one `Spanda` pulse and returns any restorative/stillness cue.
-    pub fn observe_pulse(&mut self, did_work: bool) -> Option<ViśrāntiCue> {
+    pub fn observe_pulse(&mut self, did_work: bool) -> Option<VishrantiCue> {
         if did_work {
             self.idle_streak = 0;
             self.rest_granted = false;
@@ -581,14 +604,14 @@ impl Viśrānti {
             if self.pulses_since_epoch >= VISHRANTI_STRETCH_CADENCE {
                 self.pulses_since_epoch = 0;
                 self.stretches = self.stretches.saturating_add(1);
-                return Some(ViśrāntiCue::RefreshEpoch);
+                return Some(VishrantiCue::RefreshEpoch);
             }
             None
         } else {
             self.idle_streak = self.idle_streak.saturating_add(1);
             if self.idle_streak >= VISHRANTI_REST_THRESHOLD && !self.rest_granted {
                 self.rest_granted = true;
-                Some(ViśrāntiCue::EnterStillness)
+                Some(VishrantiCue::EnterStillness)
             } else {
                 None
             }
@@ -596,7 +619,7 @@ impl Viśrānti {
     }
 }
 
-impl Default for Viśrānti {
+impl Default for Vishranti {
     fn default() -> Self {
         Self::new()
     }
@@ -763,7 +786,7 @@ pub struct Pratibha {
     /// Irritant sneeze reflex and hunger/thirst early warning.
     pub bodha: Bodha,
     /// *Ekādaśa* restorative stretch and stillness handoff cue.
-    pub vishranti: Viśrānti,
+    pub vishranti: Vishranti,
     /// Abiding continuity digest and lingering teardown witness.
     pub dhrti: Dhrti,
 }
@@ -775,7 +798,7 @@ impl Pratibha {
             utsarga: Utsarga::new(),
             samvara: Samvara::new(),
             bodha: Bodha::new(),
-            vishranti: Viśrānti::new(),
+            vishranti: Vishranti::new(),
             dhrti: Dhrti::new(),
         }
     }
@@ -825,7 +848,7 @@ const fn mix_u64(hash: u64, value: u64) -> u64 {
 mod tests {
     use super::{
         Bodha, BodhaAlert, Dhrti, IrritantKind, Pratibha, Samvara, SamvaraState, TransitionTag,
-        Utsarga, UtsargaEvent, Viśrānti, ViśrāntiCue, BODHA_EJECT_THRESHOLD,
+        Utsarga, UtsargaEvent, Vishranti, VishrantiCue, BODHA_EJECT_THRESHOLD,
         SAMVARA_BLINK_THRESHOLD, SAMVARA_COOLDOWN_TICKS, UTSARGA_VENT_THRESHOLD,
         VISHRANTI_REST_THRESHOLD, VISHRANTI_STRETCH_CADENCE,
     };
@@ -925,17 +948,17 @@ mod tests {
 
     #[test]
     fn vishranti_stretches_on_eleven_and_grants_stillness_on_quiet() {
-        let mut dev = Viśrānti::new();
+        let mut dev = Vishranti::new();
         for _ in 0..(VISHRANTI_STRETCH_CADENCE - 1) {
             assert_eq!(dev.observe_pulse(true), None);
         }
-        assert_eq!(dev.observe_pulse(true), Some(ViśrāntiCue::RefreshEpoch));
+        assert_eq!(dev.observe_pulse(true), Some(VishrantiCue::RefreshEpoch));
         assert_eq!(dev.stretches(), 1);
         for _ in 0..(VISHRANTI_REST_THRESHOLD - 1) {
             assert_eq!(dev.observe_pulse(false), None);
             assert!(!dev.ready_for_stillness());
         }
-        assert_eq!(dev.observe_pulse(false), Some(ViśrāntiCue::EnterStillness));
+        assert_eq!(dev.observe_pulse(false), Some(VishrantiCue::EnterStillness));
         assert!(dev.ready_for_stillness());
         assert_eq!(dev.observe_pulse(true), None);
         assert!(!dev.ready_for_stillness());
@@ -994,5 +1017,34 @@ mod tests {
         assert_eq!(samvara.poll_reopen(10 + SAMVARA_COOLDOWN_TICKS), 1);
         assert!(!samvara.has_shutters());
         assert!(!samvara.is_shuttered(extra, 10 + SAMVARA_COOLDOWN_TICKS));
+    }
+
+    #[test]
+    fn bodha_decay_stops_alternating_evasion() {
+        let mut bodha = Bodha::new();
+        let e = EntityId::CORE;
+        // 2 bad (+2), 1 good (-1 -> 1), 2 bad (+2 -> 3 => Eject!)
+        assert!(matches!(
+            bodha.record_irritant(e, IrritantKind::Rejected),
+            BodhaAlert::Irritated { count: 1, .. }
+        ));
+        assert!(matches!(
+            bodha.record_irritant(e, IrritantKind::Rejected),
+            BodhaAlert::Irritated { count: 2, .. }
+        ));
+        bodha.decay(e);
+        assert_eq!(bodha.active_irritants(), 1);
+        assert!(matches!(
+            bodha.record_irritant(e, IrritantKind::Rejected),
+            BodhaAlert::Irritated { count: 2, .. }
+        ));
+        assert!(matches!(
+            bodha.record_irritant(e, IrritantKind::Rejected),
+            BodhaAlert::Eject { count: 3, .. }
+        ));
+        bodha.decay(e);
+        bodha.decay(e);
+        bodha.decay(e);
+        assert_eq!(bodha.active_irritants(), 0);
     }
 }

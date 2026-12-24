@@ -4,7 +4,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
 # L1 Ānandamaya must stay policy-free, driver-free, and app-name-free.
-if grep -R -n -E 'pranamaya|vijnanamaya|buddhi|pramana|pratibha|vairagya|viveka|niscaya|Virtio|scheduler|supervisor|Annamaya|sample entity' kernel/src --include='*.rs'; then
+if grep -R -n -E 'pranamaya|vijnanamaya|vijnana|Discernment|buddhi|pramana|pratibha|vairagya|viveka|niscaya|Virtio|scheduler|supervisor|Annamaya|sample entity' kernel/src --include='*.rs'; then
   echo "kernel contains outer-sheath policy or driver names" >&2
   exit 1
 fi

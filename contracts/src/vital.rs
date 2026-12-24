@@ -80,6 +80,15 @@ pub trait VitalKernel {
         handle: SignalHandle,
         data: &[u8],
     ) -> Result<(), StreamError>;
+    /// Writes a stream directly in-place through a checked handle (zero memcpy).
+    fn stream_with_mut<R>(
+        &mut self,
+        _caller: Self::Caller,
+        _handle: SignalHandle,
+        _f: impl FnOnce(&mut [u8; crate::stream::STREAM_CAPACITY], &mut usize) -> R,
+    ) -> Result<R, StreamError> {
+        Err(StreamError::Denied)
+    }
     /// Reads a stream.
     fn stream_read(&self, caller: Self::Caller, handle: SignalHandle)
         -> Result<&[u8], StreamError>;

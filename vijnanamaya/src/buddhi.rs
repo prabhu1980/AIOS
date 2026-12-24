@@ -3,8 +3,9 @@
 use core::num::NonZeroU32;
 
 use aios_contracts::{
-    BootSlot, CadenceBand, CapabilityHandle, EntityId, IpcMessage, LadderOutcome, RecoveryRung,
-    RingError, Signal, SlotHealth,
+    BootSlot, CadenceBand, CapabilityHandle, DiscernmentGate, DiscernmentRequest,
+    DiscernmentVerdict, EntityId, EpistemicSource, IpcMessage, LadderOutcome, RecoveryRung,
+    RingError, RiskLevel, Signal, SlotHealth,
 };
 
 use crate::ids;
@@ -12,7 +13,7 @@ use crate::kala::KalaClock;
 use crate::kernel_api::VitalKernel;
 use crate::niscaya::{DiscernedEntity, FaultKind, Niscaya};
 use crate::pramana::{Pramana, PramanaError, DEFAULT_ENERGY, HEARTBEAT_TIMEOUT, MAX_ADMITTED};
-use crate::pratibha::{BodhaAlert, IrritantKind, Pratibha, TransitionTag, ViśrāntiCue};
+use crate::pratibha::{BodhaAlert, IrritantKind, Pratibha, TransitionTag, VishrantiCue};
 use crate::pratyaksha::{circulate, DriverKind, IsolatedDriver};
 use crate::vairagya::{SlotSnapshot, Vairagya};
 use crate::viveka::{DispatchDecision, Viveka, VivekaError, Work};
@@ -48,8 +49,8 @@ pub struct SpandaReport {
     pub dispatched: Option<CadenceBand>,
     /// Actual work item dispatched, if any.
     pub work: Option<Work>,
-    /// Restorative or stillness cue emitted by Viśrānti, if any.
-    pub vishranti: Option<ViśrāntiCue>,
+    /// Restorative or stillness cue emitted by Vishranti, if any.
+    pub vishranti: Option<VishrantiCue>,
     /// Count of live entities exhibiting `Ojas` hunger or heartbeat thirst alerts.
     pub deficits: u8,
 }
@@ -102,6 +103,14 @@ impl<C: Copy, A: Copy> BuddhiEngine<C, A> {
     /// Mutable access to the five Pratibhās.
     pub fn pratibha_mut(&mut self) -> &mut Pratibha {
         &mut self.pratibha
+    }
+
+    /// True when Pratibhā is calm, Vishranti grants stillness, and Vairāgya is not frozen.
+    /// Signals safe unison rest with L1 Ānandamaya (*Hiraṇyagarbha*).
+    pub const fn is_still_and_clear(&self) -> bool {
+        self.pratibha.is_calm()
+            && self.pratibha.vishranti.ready_for_stillness()
+            && !self.vairagya.is_admission_frozen()
     }
 
     /// Authority held by this supervisor.
@@ -399,7 +408,7 @@ impl<C: Copy, A: Copy> BuddhiEngine<C, A> {
             Ok(trace) => {
                 if !calm {
                     self.pratibha.utsarga.observe_clear(band);
-                    self.pratibha.bodha.clear(sender);
+                    self.pratibha.bodha.decay(sender);
                 }
                 Ok(trace)
             }
@@ -637,7 +646,7 @@ impl<C: Copy, A: Copy> BuddhiEngine<C, A> {
         mut enter_stillness: impl FnMut(),
     ) -> Result<SpandaReport, PramanaError> {
         let report = self.spanda_tick(kernel, clock)?;
-        if report.vishranti == Some(ViśrāntiCue::RefreshEpoch) {
+        if report.vishranti == Some(VishrantiCue::RefreshEpoch) {
             self.refill_ojas();
         }
         if report.work.is_none()
@@ -651,12 +660,54 @@ impl<C: Copy, A: Copy> BuddhiEngine<C, A> {
 
     fn forget(&mut self, entity: EntityId) {
         self.pratibha.forget_entity(entity);
+        self.niscaya.clear_backoff(entity);
         if let Some(index) = self
             .registry
             .iter()
             .position(|bound| bound.map(|item| item.entity) == Some(entity))
         {
             self.registry[index] = None;
+        }
+    }
+}
+
+impl<C: Copy, A: Copy> DiscernmentGate for BuddhiEngine<C, A> {
+    fn discern(&self, req: &DiscernmentRequest) -> DiscernmentVerdict {
+        // Vairāgya: quarantined or non-live entities are unconditionally vetoed.
+        if self.vairagya.is_quarantined(req.entity) {
+            return DiscernmentVerdict::Veto;
+        }
+        // Saṁvara: shuttered entities wait out storm cooldown (or veto if irreversible).
+        if self
+            .pratibha
+            .samvara
+            .is_shuttered(req.entity, self.pramana.now())
+        {
+            return if req.risk == RiskLevel::Irreversible {
+                DiscernmentVerdict::Veto
+            } else {
+                DiscernmentVerdict::Defer
+            };
+        }
+        // Pramāṇa: entity must be admitted and live.
+        if !self.pramana.is_live(req.entity) {
+            return DiscernmentVerdict::Veto;
+        }
+        // Utsarga: shed/defer excess Background under pressure.
+        if self.pratibha.utsarga.should_shed_background(req.band) {
+            return DiscernmentVerdict::Defer;
+        }
+        // Ojas: insufficient energy defers instead of starving.
+        if self.pramana.energy_remaining(req.entity).unwrap_or(0) < req.cost {
+            return DiscernmentVerdict::Defer;
+        }
+        // Epistemic *Dharma* discernment (Pramāṇa class vs RiskLevel).
+        match (req.source, req.risk) {
+            (EpistemicSource::Unverified, RiskLevel::ReadOnly) => DiscernmentVerdict::Constrain,
+            (EpistemicSource::Unverified, RiskLevel::Irreversible) => DiscernmentVerdict::Veto,
+            (EpistemicSource::Unverified, _) => DiscernmentVerdict::Defer,
+            (EpistemicSource::Anumana, RiskLevel::Irreversible) => DiscernmentVerdict::Defer,
+            _ => DiscernmentVerdict::Approve,
         }
     }
 }
@@ -1653,7 +1704,7 @@ mod tests {
                 .self_heal_cycle(&mut kernel, &clock, || slept += 1)
                 .unwrap();
             assert_eq!(slept, 0);
-            if report.vishranti == Some(crate::pratibha::ViśrāntiCue::RefreshEpoch) {
+            if report.vishranti == Some(crate::pratibha::VishrantiCue::RefreshEpoch) {
                 assert_eq!(engine.pramana.energy_remaining(EntityId::CORE), Some(16));
             }
         }
@@ -1680,11 +1731,166 @@ mod tests {
                 .unwrap();
         }
         assert!(slept >= 1);
+        assert!(engine.is_still_and_clear());
 
         // reset_recovery_cycle clears linger watch and folds TransitionTag::ResetCycle.
         let before = engine.pratibha().dhrti.transitions();
         engine.reset_recovery_cycle(&kernel, 2, 1);
         assert!(!engine.pratibha().dhrti.is_lingering());
         assert_eq!(engine.pratibha().dhrti.transitions(), before + 1);
+    }
+
+    #[test]
+    fn discernment_gate_enforces_vairagya_samvara_and_epistemic_rules() {
+        use aios_contracts::{
+            CadenceBand, DiscernmentGate, DiscernmentRequest, DiscernmentVerdict, EpistemicSource,
+            RiskLevel,
+        };
+        let mut kernel = Kernel::new();
+        let authority = kernel.mint_vitality().unwrap();
+        let mut engine = BuddhiEngine::new(authority);
+        engine.admit(&mut kernel, EntityId::CORE, 8).unwrap();
+
+        let req = |entity, band, source, risk, cost| DiscernmentRequest {
+            entity,
+            band,
+            source,
+            risk,
+            cost,
+        };
+        // Verified live entity with Ojas passes.
+        assert_eq!(
+            engine.discern(&req(
+                EntityId::CORE,
+                CadenceBand::Intelligence,
+                EpistemicSource::Pratyaksha,
+                RiskLevel::BoundedWrite,
+                1
+            )),
+            DiscernmentVerdict::Approve
+        );
+        // Unverified claims cannot mutate or act irreversibly.
+        assert_eq!(
+            engine.discern(&req(
+                EntityId::CORE,
+                CadenceBand::Intelligence,
+                EpistemicSource::Unverified,
+                RiskLevel::ReadOnly,
+                1
+            )),
+            DiscernmentVerdict::Constrain
+        );
+        assert_eq!(
+            engine.discern(&req(
+                EntityId::CORE,
+                CadenceBand::Intelligence,
+                EpistemicSource::Unverified,
+                RiskLevel::BoundedWrite,
+                1
+            )),
+            DiscernmentVerdict::Defer
+        );
+        assert_eq!(
+            engine.discern(&req(
+                EntityId::CORE,
+                CadenceBand::Intelligence,
+                EpistemicSource::Unverified,
+                RiskLevel::Irreversible,
+                1
+            )),
+            DiscernmentVerdict::Veto
+        );
+        // Anumana alone defers irreversible actions for Agama/human confirmation.
+        assert_eq!(
+            engine.discern(&req(
+                EntityId::CORE,
+                CadenceBand::Intelligence,
+                EpistemicSource::Anumana,
+                RiskLevel::Irreversible,
+                1
+            )),
+            DiscernmentVerdict::Defer
+        );
+        // Insufficient Ojas defers.
+        assert_eq!(
+            engine.discern(&req(
+                EntityId::CORE,
+                CadenceBand::Vital,
+                EpistemicSource::Agama,
+                RiskLevel::BoundedWrite,
+                9
+            )),
+            DiscernmentVerdict::Defer
+        );
+        // Unknown / non-live entity is vetoed.
+        assert_eq!(
+            engine.discern(&req(
+                EntityId(999),
+                CadenceBand::Vital,
+                EpistemicSource::Agama,
+                RiskLevel::ReadOnly,
+                1
+            )),
+            DiscernmentVerdict::Veto
+        );
+    }
+
+    #[test]
+    fn alternating_bad_good_sends_still_trip_bodha_eject() {
+        let mut kernel = Kernel::new();
+        let authority = kernel.mint_vitality().unwrap();
+        let mut engine = BuddhiEngine::new(authority);
+        let (_, cap_a) = engine.admit(&mut kernel, EntityId::CORE, 64).unwrap();
+        let _ = engine.admit(&mut kernel, EntityId::SAMPLE, 64).unwrap();
+        let cost = core::num::NonZeroU32::MIN;
+        let msg = |to, word| aios_contracts::IpcMessage {
+            capability: cap_a,
+            from: EntityId::CORE,
+            to,
+            op: aios_contracts::IpcOp::Ping,
+            flow: aios_contracts::FlowMeta::new(
+                aios_contracts::CadenceBand::Vital,
+                word,
+                EntityId::CORE,
+            ),
+            stream: None,
+            word,
+        };
+        // 2 bad -> count 2; 1 good -> decay to 1; 2 bad -> count 3 (Eject!).
+        assert!(engine
+            .spanda_send(&mut kernel, msg(EntityId(999), 1), cost)
+            .is_err());
+        assert!(engine
+            .spanda_send(&mut kernel, msg(EntityId(999), 2), cost)
+            .is_err());
+        assert!(engine
+            .spanda_send(&mut kernel, msg(EntityId::SAMPLE, 3), cost)
+            .is_ok());
+        assert!(engine
+            .spanda_send(&mut kernel, msg(EntityId(999), 4), cost)
+            .is_err());
+        assert!(engine
+            .spanda_send(&mut kernel, msg(EntityId(999), 5), cost)
+            .is_err());
+        assert!(engine.pratibha().bodha.ejections() >= 1);
+    }
+
+    #[test]
+    fn pratyaksha_zero_copy_stream_with_mut_over_vital_kernel() {
+        use aios_contracts::VitalKernel;
+        let mut kernel = Kernel::new();
+        let authority = kernel.mint_vitality().unwrap();
+        let (owner, _) = kernel.admit(authority, EntityId::CORE).unwrap();
+        let handle = kernel.alloc_stream(owner).unwrap();
+        let written = VitalKernel::stream_with_mut(&mut kernel, owner, handle, |buf, len| {
+            let payload = b"vijnana";
+            buf[..payload.len()].copy_from_slice(payload);
+            *len = payload.len();
+            payload.len()
+        })
+        .unwrap();
+        assert_eq!(written, 7);
+        assert_eq!(kernel.stream_read(owner, handle).unwrap(), b"vijnana");
+        kernel.release_stream(owner, handle).unwrap();
     }
 }
