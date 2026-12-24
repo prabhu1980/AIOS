@@ -4,8 +4,8 @@ use core::num::NonZeroU32;
 
 use aios_contracts::{
     BootSlot, CadenceBand, CapabilityHandle, DiscernmentGate, DiscernmentRequest,
-    DiscernmentVerdict, EntityId, EpistemicSource, IpcMessage, LadderOutcome, RecoveryRung,
-    RingError, RiskLevel, Signal, SlotHealth,
+    DiscernmentVerdict, EntityId, EpistemicSource, IpcMessage, IpcOp, LadderOutcome, RecoveryRung,
+    RingError, RiskLevel, Signal, SignalKind, SlotHealth,
 };
 
 use crate::ids;
@@ -38,6 +38,14 @@ struct Bound<C: Copy> {
     entity: EntityId,
     caller: C,
     capability: CapabilityHandle,
+    probe: Option<Probe>,
+}
+
+#[derive(Clone, Copy)]
+struct Probe {
+    generation: u32,
+    peer: Option<EntityId>,
+    pong: Option<(u64, u64)>,
 }
 
 /// One Spanda observation.
@@ -45,6 +53,10 @@ struct Bound<C: Copy> {
 pub struct SpandaReport {
     /// Trusted tick observed on this pulse.
     pub tick: u64,
+    /// Newly expired entities contained during this pulse.
+    pub expired: [Option<EntityId>; MAX_ADMITTED],
+    /// Time in queue, distinct from CPU time running the selected item.
+    pub wait_ticks: Option<u64>,
     /// Band dispatched, if any.
     pub dispatched: Option<CadenceBand>,
     /// Actual work item dispatched, if any.
@@ -135,6 +147,7 @@ impl<C: Copy, A: Copy> BuddhiEngine<C, A> {
                 entity,
                 caller,
                 capability,
+                probe: None,
             });
             return true;
         }
@@ -148,6 +161,65 @@ impl<C: Copy, A: Copy> BuddhiEngine<C, A> {
             .flatten()
             .find(|bound| bound.entity == entity)
             .map(|bound| (bound.caller, bound.capability))
+    }
+
+    /// Current allowance; unknown or expired entities cannot spend.
+    pub fn credits(&self, entity: EntityId) -> u32 {
+        self.pramana.energy_remaining(entity).unwrap_or(0)
+    }
+
+    pub fn is_quarantined(&self, entity: EntityId) -> bool {
+        self.vairagya.is_quarantined(entity)
+    }
+
+    /// Independent health evidence, separate from any individual service fault.
+    pub fn record_slot_health(&mut self, slot: BootSlot, health: SlotHealth) {
+        self.niscaya.slots_mut().record(slot, health);
+    }
+
+    pub fn awaiting_probe(&self, entity: EntityId) -> bool {
+        self.registry
+            .iter()
+            .flatten()
+            .any(|b| b.entity == entity && b.probe.is_some())
+    }
+
+    fn binding_mut(&mut self, entity: EntityId) -> Option<&mut Bound<C>> {
+        self.registry
+            .iter_mut()
+            .flatten()
+            .find(|b| b.entity == entity)
+    }
+
+    /// Only accept a fresh Pong actually received through the replacement binding.
+    pub fn confirm_restart<K: VitalKernel<Caller = C, Authority = A>>(
+        &mut self,
+        kernel: &K,
+        worker: &mut DiscernedEntity,
+        reply: Signal,
+        expected_trace: u64,
+        expected_word: u64,
+    ) -> bool {
+        let Some(bound) = self.binding_mut(worker.id()) else {
+            return false;
+        };
+        let Some(probe) = bound.probe else {
+            return false;
+        };
+        if probe.generation != worker.generation()
+            || !kernel.caller_is_live(bound.caller)
+            || reply.kind != SignalKind::Ipc(IpcOp::Pong)
+            || reply.flow.source_entity != worker.id()
+            || probe.peer != Some(reply.destination)
+            || probe.pong != Some((expected_trace, expected_word))
+            || reply.flow.trace_id != expected_trace
+            || reply.word != expected_word
+            || !worker.confirm_probe()
+        {
+            return false;
+        }
+        bound.probe = None;
+        true
     }
 
     /// Centralized admission. Quarantined or already-live entities are not re-admitted.
@@ -197,7 +269,7 @@ impl<C: Copy, A: Copy> BuddhiEngine<C, A> {
     /// Queues work for a later pulse, feeding Viveka saturation directly to Utsarga.
     pub fn submit_work(&mut self, work: Work) -> Result<(), crate::viveka::VivekaError> {
         let band = work.band;
-        match self.viveka.enqueue(work) {
+        match self.viveka.enqueue_at(work, self.pramana.now()) {
             Ok(()) => {
                 if self.viveka.backpressure(band) == aios_contracts::Backpressure::Clear {
                     self.pratibha.utsarga.observe_clear(band);
@@ -213,14 +285,20 @@ impl<C: Copy, A: Copy> BuddhiEngine<C, A> {
         }
     }
 
+    /// Cancellation has a reserved direct path, including under queue pressure.
+    pub fn cancel_work(&mut self, entity: EntityId, trace_id: u64) -> bool {
+        self.viveka.cancel(entity, trace_id)
+    }
+
     /// Records a heartbeat at the trusted clock.
     pub fn record_heartbeat<T: KalaClock>(
         &mut self,
         entity: EntityId,
         clock: &T,
     ) -> Result<(), PramanaError> {
-        self.pramana.advance_clock(clock.now())?;
-        let res = self.pramana.heartbeat(entity, clock.now());
+        let tick = clock.now();
+        self.pramana.advance_clock(tick)?;
+        let res = self.pramana.heartbeat(entity, tick);
         if res == Err(PramanaError::InvalidTick) {
             let _ = self
                 .pratibha
@@ -265,9 +343,6 @@ impl<C: Copy, A: Copy> BuddhiEngine<C, A> {
     ) -> LadderOutcome {
         let entity_id = entity.id();
         let fallback_id = fallback.id();
-        if !entity.is_healthy() && self.niscaya.is_backoff_gated(entity_id, self.pramana.now()) {
-            return LadderOutcome::Escalate(RecoveryRung::Retry);
-        }
         let mut tick = self.pramana.now();
         let mut outcome = LadderOutcome::Escalate(RecoveryRung::Retry);
         for _ in 0..5 {
@@ -280,6 +355,9 @@ impl<C: Copy, A: Copy> BuddhiEngine<C, A> {
                 fallback,
                 clock: &mut tick,
             });
+            if matches!(report.outcome, LadderOutcome::Waiting { .. }) {
+                return report.outcome;
+            }
             if matches!(
                 report.outcome,
                 LadderOutcome::Degraded | LadderOutcome::Santa
@@ -298,6 +376,13 @@ impl<C: Copy, A: Copy> BuddhiEngine<C, A> {
                     );
                     outcome = LadderOutcome::Escalate(RecoveryRung::Restart);
                     break;
+                }
+                if let Some(bound) = self.binding_mut(entity_id) {
+                    bound.probe = Some(Probe {
+                        generation: entity.generation(),
+                        peer: None,
+                        pong: None,
+                    });
                 }
             }
             if report.outcome == LadderOutcome::Degraded {
@@ -333,7 +418,7 @@ impl<C: Copy, A: Copy> BuddhiEngine<C, A> {
                 break;
             }
         }
-        self.niscaya.record_backoff(entity_id, outcome, tick);
+        self.niscaya.clear_backoff(entity_id);
         let holders = kernel.holder_slots_in_use();
         let caps = kernel.capability_slots_in_use();
         let streams = kernel.stream_slots_in_use();
@@ -381,6 +466,11 @@ impl<C: Copy, A: Copy> BuddhiEngine<C, A> {
         let sender = message.from;
         if self.vairagya.is_quarantined(sender) {
             return Err(FlowError::Vital(PramanaError::Quarantined));
+        }
+        if (self.awaiting_probe(sender) && message.op != IpcOp::Pong)
+            || (self.awaiting_probe(message.to) && message.op != IpcOp::Ping)
+        {
+            return Err(FlowError::Vital(PramanaError::Shuttered));
         }
         let band = message.flow.cadence_band;
         let calm = self.pratibha.is_calm();
@@ -471,6 +561,26 @@ impl<C: Copy, A: Copy> BuddhiEngine<C, A> {
         let signal = kernel
             .ipc_recv_band(caller, cap, band)
             .map_err(FlowError::Ring)?;
+        // Track the actual delivered signals, not a caller-supplied trace or a queue position.
+        match signal.kind {
+            SignalKind::Ipc(IpcOp::Ping) => {
+                if let Some(probe) = self.binding_mut(entity).and_then(|b| b.probe.as_mut()) {
+                    probe.peer = Some(signal.flow.source_entity);
+                    probe.pong = None;
+                }
+            }
+            SignalKind::Ipc(IpcOp::Pong) => {
+                if let Some(probe) = self
+                    .binding_mut(signal.flow.source_entity)
+                    .and_then(|b| b.probe.as_mut())
+                {
+                    if probe.peer == Some(entity) {
+                        probe.pong = Some((signal.flow.trace_id, signal.word));
+                    }
+                }
+            }
+            _ => {}
+        }
         self.viveka.note_band_dispatch(band);
         if self.pratibha.utsarga.pressured_mask() != 0 {
             self.pratibha.utsarga.observe_clear(band);
@@ -582,14 +692,20 @@ impl<C: Copy, A: Copy> BuddhiEngine<C, A> {
         let dispatched = {
             let vairagya = &self.vairagya;
             let pramana = &self.pramana;
-            match self.viveka.dispatch_where(|work| {
+            let registry = &self.registry;
+            match self.viveka.dispatch_where_at(tick, |work| {
                 if vairagya.is_quarantined(work.entity)
                     || !pramana.is_admitted(work.entity)
                     || !pramana.is_live(work.entity)
                     || work.cost.get() > pramana.energy_budget(work.entity).unwrap_or(0)
                 {
                     DispatchDecision::Drop
-                } else if pramana.energy_remaining(work.entity).unwrap_or(0) < work.cost.get() {
+                } else if pramana.energy_remaining(work.entity).unwrap_or(0) < work.cost.get()
+                    || registry
+                        .iter()
+                        .flatten()
+                        .any(|b| b.entity == work.entity && b.probe.is_some())
+                {
                     DispatchDecision::Defer
                 } else {
                     DispatchDecision::Run
@@ -599,7 +715,7 @@ impl<C: Copy, A: Copy> BuddhiEngine<C, A> {
                     self.pramana.charge(work.entity, work.cost)?;
                     Some(work)
                 }
-                Err(VivekaError::Deferred) => return Err(PramanaError::Starved),
+                Err(VivekaError::Deferred) => None,
                 Err(_) => None,
             }
         };
@@ -618,6 +734,8 @@ impl<C: Copy, A: Copy> BuddhiEngine<C, A> {
         let vishranti = self.pratibha.vishranti.observe_pulse(dispatched.is_some());
         Ok(SpandaReport {
             tick,
+            expired,
+            wait_ticks: dispatched.map(|_| self.viveka.last_wait_ticks()),
             dispatched: dispatched.map(|work| work.band),
             work: dispatched,
             vishranti,
@@ -636,8 +754,8 @@ impl<C: Copy, A: Copy> BuddhiEngine<C, A> {
             .any(|bound| kernel.pending_mask(bound.entity) != 0)
     }
 
-    /// One self-healing Śiva–Śakti cycle: runs a bounded `spanda_tick`, renews `Ojas`
-    /// on Viśrānti's *Ekādaśa* stretch (11 active pulses), and yields into Ānandamaya
+    /// One self-healing cycle: elapsed time renews Ojas independently of active pulses.
+    /// A bounded dispatch yields into Ānandamaya
     /// stillness (`enter_stillness`, e.g. `stillness::idle_once`) once quiet and clear.
     pub fn self_heal_cycle<K: VitalKernel<Caller = C, Authority = A>, T: KalaClock>(
         &mut self,
@@ -646,9 +764,6 @@ impl<C: Copy, A: Copy> BuddhiEngine<C, A> {
         mut enter_stillness: impl FnMut(),
     ) -> Result<SpandaReport, PramanaError> {
         let report = self.spanda_tick(kernel, clock)?;
-        if report.vishranti == Some(VishrantiCue::RefreshEpoch) {
-            self.refill_ojas();
-        }
         if report.work.is_none()
             && !self.has_pending_signals(kernel)
             && self.pratibha.vishranti.ready_for_stillness()
@@ -659,6 +774,7 @@ impl<C: Copy, A: Copy> BuddhiEngine<C, A> {
     }
 
     fn forget(&mut self, entity: EntityId) {
+        self.viveka.purge(entity);
         self.pratibha.forget_entity(entity);
         self.niscaya.clear_backoff(entity);
         if let Some(index) = self
@@ -692,6 +808,9 @@ impl<C: Copy, A: Copy> DiscernmentGate for BuddhiEngine<C, A> {
         // Pramāṇa: entity must be admitted and live.
         if !self.pramana.is_live(req.entity) {
             return DiscernmentVerdict::Veto;
+        }
+        if self.awaiting_probe(req.entity) {
+            return DiscernmentVerdict::Defer;
         }
         // Utsarga: shed/defer excess Background under pressure.
         if self.pratibha.utsarga.should_shed_background(req.band) {
@@ -887,6 +1006,8 @@ fn prove_viveka<
     for i in 0..8u64 {
         if engine
             .submit_work(Work {
+                trace_id: i + 1,
+                word: 0,
                 entity: EntityId::SAMPLE,
                 band: CadenceBand::Reflex,
                 cost,
@@ -895,10 +1016,11 @@ fn prove_viveka<
         {
             return fail(console, "vijnanamaya failed: reflex enqueue");
         }
-        let _ = i;
     }
     if engine
         .submit_work(Work {
+            trace_id: 102,
+            word: 0,
             entity: EntityId::CORE,
             band: CadenceBand::Background,
             cost,
@@ -906,6 +1028,8 @@ fn prove_viveka<
         .is_err()
         || engine
             .submit_work(Work {
+                trace_id: 103,
+                word: 0,
                 entity: EntityId::CORE,
                 band: CadenceBand::Intelligence,
                 cost,
@@ -931,7 +1055,6 @@ fn prove_viveka<
             },
             Err(_) => return fail(console, "vijnanamaya failed: viveka tick"),
         }
-        engine.refill_ojas();
     }
     if !saw_background || !saw_intelligence {
         return fail(console, "vijnanamaya failed: lower band starved");
@@ -1039,6 +1162,56 @@ fn prove_vairagya<
     true
 }
 
+/// Exercise a distinct challenge and reply over the actual L1 mailbox.
+fn prove_replacement<K: VitalKernel>(
+    engine: &mut BuddhiEngine<K::Caller, K::Authority>,
+    kernel: &mut K,
+    worker: &mut DiscernedEntity,
+) -> bool {
+    let peer = EntityId::CORE;
+    let Some((_, peer_cap)) = engine.caller(peer) else {
+        return false;
+    };
+    let Some((_, worker_cap)) = engine.caller(worker.id()) else {
+        return false;
+    };
+    let challenge = 0x35_0000 + u64::from(worker.generation());
+    let ping = IpcMessage {
+        capability: peer_cap,
+        from: peer,
+        to: worker.id(),
+        op: IpcOp::Ping,
+        flow: aios_contracts::FlowMeta::new(CadenceBand::Vital, 0, peer),
+        stream: None,
+        word: challenge,
+    };
+    let Ok(sent) = engine.spanda_send(kernel, ping, NonZeroU32::MIN) else {
+        return false;
+    };
+    let Ok(received) = engine.spanda_recv(kernel, worker.id()) else {
+        return false;
+    };
+    if received.flow.trace_id != sent || received.word != challenge {
+        return false;
+    }
+    let pong = IpcMessage {
+        capability: worker_cap,
+        from: worker.id(),
+        to: peer,
+        op: IpcOp::Pong,
+        flow: aios_contracts::FlowMeta::new(CadenceBand::Vital, 0, worker.id()),
+        word: received.word,
+        stream: None,
+    };
+    let Ok(reply_id) = engine.spanda_send(kernel, pong, NonZeroU32::MIN) else {
+        return false;
+    };
+    let Ok(reply) = engine.spanda_recv(kernel, peer) else {
+        return false;
+    };
+    engine.confirm_restart(kernel, worker, reply, reply_id, challenge)
+}
+
 fn prove_niscaya<
     Out: BuddhiConsole,
     C: Copy,
@@ -1052,14 +1225,21 @@ fn prove_niscaya<
     clock: &mut T,
 ) -> bool {
     console.writeln("niscaya: fault injected");
-    let _ = clock;
-
     engine.sample.inject(FaultKind::Transient);
     engine.niscaya = Niscaya::new(2, 1);
     let mut sample = engine.sample;
     let mut fallback = engine.fallback;
-    if engine.request_recovery(kernel, &mut sample, &mut fallback)
-        != LadderOutcome::Recovered(RecoveryRung::Retry)
+    if !matches!(
+        engine.request_recovery(kernel, &mut sample, &mut fallback),
+        LadderOutcome::Waiting { .. }
+    ) {
+        return fail(console, "vijnanamaya failed: missing retry deadline");
+    }
+    clock.advance();
+    if engine.record_heartbeat(EntityId::CORE, clock).is_err()
+        || engine.spanda_tick(kernel, clock).is_err()
+        || engine.request_recovery(kernel, &mut sample, &mut fallback)
+            != LadderOutcome::Recovered(RecoveryRung::Retry)
     {
         return fail(console, "vijnanamaya failed: rung 1");
     }
@@ -1068,11 +1248,11 @@ fn prove_niscaya<
     console.writeln("niscaya: rung 1 retry");
 
     engine.sample.inject(FaultKind::Persistent);
-    engine.niscaya = Niscaya::new(1, 1);
+    engine.niscaya = Niscaya::new(0, 1);
     let mut sample = engine.sample;
     let mut fallback = engine.fallback;
-    if engine.request_recovery(kernel, &mut sample, &mut fallback)
-        != LadderOutcome::Recovered(RecoveryRung::Restart)
+    if engine.request_recovery(kernel, &mut sample, &mut fallback) != LadderOutcome::AwaitingProbe
+        || !prove_replacement(engine, kernel, &mut sample)
     {
         return fail(console, "vijnanamaya failed: rung 2");
     }
@@ -1084,7 +1264,7 @@ fn prove_niscaya<
     console.writeln("niscaya: rung 2 restart");
 
     engine.sample.inject(FaultKind::Fatal);
-    engine.niscaya = Niscaya::new(1, 1);
+    engine.niscaya = Niscaya::new(0, 1);
     engine.fallback = DiscernedEntity::new(ids::FALLBACK);
     let mut sample = engine.sample;
     let mut fallback = engine.fallback;
@@ -1103,7 +1283,7 @@ fn prove_niscaya<
         return fail(console, "vijnanamaya failed: rung4 admit");
     }
     serial.inject(FaultKind::Systemic);
-    let mut niscaya = Niscaya::new(1, 1);
+    let mut niscaya = Niscaya::new(0, 1);
     niscaya
         .slots_mut()
         .record(BootSlot::A, SlotHealth::Unhealthy);
@@ -1132,7 +1312,7 @@ fn prove_niscaya<
         return fail(console, "vijnanamaya failed: rung5 admit");
     }
     clock_entity.inject(FaultKind::Systemic);
-    let mut niscaya = Niscaya::new(1, 1);
+    let mut niscaya = Niscaya::new(0, 1);
     niscaya
         .slots_mut()
         .record(BootSlot::A, SlotHealth::Unhealthy);
@@ -1178,7 +1358,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "3.5R deferred dispatch prevents automatic Ojas renewal"]
+
     fn regression_35r_eight_credits_allow_progress_after_epoch_renewal() {
         use crate::pramana::PramanaError;
         use crate::pratibha::VISHRANTI_STRETCH_CADENCE;
@@ -1189,13 +1369,15 @@ mod tests {
         let mut clock = StepClock::new(0);
         engine.admit(&mut kernel, EntityId::CORE, 8).unwrap();
         let work = Work {
+            trace_id: 104,
+            word: 0,
             entity: EntityId::CORE,
             band: aios_contracts::CadenceBand::Vital,
             cost: core::num::NonZeroU32::MIN,
         };
         // No peer can advance the epoch for this lone worker. Leave job nine queued.
-        for _ in 0..9 {
-            engine.submit_work(work).unwrap();
+        for trace_id in 1..=9 {
+            engine.submit_work(Work { trace_id, ..work }).unwrap();
         }
         let mut completed = 0;
         for _ in 0..=VISHRANTI_STRETCH_CADENCE {
@@ -1204,8 +1386,14 @@ mod tests {
             match engine.self_heal_cycle(&mut kernel, &clock, || {}) {
                 Ok(report) => {
                     if let Some(dispatched) = report.work {
-                        assert_eq!(dispatched, work);
                         completed += 1;
+                        assert_eq!(
+                            dispatched,
+                            Work {
+                                trace_id: completed,
+                                ..work
+                            }
+                        );
                     }
                 }
                 Err(PramanaError::Starved) => continue,
@@ -1216,7 +1404,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "3.5R heartbeat samples the IRQ clock twice"]
+
     fn regression_35r_heartbeat_uses_one_clock_snapshot() {
         use core::cell::Cell;
 
@@ -1239,7 +1427,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "3.5R a retry executes before the trusted clock advances"]
+
     fn regression_35r_transient_retry_waits_for_elapsed_tick() {
         use crate::niscaya::{DiscernedEntity, FaultKind};
         use aios_contracts::{LadderOutcome, RecoveryRung};
@@ -1265,6 +1453,180 @@ mod tests {
             LadderOutcome::Recovered(RecoveryRung::Retry)
         );
         assert!(sample.is_healthy());
+    }
+
+    #[test]
+    fn ten_thousand_jobs_progress_with_automatic_elapsed_renewal() {
+        use crate::kala::SampledTick;
+        use crate::viveka::Work;
+        use core::num::NonZeroU32;
+        for budget in [1, 8, 11, 64] {
+            let mut kernel = Kernel::new();
+            let mut engine = BuddhiEngine::new(kernel.mint_vitality().unwrap());
+            engine.admit(&mut kernel, EntityId::CORE, budget).unwrap();
+            let mut completed = 0;
+            let mut pending = None;
+            // Even a one-credit entity must finish before 10,001 epochs.
+            for now in 1..=110_011 {
+                let at = SampledTick(now);
+                engine.record_heartbeat(EntityId::CORE, &at).unwrap();
+                if pending.is_none() {
+                    let job = Work {
+                        entity: EntityId::CORE,
+                        band: aios_contracts::CadenceBand::Vital,
+                        cost: NonZeroU32::MIN,
+                        trace_id: completed + 1,
+                        word: completed * 5,
+                    };
+                    engine.submit_work(job).unwrap();
+                    pending = Some(job);
+                }
+                let before = engine.credits(EntityId::CORE);
+                assert!(before <= budget);
+                let report = engine.self_heal_cycle(&mut kernel, &at, || {}).unwrap();
+                if report.work.is_some() {
+                    assert_eq!(report.work, pending.take());
+                    assert!(report.wait_ticks.unwrap() <= 11);
+                    assert_eq!(engine.credits(EntityId::CORE) + 1, before);
+                    completed += 1;
+                    if completed == 10_000 {
+                        break;
+                    }
+                } else {
+                    assert_eq!(before, 0);
+                }
+            }
+            assert_eq!(completed, 10_000, "budget {budget}");
+        }
+    }
+
+    #[test]
+    fn ipc_only_variable_cost_renews_once_across_skipped_epochs() {
+        use crate::kala::SampledTick;
+        use aios_contracts::{CadenceBand, FlowMeta, IpcMessage, IpcOp};
+        use core::num::NonZeroU32;
+        for budget in [1, 8, 11, 64] {
+            let mut kernel = Kernel::new();
+            let mut engine = BuddhiEngine::new(kernel.mint_vitality().unwrap());
+            let (from, to) = (EntityId::CORE, EntityId::SAMPLE);
+            let (_, capability) = engine.admit(&mut kernel, from, budget).unwrap();
+            engine.admit(&mut kernel, to, 1).unwrap();
+            let msg = IpcMessage {
+                capability,
+                from,
+                to,
+                op: IpcOp::Ping,
+                stream: None,
+                flow: FlowMeta::new(CadenceBand::Vital, 0, from),
+                word: 17,
+            };
+            for tick in [0, 11, 22, 99, 110] {
+                let at = SampledTick(tick);
+                engine.record_heartbeat(from, &at).unwrap();
+                engine.record_heartbeat(to, &at).unwrap();
+                assert_eq!(engine.credits(from), budget);
+                let mut left = budget;
+                while left > 0 {
+                    let fee = left.min(3);
+                    let trace = engine
+                        .spanda_send(&mut kernel, msg, NonZeroU32::new(fee).unwrap())
+                        .unwrap();
+                    assert_eq!(
+                        engine.spanda_recv(&mut kernel, to).unwrap().flow.trace_id,
+                        trace
+                    );
+                    left -= fee;
+                    assert_eq!(engine.credits(from), left);
+                }
+                engine.record_heartbeat(from, &at).unwrap();
+                assert!(engine
+                    .spanda_send(&mut kernel, msg, NonZeroU32::MIN)
+                    .is_err());
+                assert_eq!(engine.credits(from), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn independent_late_deadlines_and_healthy_peer_survive_worker_failures() {
+        use crate::kala::SampledTick;
+        use crate::niscaya::{DiscernedEntity, FaultKind, Niscaya};
+        use aios_contracts::{BootSlot, LadderOutcome, RecoveryRung, SlotHealth};
+        let mut kernel = Kernel::new();
+        let mut engine = BuddhiEngine::new(kernel.mint_vitality().unwrap());
+        engine.niscaya = Niscaya::new(3, 1);
+        engine.record_slot_health(BootSlot::A, SlotHealth::Healthy);
+        let peer = EntityId::CORE;
+        let mut worker = DiscernedEntity::new(EntityId::SAMPLE);
+        let mut helper = DiscernedEntity::new(EntityId(77));
+        let mut fallback = DiscernedEntity::new(crate::ids::FALLBACK);
+        let (peer_token, _) = engine.admit(&mut kernel, peer, 8).unwrap();
+        let (old, _) = engine.admit(&mut kernel, worker.id(), 8).unwrap();
+        engine.admit(&mut kernel, helper.id(), 8).unwrap();
+        engine
+            .record_heartbeat(worker.id(), &SampledTick(15))
+            .unwrap();
+        for now in [20, 20, 21, 22, 24, 27, 28] {
+            let at = SampledTick(now);
+            engine.record_heartbeat(peer, &at).unwrap();
+            engine.record_heartbeat(helper.id(), &at).unwrap();
+            let report = engine.spanda_tick(&mut kernel, &at).unwrap();
+            if report.expired.contains(&Some(worker.id())) {
+                assert_eq!(now, 20);
+                assert!(!kernel.caller_is_live(old));
+                assert!(engine.is_quarantined(worker.id()));
+                worker.inject(FaultKind::Persistent);
+            }
+            if now == 21 {
+                helper.inject(FaultKind::Transient);
+                assert_eq!(
+                    engine.request_recovery(&mut kernel, &mut helper, &mut fallback),
+                    LadderOutcome::Waiting { ready_at: 22 }
+                );
+            } else if now == 22 {
+                assert_eq!(
+                    engine.request_recovery(&mut kernel, &mut helper, &mut fallback),
+                    LadderOutcome::Recovered(RecoveryRung::Retry)
+                );
+            }
+            let expected = match now {
+                20 => LadderOutcome::Waiting { ready_at: 21 },
+                21 | 22 => LadderOutcome::Waiting { ready_at: 23 },
+                // Wake one beat late. Never shorten the next four-beat interval.
+                24 | 27 => LadderOutcome::Waiting { ready_at: 28 },
+                _ => LadderOutcome::AwaitingProbe,
+            };
+            assert_eq!(
+                engine.request_recovery(&mut kernel, &mut worker, &mut fallback),
+                expected
+            );
+            assert!(kernel.caller_is_live(peer_token));
+        }
+        assert!(!worker.is_healthy());
+        assert!(super::prove_replacement(
+            &mut engine,
+            &mut kernel,
+            &mut worker
+        ));
+        assert!(worker.is_healthy());
+        worker.inject(FaultKind::Fatal);
+        fallback.inject(FaultKind::Fatal);
+        for now in [28, 29, 31, 35] {
+            let at = SampledTick(now);
+            engine.record_heartbeat(peer, &at).unwrap();
+            engine.record_heartbeat(worker.id(), &at).unwrap();
+            engine.spanda_tick(&mut kernel, &at).unwrap();
+            let outcome = engine.request_recovery(&mut kernel, &mut worker, &mut fallback);
+            if now < 35 {
+                assert!(matches!(outcome, LadderOutcome::Waiting { .. }));
+            } else {
+                assert_eq!(outcome, LadderOutcome::Contained);
+                assert!(engine.is_quarantined(worker.id()));
+                assert!(!kernel.is_admitted(worker.id()));
+                assert!(!engine.niscaya.in_santa());
+            }
+            assert!(kernel.caller_is_live(peer_token));
+        }
     }
 
     #[test]
@@ -1309,6 +1671,8 @@ mod tests {
         let cost = core::num::NonZeroU32::new(1).unwrap();
         engine
             .submit_work(crate::viveka::Work {
+                trace_id: 105,
+                word: 0,
                 entity: EntityId(99),
                 band: aios_contracts::CadenceBand::Vital,
                 cost,
@@ -1316,6 +1680,8 @@ mod tests {
             .unwrap();
         engine
             .submit_work(crate::viveka::Work {
+                trace_id: 106,
+                word: 0,
                 entity: EntityId::SAMPLE,
                 band: aios_contracts::CadenceBand::Vital,
                 cost,
@@ -1323,6 +1689,8 @@ mod tests {
             .unwrap();
         engine
             .submit_work(crate::viveka::Work {
+                trace_id: 107,
+                word: 0,
                 entity: EntityId::CORE,
                 band: aios_contracts::CadenceBand::Intelligence,
                 cost,
@@ -1349,6 +1717,8 @@ mod tests {
         engine.admit(&mut kernel, EntityId::SAMPLE, 8).unwrap();
         engine
             .submit_work(crate::viveka::Work {
+                trace_id: 108,
+                word: 0,
                 entity: EntityId::SAMPLE,
                 band: aios_contracts::CadenceBand::Vital,
                 cost: core::num::NonZeroU32::new(1).unwrap(),
@@ -1362,6 +1732,12 @@ mod tests {
         engine.niscaya = crate::niscaya::Niscaya::new(2, 1);
         let mut sample = engine.sample;
         let mut fallback = engine.fallback;
+        assert_eq!(
+            engine.request_recovery(&mut kernel, &mut sample, &mut fallback),
+            aios_contracts::LadderOutcome::Waiting { ready_at: 2 }
+        );
+        clock.advance();
+        engine.spanda_tick(&mut kernel, &clock).unwrap();
         assert_eq!(
             engine.request_recovery(&mut kernel, &mut sample, &mut fallback),
             aios_contracts::LadderOutcome::Recovered(aios_contracts::RecoveryRung::Retry)
@@ -1388,9 +1764,12 @@ mod tests {
                 authority,
             );
         let mut clock = StepClock::new(1);
+        engine.admit(&mut kernel, EntityId::CORE, 8).unwrap();
         let (original, _) = engine.admit(&mut kernel, EntityId::SAMPLE, 8).unwrap();
         engine
             .submit_work(crate::viveka::Work {
+                trace_id: 109,
+                word: 0,
                 entity: EntityId::SAMPLE,
                 band: aios_contracts::CadenceBand::Vital,
                 cost: core::num::NonZeroU32::new(1).unwrap(),
@@ -1413,8 +1792,17 @@ mod tests {
         let mut fallback = engine.fallback;
         assert_eq!(
             engine.request_recovery(&mut kernel, &mut sample, &mut fallback),
-            aios_contracts::LadderOutcome::Recovered(aios_contracts::RecoveryRung::Restart)
+            aios_contracts::LadderOutcome::AwaitingProbe
         );
+        assert!(!sample.is_healthy());
+        assert!(engine.awaiting_probe(sample.id()));
+        assert!(super::prove_replacement(
+            &mut engine,
+            &mut kernel,
+            &mut sample
+        ));
+        assert!(sample.is_healthy());
+        assert!(!engine.awaiting_probe(sample.id()));
         engine.sample = sample;
         engine.fallback = fallback;
         let (fresh, _) = engine.caller(EntityId::SAMPLE).expect("replacement caller");
@@ -1425,6 +1813,8 @@ mod tests {
         engine.record_heartbeat(EntityId::SAMPLE, &clock).unwrap();
         engine
             .submit_work(crate::viveka::Work {
+                trace_id: 110,
+                word: 0,
                 entity: EntityId::SAMPLE,
                 band: aios_contracts::CadenceBand::Vital,
                 cost: core::num::NonZeroU32::new(1).unwrap(),
@@ -1468,6 +1858,8 @@ mod tests {
         assert!(!kernel.is_admitted(EntityId::SAMPLE));
         engine
             .submit_work(crate::viveka::Work {
+                trace_id: 111,
+                word: 0,
                 entity: EntityId::CORE,
                 band: aios_contracts::CadenceBand::Vital,
                 cost: core::num::NonZeroU32::new(1).unwrap(),
@@ -1622,7 +2014,7 @@ mod tests {
         let outcome = engine.request_recovery(&mut kernel, &mut sample, &mut fallback);
         assert_eq!(
             outcome,
-            aios_contracts::LadderOutcome::Recovered(aios_contracts::RecoveryRung::Retry)
+            aios_contracts::LadderOutcome::Waiting { ready_at: 1 }
         );
         assert!(engine.recovery_ready_at() >= 1);
         assert!(!engine.recovery_ready(0));
@@ -1779,12 +2171,14 @@ mod tests {
         let mut clock = StepClock::new(0);
         let mut slept = 0u32;
 
-        // Drive 11 active pulses (Ekadasa): last pulse triggers RefreshEpoch -> Ojas refilled.
+        // Tick eleven refills first, then charges this pulse's work exactly once.
         for _ in 0..crate::pratibha::VISHRANTI_STRETCH_CADENCE {
             clock.advance();
             engine.record_heartbeat(EntityId::CORE, &clock).unwrap();
             engine
                 .submit_work(crate::viveka::Work {
+                    trace_id: 112,
+                    word: 0,
                     entity: EntityId::CORE,
                     band: aios_contracts::CadenceBand::Vital,
                     cost: core::num::NonZeroU32::MIN,
@@ -1795,7 +2189,7 @@ mod tests {
                 .unwrap();
             assert_eq!(slept, 0);
             if report.vishranti == Some(crate::pratibha::VishrantiCue::RefreshEpoch) {
-                assert_eq!(engine.pramana.energy_remaining(EntityId::CORE), Some(16));
+                assert_eq!(engine.pramana.energy_remaining(EntityId::CORE), Some(15));
             }
         }
         assert_eq!(engine.pratibha().vishranti.stretches(), 1);

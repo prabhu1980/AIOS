@@ -30,6 +30,7 @@ pub struct ManasStepReport {
 pub struct ManasEngine {
     guna: GunaGovernor,
     focus: FocusTable,
+    current: Option<Percept>,
     memory: SmrtiStore,
     strikes: [Option<(EntityId, u8)>; NORMAL_FOCUS_SLOTS],
     viparyaya_drops: u32,
@@ -41,6 +42,7 @@ impl ManasEngine {
         Self {
             guna: GunaGovernor::new(),
             focus: FocusTable::new(),
+            current: None,
             memory: SmrtiStore::new(),
             strikes: [None; NORMAL_FOCUS_SLOTS],
             viparyaya_drops: 0,
@@ -132,7 +134,36 @@ impl ManasEngine {
     /// with per-entity strike containment, and registers valid percepts inside
     /// the `11 + 1` focus table.
     pub fn perceive_event(&mut self, event: &SensoryEvent) -> Result<Percept, FocusError> {
-        let percept = perceive(event);
+        self.perceive_event_at(event, event.tick)
+    }
+
+    /// Single-generation inputs. The trusted runtime provides the sample time.
+    pub fn perceive_event_at(
+        &mut self,
+        event: &SensoryEvent,
+        now: u64,
+    ) -> Result<Percept, FocusError> {
+        self.perceive_witnessed(event, 1, 1, now)
+    }
+
+    /// The runtime supplies the observed and currently admitted source generations.
+    /// Reject retired and expired events before they can supersede a human override.
+    pub fn perceive_witnessed(
+        &mut self,
+        event: &SensoryEvent,
+        observed_generation: u64,
+        live_generation: u64,
+        now: u64,
+    ) -> Result<Percept, FocusError> {
+        if observed_generation == 0
+            || live_generation != observed_generation
+            || event.tick > now
+            || now - event.tick > crate::MAX_SMRTI_AGE_TICKS
+        {
+            return Err(FocusError::Stale);
+        }
+        let mut percept = perceive(event);
+        percept.generation = observed_generation;
         if percept.vritti == Vritti::Viparyaya {
             let _ = self.record_viparyaya(event.source_entity);
             return Ok(percept);
@@ -143,6 +174,7 @@ impl ManasEngine {
             return Err(FocusError::Afflicted);
         }
         self.focus.acquire(FocusEntry {
+            evidence: Some(percept),
             entity: percept.source_entity,
             band: percept.band,
             trace_id: percept.trace_id,
@@ -150,24 +182,59 @@ impl ManasEngine {
             human_override: percept.human_override,
         })?;
         if percept.human_override {
-            let _ = self.guna.observe(GunaInputs {
-                active: true,
-                under_pressure: false,
-                human_override: true,
-                reflex_fault: false,
-            });
+            self.current = None;
+            self.guna.wake();
         }
         Ok(percept)
     }
 
-    /// Submits a *Saṁkalpa* [`IntentProposal`] to live L2 `gate` (*Buddhi*).
+    /// Submit one decision tied to the selected event. Check the live generation
+    /// and age again because the focus queue may have waited for many pulses.
+    pub fn propose_from<G: DiscernmentGate>(
+        &mut self,
+        gate: &G,
+        percept: &Percept,
+        live_generation: u64,
+        now: u64,
+        proposal: IntentProposal,
+    ) -> SamkalpaOutcome {
+        if self.current.as_ref() != Some(percept)
+            || percept.generation != live_generation
+            || now < percept.tick
+            || now - percept.tick > crate::MAX_SMRTI_AGE_TICKS
+            || proposal.entity != percept.source_entity
+            || proposal.band != percept.band
+            || proposal.source != percept.epistemic
+            || proposal.vritti != percept.vritti
+            || proposal.trace_id != percept.trace_id
+            || proposal.word != percept.word
+        {
+            return SamkalpaOutcome::Vetoed;
+        }
+        match self.propose_and_discern(gate, proposal) {
+            SamkalpaOutcome::Cleared(mut approved) => {
+                self.current = None;
+                approved.bind_evidence(percept);
+                SamkalpaOutcome::Cleared(approved)
+            }
+            other => other,
+        }
+    }
+
+    /// Trusted internal proposals. External stimuli use [`Self::propose_from`].
     pub fn propose_and_discern<G: DiscernmentGate>(
         &mut self,
         gate: &G,
         proposal: IntentProposal,
     ) -> SamkalpaOutcome {
         let is_human_agama = proposal.vritti == Vritti::Pramana
-            && proposal.source == aios_contracts::EpistemicSource::Agama;
+            && proposal.source == aios_contracts::EpistemicSource::Agama
+            && self.current.is_some_and(|p| {
+                p.human_override
+                    && p.source_entity == proposal.entity
+                    && p.trace_id == proposal.trace_id
+                    && p.word == proposal.word
+            });
         if !is_human_agama && self.is_afflicted(proposal.entity) {
             return SamkalpaOutcome::Vetoed;
         }
@@ -199,6 +266,7 @@ impl ManasEngine {
         } else {
             None
         };
+        self.current = focused.and_then(|entry| entry.evidence);
         let scrubbed = if guna == Guna::Tamas && (prev != Guna::Tamas || under_pressure) {
             self.memory.scrub_all_scratch()
         } else {
@@ -241,6 +309,9 @@ impl ManasEngine {
     /// Purges focus, scratch, `service-state`, and *Viparyaya* strikes for a
     /// quarantined/exited entity.
     pub fn forget_entity(&mut self, entity: EntityId) {
+        if self.current.is_some_and(|p| p.source_entity == entity) {
+            self.current = None;
+        }
         self.focus.clear_entity(entity);
         self.memory.purge_entity(entity);
         for slot in self.strikes.iter_mut() {

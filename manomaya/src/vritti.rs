@@ -32,7 +32,8 @@ pub const fn classify_stimulus(event: &SensoryEvent) -> (Vritti, EpistemicSource
 pub const fn is_smrti_fresh(meta: &RecordMeta, expected_generation: u64, now: u64) -> bool {
     meta.generation != 0
         && meta.generation == expected_generation
-        && now.saturating_sub(meta.tick) <= MAX_SMRTI_AGE_TICKS
+        && meta.tick <= now
+        && now - meta.tick <= MAX_SMRTI_AGE_TICKS
         && !matches!(meta.vritti, Vritti::Viparyaya)
 }
 
@@ -88,6 +89,7 @@ mod tests {
             digest: 0x1234,
         };
         assert!(is_smrti_fresh(&meta, 3, 10));
+        assert!(!is_smrti_fresh(&meta, 3, 9));
         assert!(is_smrti_fresh(&meta, 3, 10 + MAX_SMRTI_AGE_TICKS));
         assert!(!is_smrti_fresh(&meta, 3, 10 + MAX_SMRTI_AGE_TICKS + 1));
         assert!(!is_smrti_fresh(&meta, 4, 10));

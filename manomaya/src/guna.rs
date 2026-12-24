@@ -9,6 +9,8 @@ pub const RAJAS_BURST_CAP: u8 = 5;
 pub const TAMAS_QUIET_THRESHOLD: u32 = 3;
 /// *Ekādaśa* renewal cadence guiding balanced `Guna` return to `Sattva`.
 pub const GUNA_CADENCE: u32 = 11;
+/// Normal state changes hold for two pulses. Pressure and direct wake preempt.
+pub const MIN_RESIDENCE: u32 = 2;
 
 /// Inputs observed by the Tri-Guṇa governor on one cycle pulse.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -26,6 +28,8 @@ pub struct GunaInputs {
 /// Tri-Guṇa focus and poise governor for L3 `Manomaya`.
 pub struct GunaGovernor {
     state: Guna,
+    residence: u32,
+    clear_streak: u32,
     rajas_streak: u8,
     quiet_streak: u32,
     pulses: u32,
@@ -37,6 +41,8 @@ impl GunaGovernor {
     pub const fn new() -> Self {
         Self {
             state: Guna::Sattva,
+            residence: MIN_RESIDENCE,
+            clear_streak: MIN_RESIDENCE,
             rajas_streak: 0,
             quiet_streak: 0,
             pulses: 0,
@@ -53,6 +59,23 @@ impl GunaGovernor {
     /// Total *Guṇa* transitions observed.
     pub const fn transitions(&self) -> u32 {
         self.transitions
+    }
+
+    /// Pulses resident in this state, including the initial poised period.
+    pub const fn residence(&self) -> u32 {
+        self.residence
+    }
+
+    /// Wake on ingress without counting receipt as an extra clock pulse.
+    pub(crate) fn wake(&mut self) {
+        self.quiet_streak = 0;
+        self.rajas_streak = 0;
+        self.clear_streak = MIN_RESIDENCE;
+        if self.state != Guna::Sattva {
+            self.transitions = self.transitions.saturating_add(1);
+            self.state = Guna::Sattva;
+            self.residence = 0;
+        }
     }
 
     /// True when `band` is permitted under the current *Guṇa*.
@@ -74,20 +97,29 @@ impl GunaGovernor {
 
         // Unconditional Tamas break: human override or Reflex fault always wakes.
         if input.human_override || input.reflex_fault {
-            self.quiet_streak = 0;
-            self.rajas_streak = 0;
-            self.state = Guna::Sattva;
-            if prev != self.state {
-                self.transitions = self.transitions.saturating_add(1);
-            }
+            self.wake();
+            self.residence = self.residence.saturating_add(1);
             return self.state;
         }
 
+        self.clear_streak = if input.under_pressure {
+            0
+        } else {
+            self.clear_streak.saturating_add(1)
+        };
         if input.under_pressure {
             // Dampen agitation under pressure/hunger rather than thrashing.
             self.rajas_streak = 0;
             self.quiet_streak = self.quiet_streak.saturating_add(1);
             self.state = Guna::Tamas;
+        } else if self.residence < MIN_RESIDENCE || self.clear_streak < MIN_RESIDENCE {
+            self.quiet_streak = if input.active {
+                0
+            } else {
+                self.quiet_streak.saturating_add(1)
+            };
+            self.residence = self.residence.saturating_add(1);
+            return self.state;
         } else if input.active {
             self.quiet_streak = 0;
             match self.state {
@@ -113,7 +145,7 @@ impl GunaGovernor {
             self.quiet_streak = self.quiet_streak.saturating_add(1);
             if self.quiet_streak >= TAMAS_QUIET_THRESHOLD {
                 self.state = Guna::Tamas;
-            } else {
+            } else if self.state != Guna::Tamas {
                 self.state = Guna::Sattva;
             }
         }
@@ -126,6 +158,9 @@ impl GunaGovernor {
 
         if prev != self.state {
             self.transitions = self.transitions.saturating_add(1);
+            self.residence = 1;
+        } else {
+            self.residence = self.residence.saturating_add(1);
         }
         self.state
     }
@@ -170,6 +205,33 @@ mod tests {
             }
         }
         assert!(returned);
+    }
+
+    #[test]
+    fn residence_and_clear_hysteresis_ignore_chatter_but_allow_reflex() {
+        let mut g = GunaGovernor::new();
+        assert_eq!(g.observe(active()), Guna::Rajas);
+        assert_eq!(g.residence(), 1);
+        assert_eq!(g.observe(quiet()), Guna::Rajas);
+        assert_eq!(g.residence(), 2);
+        let pressure = GunaInputs {
+            under_pressure: true,
+            ..active()
+        };
+        for _ in 0..6 {
+            assert_eq!(g.observe(pressure), Guna::Tamas);
+            assert_eq!(g.observe(active()), Guna::Tamas);
+        }
+        assert_eq!(g.transitions(), 2);
+        assert_eq!(g.observe(active()), Guna::Sattva);
+        assert_eq!(g.observe(pressure), Guna::Tamas);
+        assert_eq!(
+            g.observe(GunaInputs {
+                reflex_fault: true,
+                ..pressure
+            }),
+            Guna::Sattva
+        );
     }
 
     #[test]

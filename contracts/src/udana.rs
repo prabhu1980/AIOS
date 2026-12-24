@@ -1,4 +1,4 @@
-//! Udāna recovery identifiers. Escalation order lives in Prāṇamaya.
+//! Recovery outcomes. Escalation policy lives in Vijñānamaya.
 
 /// Deterministic offline recovery rung identifier.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -19,6 +19,14 @@ pub enum RecoveryRung {
 /// Outcome of one ladder climb.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LadderOutcome {
+    /// Wait for this trusted tick before attempting the next retry.
+    Waiting { ready_at: u64 },
+    /// Replacement rights exist, but the service has not yet answered a fresh probe.
+    AwaitingProbe,
+    /// The failed service remains isolated on a known healthy image.
+    Contained,
+    /// Image health remains unknown. Obtain independent evidence before deciding.
+    ProbeSlot(crate::boot_slot::BootSlot),
     /// Health restored on the named rung.
     Recovered(RecoveryRung),
     /// Entity isolated; fallback path is serving.

@@ -30,6 +30,8 @@ pub enum EffectOutcome {
 /// Failure when executing an approved effector action.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EffectError {
+    /// The observed source generation or freshness window expired before issue.
+    Expired,
     /// Outward action denied because L2 only granted read-only `Constrain`.
     Constrained,
     /// Durable *Smṛti* write or journal append failed.
@@ -76,6 +78,9 @@ pub fn dispatch_approved<P: KarmendriyaPort>(
     payload: &[u8],
     journal: Option<&mut dyn MemoryJournal>,
 ) -> Result<EffectOutcome, EffectError> {
+    if !approved.valid_at(generation, tick) {
+        return Err(EffectError::Expired);
+    }
     let p = approved.proposal();
     let constrained = approved.is_constrained();
     match p.effector {
@@ -113,8 +118,12 @@ pub fn dispatch_approved<P: KarmendriyaPort>(
                 let n = memory.scrub_all_scratch();
                 Ok(EffectOutcome::Purged(n))
             } else {
+                let (_, _, service, scratch) = memory.counts();
                 memory.purge_entity(EntityId(p.word));
-                Ok(EffectOutcome::Purged(1))
+                let (_, _, after_service, after_scratch) = memory.counts();
+                Ok(EffectOutcome::Purged(
+                    service + scratch - after_service - after_scratch,
+                ))
             }
         }
         EffectorKind::Upastha => {

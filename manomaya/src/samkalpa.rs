@@ -71,9 +71,28 @@ impl IntentProposal {
 pub struct ApprovedIntent {
     proposal: IntentProposal,
     verdict: DiscernmentVerdict,
+    evidence: Option<crate::Percept>,
 }
 
 impl ApprovedIntent {
+    pub(crate) fn bind_evidence(&mut self, percept: &crate::Percept) {
+        self.evidence = Some(*percept);
+    }
+
+    /// The source observation travels with the verdict until issue.
+    pub const fn evidence(&self) -> Option<&crate::Percept> {
+        self.evidence.as_ref()
+    }
+
+    pub(crate) fn valid_at(&self, generation: u64, now: u64) -> bool {
+        generation != 0
+            && self.evidence.is_none_or(|e| {
+                e.generation == generation
+                    && e.tick <= now
+                    && now - e.tick <= crate::MAX_SMRTI_AGE_TICKS
+            })
+    }
+
     /// Approved proposal payload.
     pub const fn proposal(&self) -> &IntentProposal {
         &self.proposal
@@ -109,10 +128,22 @@ pub fn submit_to_gate<G: DiscernmentGate>(gate: &G, proposal: IntentProposal) ->
         return SamkalpaOutcome::Vetoed;
     }
     let request = proposal.as_request();
-    let verdict = gate.discern(&request);
+    let mut verdict = gate.discern(&request);
+    // Regardless of the gate implementation, uncertainty never grants a
+    // mutation or a live send. Only a Vak preview can consume this verdict.
+    if verdict == DiscernmentVerdict::Approve
+        && (matches!(proposal.vritti, Vritti::Vikalpa | Vritti::Smrti)
+            || matches!(
+                request.source,
+                EpistemicSource::Unverified | EpistemicSource::Anumana
+            ))
+    {
+        verdict = DiscernmentVerdict::Constrain;
+    }
     match verdict {
         DiscernmentVerdict::Approve | DiscernmentVerdict::Constrain => {
             SamkalpaOutcome::Cleared(ApprovedIntent {
+                evidence: None,
                 proposal: IntentProposal {
                     source: request.source,
                     ..proposal
@@ -195,5 +226,6 @@ mod tests {
             panic!("expected cleared under permissive test gate");
         };
         assert_eq!(approved.proposal().source, EpistemicSource::Unverified);
+        assert!(approved.is_constrained());
     }
 }

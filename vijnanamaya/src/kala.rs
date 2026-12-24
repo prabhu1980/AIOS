@@ -6,6 +6,16 @@ pub trait KalaClock {
     fn now(&self) -> u64;
 }
 
+/// One immutable hardware observation shared by the entire wake cycle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SampledTick(pub u64);
+
+impl KalaClock for SampledTick {
+    fn now(&self) -> u64 {
+        self.0
+    }
+}
+
 /// Deterministic step clock for host tests and the UEFI vital loop.
 pub struct StepClock {
     ticks: u64,

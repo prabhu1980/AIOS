@@ -10,16 +10,28 @@ use aios_contracts::{
 
 use crate::vritti::classify_stimulus;
 
+/// Evidence quality stays categorical. No invented probability is assigned.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Evidence {
+    Direct,
+    Human,
+    Inferred,
+    Unverified,
+    Invalid,
+}
+
 /// Normalized mental percept produced by a *Jñānendriya*.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Percept {
+    /// Source lifecycle generation checked by the runtime at ingress.
+    pub generation: u64,
     /// Receiving sensory channel.
     pub channel: SensoryChannel,
     /// Originating entity.
     pub source_entity: EntityId,
     /// Assigned cadence band (respecting `Tvak` priority).
     pub band: CadenceBand,
-    /// Unforgeable classified `Vritti`.
+    /// Classification derived from the source and the input channel.
     pub vritti: Vritti,
     /// Sanitized epistemic provenance.
     pub epistemic: EpistemicSource,
@@ -31,6 +43,20 @@ pub struct Percept {
     pub tick: u64,
     /// True when this percept is a direct human override on `Tvak`.
     pub human_override: bool,
+}
+
+impl Percept {
+    pub const fn evidence(&self) -> Evidence {
+        if matches!(self.vritti, Vritti::Viparyaya) {
+            return Evidence::Invalid;
+        }
+        match self.epistemic {
+            EpistemicSource::Agama if self.human_override => Evidence::Human,
+            EpistemicSource::Pratyaksha => Evidence::Direct,
+            EpistemicSource::Anumana => Evidence::Inferred,
+            _ => Evidence::Unverified,
+        }
+    }
 }
 
 /// Passes a raw [`SensoryEvent`] through its *Jñānendriya* and assigns taint-safe
@@ -48,6 +74,7 @@ pub const fn perceive(event: &SensoryEvent) -> Percept {
         }
     };
     Percept {
+        generation: 1,
         channel: event.channel,
         source_entity: event.source_entity,
         band,

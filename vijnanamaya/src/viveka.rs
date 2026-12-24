@@ -12,6 +12,10 @@ pub const REFLEX_BURST: u8 = 3;
 /// One schedulable dispatch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Work {
+    /// Unique outstanding attempt for this entity, separate from the L1 IPC trace.
+    pub trace_id: u64,
+    /// Small argument preserved through dispatch.
+    pub word: u64,
     /// Entity that will run.
     pub entity: EntityId,
     /// Cadence band of the work.
@@ -23,6 +27,8 @@ pub struct Work {
 /// Queue or governor failure.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VivekaError {
+    /// The entity has an outstanding request with this trace.
+    Duplicate,
     /// No work is queued.
     Empty,
     /// Governor refused the enqueue because the band is saturated.
@@ -96,6 +102,8 @@ const LOWER_BANDS: [CadenceBand; 3] = [
 /// Deterministic cadence scheduler.
 pub struct Viveka {
     queues: [[Option<Work>; QUEUE_DEPTH]; 4],
+    queued_at: [[u64; QUEUE_DEPTH]; 4],
+    last_wait: u64,
     lens: [usize; 4],
     reflex_streak: u8,
     governors: [BackpressureGovernor; 4],
@@ -108,6 +116,8 @@ impl Viveka {
     pub const fn new() -> Self {
         Self {
             queues: [[None; QUEUE_DEPTH]; 4],
+            queued_at: [[0; QUEUE_DEPTH]; 4],
+            last_wait: 0,
             lens: [0; 4],
             reflex_streak: 0,
             governors: [BackpressureGovernor::new(); 4],
@@ -133,6 +143,20 @@ impl Viveka {
 
     /// Enqueues work unless the band is saturated.
     pub fn enqueue(&mut self, work: Work) -> Result<(), VivekaError> {
+        self.enqueue_at(work, 0)
+    }
+
+    /// Clocked submission. Prevent ambiguous completion even across bands.
+    pub fn enqueue_at(&mut self, work: Work, tick: u64) -> Result<(), VivekaError> {
+        if self
+            .queues
+            .iter()
+            .flatten()
+            .flatten()
+            .any(|queued| queued.entity == work.entity && queued.trace_id == work.trace_id)
+        {
+            return Err(VivekaError::Duplicate);
+        }
         let index = work.band as usize;
         let occupancy = self.lens[index];
         if occupancy >= QUEUE_DEPTH
@@ -142,9 +166,48 @@ impl Viveka {
             return Err(VivekaError::Backpressure);
         }
         self.queues[index][occupancy] = Some(work);
+        self.queued_at[index][occupancy] = tick;
         self.lens[index] += 1;
         self.governors[index].observe(self.lens[index], QUEUE_DEPTH);
         Ok(())
+    }
+
+    /// Direct bounded control path, independent of band saturation and credits.
+    pub fn cancel(&mut self, entity: EntityId, trace_id: u64) -> bool {
+        for band in [
+            CadenceBand::Reflex,
+            CadenceBand::Vital,
+            CadenceBand::Intelligence,
+            CadenceBand::Background,
+        ] {
+            if let Some(i) = self.queues[band as usize].iter().position(|slot| {
+                slot.is_some_and(|item| item.entity == entity && item.trace_id == trace_id)
+            }) {
+                return self.remove_at(band, i).is_some();
+            }
+        }
+        false
+    }
+
+    /// A replacement generation must never pick up its predecessor's queued work.
+    pub fn purge(&mut self, entity: EntityId) {
+        for band in [
+            CadenceBand::Reflex,
+            CadenceBand::Vital,
+            CadenceBand::Intelligence,
+            CadenceBand::Background,
+        ] {
+            for i in (0..self.occupancy(band)).rev() {
+                if self.queues[band as usize][i].is_some_and(|item| item.entity == entity) {
+                    self.remove_at(band, i);
+                }
+            }
+        }
+    }
+
+    /// Trusted ticks spent queued by the most recent dispatch.
+    pub const fn last_wait_ticks(&self) -> u64 {
+        self.last_wait
     }
 
     /// Next work item without removing it or mutating scheduler cursors.
@@ -161,6 +224,17 @@ impl Viveka {
     /// Inspects, drops, defers, or runs work in one atomic pass.
     pub fn dispatch_where(
         &mut self,
+        decide: impl FnMut(&Work) -> DispatchDecision,
+    ) -> Result<Work, VivekaError> {
+        self.dispatch_where_at(0, decide)
+    }
+
+    /// FIFO per band keeps older eligible work ahead of new submissions.
+    /// At full demand, each 16 choices yield 12 Reflex, 2 Vital, 1 Intelligence,
+    /// 1 Background. These are queue selections, not CPU time shares.
+    pub fn dispatch_where_at(
+        &mut self,
+        now: u64,
         mut decide: impl FnMut(&Work) -> DispatchDecision,
     ) -> Result<Work, VivekaError> {
         let mut deferred = false;
@@ -189,6 +263,7 @@ impl Viveka {
                         index += 1;
                     }
                     DispatchDecision::Run => {
+                        self.last_wait = now.saturating_sub(self.queued_at[band as usize][index]);
                         let work = self.remove_at(band, index).ok_or(VivekaError::Empty)?;
                         self.note_dispatch(band);
                         return Ok(work);
@@ -322,7 +397,9 @@ impl Viveka {
         let len = self.lens[slot];
         for cursor in (index + 1)..len {
             self.queues[slot][cursor - 1] = self.queues[slot][cursor];
+            self.queued_at[slot][cursor - 1] = self.queued_at[slot][cursor];
         }
+        self.queued_at[slot][len - 1] = 0;
         self.queues[slot][len - 1] = None;
         self.lens[slot] -= 1;
         self.governors[slot].observe(self.lens[slot], QUEUE_DEPTH);
@@ -344,10 +421,58 @@ mod tests {
 
     fn work(band: CadenceBand, word: u64) -> Work {
         Work {
+            trace_id: word,
+            word,
             entity: EntityId(word),
             band,
             cost: NonZeroU32::new(1).unwrap(),
         }
+    }
+
+    #[test]
+    fn saturated_queues_accept_cancellation_and_reject_duplicate_traces() {
+        let mut scheduler = Viveka::new();
+        for i in 0..QUEUE_DEPTH as u64 {
+            scheduler.enqueue(work(CadenceBand::Background, i)).unwrap();
+        }
+        assert_eq!(
+            scheduler.enqueue(work(CadenceBand::Reflex, 3)),
+            Err(super::VivekaError::Duplicate)
+        );
+        assert!(scheduler.cancel(EntityId(3), 3));
+        assert!(!scheduler.cancel(EntityId(3), 3));
+        scheduler.enqueue(work(CadenceBand::Reflex, 3)).unwrap();
+        scheduler.purge(EntityId(3));
+        assert_eq!(scheduler.occupancy(CadenceBand::Reflex), 0);
+        assert_eq!(
+            scheduler.occupancy(CadenceBand::Background),
+            QUEUE_DEPTH - 1
+        );
+    }
+
+    #[test]
+    fn full_demand_preserves_weighted_shares_and_bounds_oldest_wait() {
+        let mut scheduler = Viveka::new();
+        let bands = [
+            CadenceBand::Reflex,
+            CadenceBand::Vital,
+            CadenceBand::Intelligence,
+            CadenceBand::Background,
+        ];
+        for band in bands {
+            scheduler.enqueue_at(work(band, band as u64), 0).unwrap();
+        }
+        for tick in 1..=1600 {
+            let chosen = scheduler
+                .dispatch_where_at(tick, |_| super::DispatchDecision::Run)
+                .unwrap();
+            assert!(scheduler.last_wait_ticks() <= 16);
+            scheduler.enqueue_at(chosen, tick).unwrap();
+        }
+        assert_eq!(
+            bands.map(|b| scheduler.dispatched(b)),
+            [1200, 200, 100, 100]
+        );
     }
 
     #[test]

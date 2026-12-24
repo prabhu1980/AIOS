@@ -9,6 +9,8 @@ pub enum RollbackVerdict {
     Keep(BootSlot),
     /// Switch to the named healthy slot.
     Rollback(BootSlot),
+    /// This slot needs an independent health probe before selecting an image.
+    Probe(BootSlot),
     /// Neither slot can serve.
     Exhausted,
 }
@@ -67,8 +69,9 @@ impl BootSlotLedger {
         match (active_health, other_health) {
             (SlotHealth::Healthy, _) => RollbackVerdict::Keep(self.active),
             (SlotHealth::Unhealthy, SlotHealth::Healthy) => RollbackVerdict::Rollback(other),
-            (SlotHealth::Unknown, SlotHealth::Healthy) => RollbackVerdict::Keep(self.active),
-            _ => RollbackVerdict::Exhausted,
+            (SlotHealth::Unknown, _) => RollbackVerdict::Probe(self.active),
+            (SlotHealth::Unhealthy, SlotHealth::Unknown) => RollbackVerdict::Probe(other),
+            (SlotHealth::Unhealthy, SlotHealth::Unhealthy) => RollbackVerdict::Exhausted,
         }
     }
 
@@ -108,8 +111,36 @@ mod tests {
     fn unknown_peer_does_not_invent_health() {
         let mut slots = BootSlotLedger::new();
         slots.record(BootSlot::A, SlotHealth::Unhealthy);
-        assert_eq!(slots.verdict(), RollbackVerdict::Exhausted);
+        assert_eq!(slots.verdict(), RollbackVerdict::Probe(BootSlot::B));
         assert!(!slots.trigger_rollback(BootSlot::B));
+    }
+
+    #[test]
+    fn all_eighteen_active_and_peer_health_pairs() {
+        use SlotHealth::{Healthy, Unhealthy, Unknown};
+        for active in [BootSlot::A, BootSlot::B] {
+            let peer = active.other();
+            for (current, other, expected) in [
+                (Healthy, Healthy, RollbackVerdict::Keep(active)),
+                (Healthy, Unhealthy, RollbackVerdict::Keep(active)),
+                (Healthy, Unknown, RollbackVerdict::Keep(active)),
+                (Unknown, Healthy, RollbackVerdict::Probe(active)),
+                (Unknown, Unhealthy, RollbackVerdict::Probe(active)),
+                (Unknown, Unknown, RollbackVerdict::Probe(active)),
+                (Unhealthy, Healthy, RollbackVerdict::Rollback(peer)),
+                (Unhealthy, Unknown, RollbackVerdict::Probe(peer)),
+                (Unhealthy, Unhealthy, RollbackVerdict::Exhausted),
+            ] {
+                let mut slots = BootSlotLedger {
+                    active,
+                    ..BootSlotLedger::new()
+                };
+                slots.record(active, current);
+                slots.record(peer, other);
+                assert_eq!(slots.verdict(), expected);
+                assert!(!slots.rollback_armed());
+            }
+        }
     }
 
     #[test]

@@ -27,6 +27,9 @@ pub struct DiscernedEntity {
     healthy: bool,
     fault: Option<FaultKind>,
     retries: u8,
+    restarts: u8,
+    resume: RecoveryRung,
+    awaiting_probe: bool,
     generation: u32,
 }
 
@@ -38,6 +41,9 @@ impl DiscernedEntity {
             healthy: true,
             fault: None,
             retries: 0,
+            restarts: 0,
+            resume: RecoveryRung::Retry,
+            awaiting_probe: false,
             generation: 1,
         }
     }
@@ -67,6 +73,9 @@ impl DiscernedEntity {
         self.healthy = false;
         self.fault = Some(fault);
         self.retries = 0;
+        self.restarts = 0;
+        self.resume = RecoveryRung::Retry;
+        self.awaiting_probe = false;
     }
 
     /// Transient retry. Succeeds only for `FaultKind::Transient`.
@@ -81,13 +90,24 @@ impl DiscernedEntity {
         }
     }
 
+    /// Only Buddhi may mark a replacement ready after receiving a fresh reply.
+    pub(crate) fn confirm_probe(&mut self) -> bool {
+        if !self.awaiting_probe {
+            return false;
+        }
+        self.awaiting_probe = false;
+        self.healthy = true;
+        self.fault = None;
+        self.resume = RecoveryRung::Retry;
+        true
+    }
+
     /// Fresh generation after Laya + re-admission.
-    pub fn restart(&mut self) -> bool {
+    fn restart(&mut self) -> bool {
         self.generation = self.generation.saturating_add(1);
         match self.fault {
             Some(FaultKind::Persistent) | Some(FaultKind::Transient) => {
-                self.healthy = true;
-                self.fault = None;
+                self.awaiting_probe = true;
                 true
             }
             _ => {
@@ -153,7 +173,6 @@ pub struct Niscaya {
     santa: bool,
     last_rung: RecoveryRung,
     slots: BootSlotLedger,
-    resume: RecoveryRung,
     backoffs: [Option<(EntityId, u64)>; MAX_ADMITTED],
     last_ready_at: u64,
 }
@@ -167,7 +186,6 @@ impl Niscaya {
             santa: false,
             last_rung: RecoveryRung::Retry,
             slots: BootSlotLedger::new(),
-            resume: RecoveryRung::Retry,
             backoffs: [None; MAX_ADMITTED],
             last_ready_at: 0,
         }
@@ -258,7 +276,6 @@ impl Niscaya {
         self.restart_budget = restart_budget;
         self.santa = false;
         self.last_rung = RecoveryRung::Retry;
-        self.resume = RecoveryRung::Retry;
         self.backoffs = [None; MAX_ADMITTED];
         self.last_ready_at = 0;
     }
@@ -290,48 +307,65 @@ impl Niscaya {
         if self.santa {
             return report;
         }
+        if entity.awaiting_probe {
+            report.outcome = LadderOutcome::AwaitingProbe;
+            return report;
+        }
         if entity.is_healthy() {
-            self.resume = RecoveryRung::Retry;
             report.outcome = LadderOutcome::Recovered(RecoveryRung::Retry);
             return report;
         }
 
-        if self.resume == RecoveryRung::Retry {
+        if entity.resume == RecoveryRung::Retry {
             self.last_rung = RecoveryRung::Retry;
-            let mut remaining = self.retry_budget;
-            let mut attempt = 1u8;
-            while remaining > 0 {
-                *clock = clock.saturating_add(backoff_ticks(attempt));
-                if entity.retry() {
-                    self.resume = RecoveryRung::Retry;
-                    report.outcome = LadderOutcome::Recovered(RecoveryRung::Retry);
-                    return report;
+            if entity.retries < self.retry_budget {
+                let now = *clock;
+                let due = self.entity_ready_at(entity.id());
+                if let Some(ready_at) = due {
+                    if now < ready_at {
+                        report.outcome = LadderOutcome::Waiting { ready_at };
+                        return report;
+                    }
+                    // One attempt per wake. Base the next deadline on actual elapsed time.
+                    self.clear_backoff(entity.id());
+                    if entity.retry() {
+                        report.outcome = LadderOutcome::Recovered(RecoveryRung::Retry);
+                        return report;
+                    }
                 }
-                remaining -= 1;
-                attempt = attempt.saturating_add(1);
+                if entity.retries < self.retry_budget {
+                    if let Some(ready_at) = now.checked_add(backoff_ticks(entity.retries + 1)) {
+                        report.outcome = LadderOutcome::Waiting { ready_at };
+                        self.record_backoff(entity.id(), report.outcome, ready_at);
+                        if self.entity_ready_at(entity.id()).is_some() {
+                            return report;
+                        }
+                    }
+                    // No representable future deadline or timer capacity: fail boundedly.
+                }
             }
-            self.resume = RecoveryRung::Restart;
+            entity.resume = RecoveryRung::Restart;
         }
 
-        if self.resume as u8 <= RecoveryRung::Restart as u8 {
+        if entity.resume as u8 <= RecoveryRung::Restart as u8 {
             self.last_rung = RecoveryRung::Restart;
-            if self.restart_budget > 0 {
-                self.restart_budget -= 1;
+            if entity.restarts < self.restart_budget {
+                entity.restarts += 1;
                 if vairagya
                     .release_both(kernel, authority, pramana, entity.id())
                     .is_err()
                 {
-                    report.outcome = self.escalate_or_santa(RecoveryRung::Restart);
+                    report.outcome = self.escalate_or_santa(entity, RecoveryRung::Restart);
                     return report;
                 }
                 if vairagya.is_admission_frozen() {
-                    self.resume = RecoveryRung::AbRollback;
+                    entity.resume = RecoveryRung::AbRollback;
                 } else {
                     vairagya.lift(entity.id());
                     if let Some(admitted) = kernel.admit(authority, entity.id()) {
                         if pramana.admit(entity.id(), DEFAULT_ENERGY).is_ok() && entity.restart() {
-                            self.resume = RecoveryRung::Retry;
-                            report.outcome = LadderOutcome::Recovered(RecoveryRung::Restart);
+                            entity.resume = RecoveryRung::Retry;
+                            report.outcome = LadderOutcome::AwaitingProbe;
                             report.restarted = Some(admitted);
                             return report;
                         }
@@ -339,24 +373,25 @@ impl Niscaya {
                     }
                 }
             }
-            if self.resume as u8 <= RecoveryRung::Restart as u8 {
-                self.resume = RecoveryRung::QuarantineFallback;
+            if entity.resume as u8 <= RecoveryRung::Restart as u8 {
+                entity.resume = RecoveryRung::QuarantineFallback;
             }
         }
 
-        if self.resume as u8 <= RecoveryRung::QuarantineFallback as u8 {
+        if entity.resume as u8 <= RecoveryRung::QuarantineFallback as u8 {
             self.last_rung = RecoveryRung::QuarantineFallback;
             if vairagya
                 .quarantine(kernel, authority, pramana, entity.id())
                 .is_err()
             {
-                report.outcome = self.escalate_or_santa(RecoveryRung::QuarantineFallback);
+                report.outcome = self.escalate_or_santa(entity, RecoveryRung::QuarantineFallback);
                 return report;
             }
             if fallback.is_healthy() && entity.fault() != Some(FaultKind::Systemic) {
                 if vairagya.is_admission_frozen() && !kernel.is_admitted(fallback.id()) {
-                    self.resume = RecoveryRung::AbRollback;
-                    report.outcome = self.escalate_or_santa(RecoveryRung::QuarantineFallback);
+                    entity.resume = RecoveryRung::AbRollback;
+                    report.outcome =
+                        self.escalate_or_santa(entity, RecoveryRung::QuarantineFallback);
                     return report;
                 }
                 if !kernel.is_admitted(fallback.id()) {
@@ -366,7 +401,7 @@ impl Niscaya {
                             let _ =
                                 vairagya.release_both(kernel, authority, pramana, fallback.id());
                             report.outcome =
-                                self.escalate_or_santa(RecoveryRung::QuarantineFallback);
+                                self.escalate_or_santa(entity, RecoveryRung::QuarantineFallback);
                             return report;
                         }
                     }
@@ -375,7 +410,8 @@ impl Niscaya {
                     && pramana.admit(fallback.id(), DEFAULT_ENERGY).is_err()
                 {
                     let _ = vairagya.release_both(kernel, authority, pramana, fallback.id());
-                    report.outcome = self.escalate_or_santa(RecoveryRung::QuarantineFallback);
+                    report.outcome =
+                        self.escalate_or_santa(entity, RecoveryRung::QuarantineFallback);
                     return report;
                 }
                 if !kernel.is_admitted(fallback.id())
@@ -383,41 +419,54 @@ impl Niscaya {
                     || !pramana.is_live(fallback.id())
                     || vairagya.is_quarantined(fallback.id())
                 {
-                    report.outcome = self.escalate_or_santa(RecoveryRung::QuarantineFallback);
+                    report.outcome =
+                        self.escalate_or_santa(entity, RecoveryRung::QuarantineFallback);
                     return report;
                 }
-                self.resume = RecoveryRung::Retry;
+                entity.resume = RecoveryRung::Retry;
                 report.outcome = LadderOutcome::Degraded;
                 return report;
             }
-            self.resume = RecoveryRung::AbRollback;
+            entity.resume = RecoveryRung::AbRollback;
         }
 
-        if self.resume as u8 <= RecoveryRung::AbRollback as u8 {
+        if entity.resume as u8 <= RecoveryRung::AbRollback as u8 {
             self.last_rung = RecoveryRung::AbRollback;
             match self.slots.verdict() {
                 RollbackVerdict::Rollback(slot) => {
                     if self.slots.trigger_rollback(slot) {
-                        self.resume = RecoveryRung::Retry;
+                        entity.resume = RecoveryRung::Retry;
                         report.outcome = LadderOutcome::Rollback(slot);
                         return report;
                     }
                 }
-                RollbackVerdict::Keep(_) | RollbackVerdict::Exhausted => {}
+                RollbackVerdict::Keep(_) => {
+                    report.outcome = LadderOutcome::Contained;
+                    return report;
+                }
+                RollbackVerdict::Probe(slot) => {
+                    report.outcome = LadderOutcome::ProbeSlot(slot);
+                    return report;
+                }
+                RollbackVerdict::Exhausted => {}
             }
         }
 
         self.last_rung = RecoveryRung::Santa;
         self.santa = true;
-        self.resume = RecoveryRung::Santa;
+        entity.resume = RecoveryRung::Santa;
         report.outcome = LadderOutcome::Santa;
         report
     }
 
-    fn escalate_or_santa(&mut self, rung: RecoveryRung) -> LadderOutcome {
+    fn escalate_or_santa(
+        &mut self,
+        entity: &mut DiscernedEntity,
+        rung: RecoveryRung,
+    ) -> LadderOutcome {
         let next = next_rung(rung);
         self.last_rung = next;
-        self.resume = next;
+        entity.resume = next;
         if next == RecoveryRung::Santa {
             self.santa = true;
             LadderOutcome::Santa
@@ -463,7 +512,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "3.5R a healthy active slot incorrectly enters terminal Santa"]
     fn regression_35r_keep_healthy_slot_after_failed_fallback() {
         let (mut kernel, authority) = armed();
         let mut pramana = Pramana::new();
@@ -486,11 +534,36 @@ mod tests {
             fallback: &mut fallback,
             clock: &mut clock,
         });
-        assert_ne!(outcome, LadderOutcome::Santa);
+        assert_eq!(outcome, LadderOutcome::Contained);
         assert!(!niscaya.in_santa());
         assert_eq!(niscaya.slots().active(), BootSlot::A);
         assert!(!niscaya.slots().rollback_armed());
         assert!(!kernel.is_admitted(EntityId::SAMPLE));
+    }
+
+    // A host test controls the clock. Production never advances its own deadline.
+    fn advance_to_result<K: VitalKernel>(
+        ladder: &mut Niscaya,
+        req: super::HealRequest<'_, K>,
+    ) -> LadderOutcome {
+        for _ in 0..=u8::MAX {
+            let outcome = ladder.heal(super::HealRequest {
+                kernel: req.kernel,
+                authority: req.authority,
+                pramana: req.pramana,
+                vairagya: req.vairagya,
+                entity: req.entity,
+                fallback: req.fallback,
+                clock: req.clock,
+            });
+            if let LadderOutcome::Waiting { ready_at } = outcome {
+                assert!(ready_at > *req.clock);
+                *req.clock = ready_at;
+            } else {
+                return outcome;
+            }
+        }
+        panic!("exceeded bounded retry budget");
     }
 
     #[test]
@@ -505,15 +578,18 @@ mod tests {
         entity.inject(FaultKind::Transient);
         let mut clock = 0;
         assert_eq!(
-            niscaya.heal(crate::niscaya::HealRequest {
-                kernel: &mut kernel,
-                authority,
-                pramana: &mut pramana,
-                vairagya: &mut vairagya,
-                entity: &mut entity,
-                fallback: &mut fallback,
-                clock: &mut clock,
-            }),
+            advance_to_result(
+                &mut niscaya,
+                crate::niscaya::HealRequest {
+                    kernel: &mut kernel,
+                    authority,
+                    pramana: &mut pramana,
+                    vairagya: &mut vairagya,
+                    entity: &mut entity,
+                    fallback: &mut fallback,
+                    clock: &mut clock,
+                }
+            ),
             LadderOutcome::Recovered(RecoveryRung::Retry)
         );
         assert!(clock >= 1);
@@ -538,15 +614,18 @@ mod tests {
                 .slots_mut()
                 .record(BootSlot::B, SlotHealth::Unhealthy);
             let mut clock = 0u64;
-            let outcome = niscaya.heal(crate::niscaya::HealRequest {
-                kernel: &mut kernel,
-                authority,
-                pramana: &mut pramana,
-                vairagya: &mut vairagya,
-                entity: &mut entity,
-                fallback: &mut fallback,
-                clock: &mut clock,
-            });
+            let outcome = advance_to_result(
+                &mut niscaya,
+                crate::niscaya::HealRequest {
+                    kernel: &mut kernel,
+                    authority,
+                    pramana: &mut pramana,
+                    vairagya: &mut vairagya,
+                    entity: &mut entity,
+                    fallback: &mut fallback,
+                    clock: &mut clock,
+                },
+            );
             assert_eq!(outcome, LadderOutcome::Santa);
             assert!(niscaya.in_santa());
             let _ = backoff_ticks(budget);
@@ -571,15 +650,18 @@ mod tests {
         niscaya.slots_mut().record(BootSlot::A, SlotHealth::Healthy);
         let mut clock = 0;
         let mut refusing = RefuseFallback { inner: &mut kernel };
-        let outcome = niscaya.heal(crate::niscaya::HealRequest {
-            kernel: &mut refusing,
-            authority,
-            pramana: &mut pramana,
-            vairagya: &mut vairagya,
-            entity: &mut entity,
-            fallback: &mut fallback,
-            clock: &mut clock,
-        });
+        let outcome = advance_to_result(
+            &mut niscaya,
+            crate::niscaya::HealRequest {
+                kernel: &mut refusing,
+                authority,
+                pramana: &mut pramana,
+                vairagya: &mut vairagya,
+                entity: &mut entity,
+                fallback: &mut fallback,
+                clock: &mut clock,
+            },
+        );
         assert_ne!(outcome, LadderOutcome::Degraded);
         assert!(!refusing.inner.is_admitted(ids::FALLBACK));
     }
@@ -698,18 +780,21 @@ mod tests {
         entity.inject(FaultKind::Persistent);
         let mut clock = 0;
         assert_eq!(
-            niscaya.heal(crate::niscaya::HealRequest {
-                kernel: &mut kernel,
-                authority,
-                pramana: &mut pramana,
-                vairagya: &mut vairagya,
-                entity: &mut entity,
-                fallback: &mut fallback,
-                clock: &mut clock,
-            }),
-            LadderOutcome::Recovered(RecoveryRung::Restart)
+            advance_to_result(
+                &mut niscaya,
+                crate::niscaya::HealRequest {
+                    kernel: &mut kernel,
+                    authority,
+                    pramana: &mut pramana,
+                    vairagya: &mut vairagya,
+                    entity: &mut entity,
+                    fallback: &mut fallback,
+                    clock: &mut clock,
+                }
+            ),
+            LadderOutcome::AwaitingProbe
         );
-        assert!(entity.is_healthy());
+        assert!(!entity.is_healthy(), "readmission still requires live IPC");
         assert_eq!(entity.generation(), 2);
         assert!(kernel.is_admitted(EntityId::SAMPLE));
         assert_eq!(kernel.holder_slots_in_use(), 1);
@@ -727,15 +812,18 @@ mod tests {
         entity.inject(FaultKind::Fatal);
         let mut clock = 0;
         assert_eq!(
-            niscaya.heal(crate::niscaya::HealRequest {
-                kernel: &mut kernel,
-                authority,
-                pramana: &mut pramana,
-                vairagya: &mut vairagya,
-                entity: &mut entity,
-                fallback: &mut fallback,
-                clock: &mut clock,
-            }),
+            advance_to_result(
+                &mut niscaya,
+                crate::niscaya::HealRequest {
+                    kernel: &mut kernel,
+                    authority,
+                    pramana: &mut pramana,
+                    vairagya: &mut vairagya,
+                    entity: &mut entity,
+                    fallback: &mut fallback,
+                    clock: &mut clock,
+                }
+            ),
             LadderOutcome::Degraded
         );
         assert!(vairagya.is_quarantined(EntityId::SAMPLE));
@@ -762,15 +850,18 @@ mod tests {
         entity.inject(FaultKind::Systemic);
         let mut clock = 0;
         assert_eq!(
-            niscaya.heal(crate::niscaya::HealRequest {
-                kernel: &mut kernel,
-                authority,
-                pramana: &mut pramana,
-                vairagya: &mut vairagya,
-                entity: &mut entity,
-                fallback: &mut fallback,
-                clock: &mut clock,
-            }),
+            advance_to_result(
+                &mut niscaya,
+                crate::niscaya::HealRequest {
+                    kernel: &mut kernel,
+                    authority,
+                    pramana: &mut pramana,
+                    vairagya: &mut vairagya,
+                    entity: &mut entity,
+                    fallback: &mut fallback,
+                    clock: &mut clock,
+                }
+            ),
             LadderOutcome::Santa
         );
         assert!(niscaya.in_santa());
@@ -792,28 +883,34 @@ mod tests {
         niscaya.slots_mut().record(BootSlot::B, SlotHealth::Healthy);
         let mut clock = 0;
         let mut refusing = RefuseFallback { inner: &mut kernel };
-        let first = niscaya.heal(crate::niscaya::HealRequest {
-            kernel: &mut refusing,
-            authority,
-            pramana: &mut pramana,
-            vairagya: &mut vairagya,
-            entity: &mut entity,
-            fallback: &mut fallback,
-            clock: &mut clock,
-        });
+        let first = advance_to_result(
+            &mut niscaya,
+            crate::niscaya::HealRequest {
+                kernel: &mut refusing,
+                authority,
+                pramana: &mut pramana,
+                vairagya: &mut vairagya,
+                entity: &mut entity,
+                fallback: &mut fallback,
+                clock: &mut clock,
+            },
+        );
         assert_eq!(
             first,
             LadderOutcome::Escalate(RecoveryRung::QuarantineFallback)
         );
-        let second = niscaya.heal(crate::niscaya::HealRequest {
-            kernel: &mut refusing,
-            authority,
-            pramana: &mut pramana,
-            vairagya: &mut vairagya,
-            entity: &mut entity,
-            fallback: &mut fallback,
-            clock: &mut clock,
-        });
+        let second = advance_to_result(
+            &mut niscaya,
+            crate::niscaya::HealRequest {
+                kernel: &mut refusing,
+                authority,
+                pramana: &mut pramana,
+                vairagya: &mut vairagya,
+                entity: &mut entity,
+                fallback: &mut fallback,
+                clock: &mut clock,
+            },
+        );
         assert_eq!(second, LadderOutcome::Rollback(BootSlot::B));
     }
 
@@ -838,10 +935,7 @@ mod tests {
             fallback: &mut fallback,
             clock: &mut clock,
         });
-        assert_eq!(
-            report.outcome,
-            LadderOutcome::Recovered(RecoveryRung::Restart)
-        );
+        assert_eq!(report.outcome, LadderOutcome::AwaitingProbe);
         let (fresh, _) = report.restarted.expect("restart caller");
         assert_ne!(fresh, original);
         assert!(kernel.caller_is_live(fresh));
@@ -875,15 +969,18 @@ mod tests {
         let mut fallback = DiscernedEntity::new(ids::FALLBACK);
         entity.inject(FaultKind::Persistent);
         let mut clock = 0;
-        let outcome = niscaya.heal(crate::niscaya::HealRequest {
-            kernel: &mut kernel,
-            authority,
-            pramana: &mut pramana,
-            vairagya: &mut vairagya,
-            entity: &mut entity,
-            fallback: &mut fallback,
-            clock: &mut clock,
-        });
+        let outcome = advance_to_result(
+            &mut niscaya,
+            crate::niscaya::HealRequest {
+                kernel: &mut kernel,
+                authority,
+                pramana: &mut pramana,
+                vairagya: &mut vairagya,
+                entity: &mut entity,
+                fallback: &mut fallback,
+                clock: &mut clock,
+            },
+        );
         assert_eq!(outcome, LadderOutcome::Rollback(BootSlot::B));
         assert!(!kernel.is_admitted(ids::FALLBACK));
     }
@@ -905,15 +1002,18 @@ mod tests {
         entity.inject(FaultKind::Systemic);
         let mut clock = 0;
         assert_eq!(
-            niscaya.heal(crate::niscaya::HealRequest {
-                kernel: &mut kernel,
-                authority,
-                pramana: &mut pramana,
-                vairagya: &mut vairagya,
-                entity: &mut entity,
-                fallback: &mut fallback,
-                clock: &mut clock,
-            }),
+            advance_to_result(
+                &mut niscaya,
+                crate::niscaya::HealRequest {
+                    kernel: &mut kernel,
+                    authority,
+                    pramana: &mut pramana,
+                    vairagya: &mut vairagya,
+                    entity: &mut entity,
+                    fallback: &mut fallback,
+                    clock: &mut clock,
+                }
+            ),
             LadderOutcome::Rollback(BootSlot::B)
         );
     }

@@ -92,8 +92,20 @@ impl JournalEntry {
 
 /// Append-only journal trait (in-memory for Cycle 3; VirtIO-blk/UEFI NVRAM later).
 pub trait MemoryJournal {
+    /// Check for one free entry without mutating the log.
+    fn preflight(&self) -> Result<(), MemoryError>;
     /// Appends one checksummed entry; returns `Err(MemoryError::Full)` if bounded log fills.
+    /// On error the committed prefix must remain unchanged.
     fn append(&mut self, entry: JournalEntry) -> Result<(), MemoryError>;
+}
+
+/// Only the contiguous prefix before the first bad entry is applied.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReplayReport {
+    /// Number of applied records, also the first rejected index on failure.
+    pub applied: usize,
+    /// Integrity, generation or destination error at that index.
+    pub error: Option<MemoryError>,
 }
 
 /// Bounded in-memory journal backend for host/QEMU testing and crash replay tests.
@@ -134,11 +146,20 @@ impl<const CAP: usize> InMemoryJournal<CAP> {
     /// Replays valid entries into `store`, stopping cleanly at the first
     /// corrupt/truncated entry (rollback-safe tail recovery). Returns valid count.
     pub fn replay_into(&self, store: &mut SmrtiStore) -> usize {
-        let mut applied = 0usize;
-        for entry in self.entries.iter().take(self.len).flatten() {
-            if !entry.verify() {
+        self.replay_checked(store).applied
+    }
+
+    /// Report both checksum failures and valid entries that could not be applied.
+    pub fn replay_checked(&self, store: &mut SmrtiStore) -> ReplayReport {
+        let mut report = ReplayReport {
+            applied: 0,
+            error: None,
+        };
+        for slot in &self.entries[..self.len] {
+            let Some(entry) = slot.as_ref().filter(|e| e.verify()) else {
+                report.error = Some(MemoryError::StaleOrCorrupt);
                 break;
-            }
+            };
             let len = entry.len as usize;
             let res = match entry.meta.class {
                 MemoryClass::OsImmutable => store.seal_immutable(
@@ -166,11 +187,13 @@ impl<const CAP: usize> InMemoryJournal<CAP> {
                 ),
                 MemoryClass::EphemeralScratch => Err(MemoryError::NotPersistable),
             };
-            if res.is_ok() {
-                applied = applied.saturating_add(1);
+            if let Err(error) = res {
+                report.error = Some(error);
+                break;
             }
+            report.applied += 1;
         }
-        applied
+        report
     }
 }
 
@@ -181,12 +204,21 @@ impl<const CAP: usize> Default for InMemoryJournal<CAP> {
 }
 
 impl<const CAP: usize> MemoryJournal for InMemoryJournal<CAP> {
+    fn preflight(&self) -> Result<(), MemoryError> {
+        if self.len < CAP {
+            Ok(())
+        } else {
+            Err(MemoryError::Full)
+        }
+    }
+
     fn append(&mut self, entry: JournalEntry) -> Result<(), MemoryError> {
         if entry.meta.class == MemoryClass::EphemeralScratch {
             return Err(MemoryError::NotPersistable);
         }
-        if self.len >= CAP {
-            return Err(MemoryError::Full);
+        self.preflight()?;
+        if !entry.verify() {
+            return Err(MemoryError::StaleOrCorrupt);
         }
         self.entries[self.len] = Some(entry);
         self.len += 1;
@@ -276,23 +308,22 @@ impl SmrtiStore {
             vritti,
             data,
         );
+        // Prepare the exact destination while the table is exclusively borrowed.
+        // After the append no further validation or fallible allocation remains.
+        let (idx, slot) = prepare_slot(&self.user_durable, key, meta, data)?;
         if let Some(j) = journal {
-            if data.len() > RECORD_CAP {
-                return Err(MemoryError::TooLarge);
-            }
-            let mut bytes = [0u8; RECORD_CAP];
-            bytes[..data.len()].copy_from_slice(data);
+            j.preflight()?;
             let mut entry = JournalEntry {
                 key,
                 meta,
-                len: data.len() as u16,
-                bytes,
+                len: slot.len,
+                bytes: slot.bytes,
                 entry_crc: 0,
             };
             entry.entry_crc = compute_entry_crc(&entry);
             j.append(entry)?;
         }
-        write_slot(&mut self.user_durable, key, meta, data)?;
+        self.user_durable[idx] = Some(slot);
         Ok(meta)
     }
 
@@ -445,6 +476,17 @@ fn write_slot<const N: usize>(
     meta: RecordMeta,
     data: &[u8],
 ) -> Result<(), MemoryError> {
+    let (idx, slot) = prepare_slot(table, key, meta, data)?;
+    table[idx] = Some(slot);
+    Ok(())
+}
+
+fn prepare_slot<const N: usize>(
+    table: &[Option<Slot<N>>],
+    key: u64,
+    meta: RecordMeta,
+    data: &[u8],
+) -> Result<(usize, Slot<N>), MemoryError> {
     if data.len() > N {
         return Err(MemoryError::TooLarge);
     }
@@ -453,15 +495,25 @@ fn write_slot<const N: usize>(
         .position(|s| s.as_ref().map(|item| item.key) == Some(key))
         .or_else(|| table.iter().position(Option::is_none))
         .ok_or(MemoryError::Full)?;
+    if let Some(old) = &table[idx] {
+        if old.meta.entity != meta.entity
+            || meta.generation < old.meta.generation
+            || (meta.generation == old.meta.generation && meta.tick < old.meta.tick)
+        {
+            return Err(MemoryError::StaleOrCorrupt);
+        }
+    }
     let mut bytes = [0u8; N];
     bytes[..data.len()].copy_from_slice(data);
-    table[idx] = Some(Slot {
-        key,
-        meta,
-        len: data.len() as u16,
-        bytes,
-    });
-    Ok(())
+    Ok((
+        idx,
+        Slot {
+            key,
+            meta,
+            len: data.len() as u16,
+            bytes,
+        },
+    ))
 }
 
 fn read_slot<const N: usize>(
@@ -567,7 +619,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "3.5R full store currently journals rejected keys"]
     fn full_store_preserves_journal_capacity_for_an_existing_key_update() {
         let mut store = SmrtiStore::new();
         let mut journal = InMemoryJournal::<{ USER_DURABLE_SLOTS + 1 }>::new();
@@ -661,6 +712,62 @@ mod tests {
     }
 
     #[test]
+    fn replay_reports_apply_failure_and_never_skips_to_a_later_record() {
+        let mut log = InMemoryJournal::<3>::new();
+        let mut source = SmrtiStore::new();
+        for key in 1..=3 {
+            source
+                .write_user_durable(
+                    key,
+                    EntityId::CORE,
+                    1,
+                    key,
+                    Vritti::Pramana,
+                    b"log",
+                    Some(&mut log),
+                )
+                .unwrap();
+        }
+        let mut target = SmrtiStore::new();
+        target
+            .write_user_durable(2, EntityId::CORE, 2, 1, Vritti::Pramana, b"newer", None)
+            .unwrap();
+        let report = log.replay_checked(&mut target);
+        assert_eq!(report.applied, 1);
+        assert_eq!(report.error, Some(MemoryError::StaleOrCorrupt));
+        assert_eq!(target.read_user_durable(1).unwrap().0, b"log");
+        assert_eq!(target.read_user_durable(2).unwrap().0, b"newer");
+        assert_eq!(target.read_user_durable(3), Err(MemoryError::Missing));
+    }
+
+    #[test]
+    fn failed_append_after_preflight_does_not_publish() {
+        struct FailedLog;
+        impl super::MemoryJournal for FailedLog {
+            fn preflight(&self) -> Result<(), MemoryError> {
+                Ok(())
+            }
+            fn append(&mut self, _: super::JournalEntry) -> Result<(), MemoryError> {
+                Err(MemoryError::Full)
+            }
+        }
+        let mut store = SmrtiStore::new();
+        assert_eq!(
+            store.write_user_durable(
+                1,
+                EntityId::CORE,
+                1,
+                1,
+                Vritti::Pramana,
+                b"pending",
+                Some(&mut FailedLog)
+            ),
+            Err(MemoryError::Full)
+        );
+        assert_eq!(store.read_user_durable(1), Err(MemoryError::Missing));
+    }
+
+    #[test]
     fn journal_replay_stops_cleanly_on_truncated_tail() {
         let mut s = SmrtiStore::new();
         let mut j = InMemoryJournal::<8>::new();
@@ -687,7 +794,9 @@ mod tests {
         j.corrupt_last();
 
         let mut recovered = SmrtiStore::new();
-        assert_eq!(j.replay_into(&mut recovered), 1);
+        let report = j.replay_checked(&mut recovered);
+        assert_eq!(report.applied, 1);
+        assert_eq!(report.error, Some(MemoryError::StaleOrCorrupt));
         assert_eq!(recovered.read_user_durable(1).unwrap().0, b"good-1");
         assert_eq!(recovered.read_user_durable(2), Err(MemoryError::Missing));
     }

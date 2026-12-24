@@ -22,9 +22,11 @@ pub mod vritti;
 pub use effector::{dispatch_approved, EffectError, EffectOutcome, KarmendriyaPort};
 pub use focus::{FocusEntry, FocusError, FocusTable, NORMAL_FOCUS_SLOTS};
 pub use guna::{GunaGovernor, GunaInputs, GUNA_CADENCE, RAJAS_BURST_CAP, TAMAS_QUIET_THRESHOLD};
-pub use indriya::{build_request, default_risk, perceive, Percept};
+pub use indriya::{build_request, default_risk, perceive, Evidence, Percept};
 pub use manas::{ManasEngine, ManasStepReport, VIPARYAYA_STRIKE_LIMIT};
-pub use memory::{InMemoryJournal, JournalEntry, MemoryError, MemoryJournal, SmrtiStore};
+pub use memory::{
+    InMemoryJournal, JournalEntry, MemoryError, MemoryJournal, ReplayReport, SmrtiStore,
+};
 pub use samkalpa::{
     coherent_source, submit_to_gate, ApprovedIntent, IntentProposal, SamkalpaOutcome,
 };

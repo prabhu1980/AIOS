@@ -81,6 +81,12 @@ impl Pramana {
         if tick < self.now {
             return Err(PramanaError::ClockRegression);
         }
+        // Replenish once across any number of missed epochs. Even an IPC-only
+        // entity or a queue of entirely deferred jobs must make progress.
+        let beats = u64::from(crate::pratibha::VISHRANTI_STRETCH_CADENCE);
+        if tick / beats != self.now / beats {
+            self.refill_epoch();
+        }
         self.now = tick;
         Ok(())
     }
