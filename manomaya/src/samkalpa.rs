@@ -1,0 +1,141 @@
+//! *Saṁkalpa–Vikalpa*: deliberation forms a typed [`IntentProposal`], and only
+//! live L2 [`DiscernmentGate`] can mint a sealed [`ApprovedIntent`] token.
+//!
+//! Compile-time safety: [`ApprovedIntent`] has private fields and no public
+//! constructor — `Vikalpa` speculation cannot bypass `Buddhi` discernment.
+
+use aios_contracts::{
+    CadenceBand, DiscernmentGate, DiscernmentRequest, DiscernmentVerdict, EffectorKind, EntityId,
+    EpistemicSource, RiskLevel, Vritti,
+};
+
+use crate::indriya::build_request;
+
+/// Candidate intent formed by *Saṁkalpa* before L2 discernment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IntentProposal {
+    /// Requesting entity.
+    pub entity: EntityId,
+    /// Target effector organ (*Karmendriya*).
+    pub effector: EffectorKind,
+    /// Cadence band.
+    pub band: CadenceBand,
+    /// Epistemic modification tag.
+    pub vritti: Vritti,
+    /// Sanitized provenance.
+    pub source: EpistemicSource,
+    /// Explicit risk override (defaults conservatively from `effector`).
+    pub risk_override: Option<RiskLevel>,
+    /// Estimated `Ojas` cost.
+    pub cost: u32,
+    /// Correlation trace id.
+    pub trace_id: u64,
+    /// Compact intent payload word.
+    pub word: u64,
+}
+
+impl IntentProposal {
+    /// Converts this proposal into the L2 [`DiscernmentRequest`].
+    pub const fn as_request(&self) -> DiscernmentRequest {
+        build_request(
+            self.entity,
+            self.band,
+            self.effector,
+            self.source,
+            self.risk_override,
+            self.cost,
+        )
+    }
+}
+
+/// Sealed token proving L2 `Vijñānamaya` approved (or read-only constrained) an intent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ApprovedIntent {
+    proposal: IntentProposal,
+    verdict: DiscernmentVerdict,
+}
+
+impl ApprovedIntent {
+    /// Approved proposal payload.
+    pub const fn proposal(&self) -> &IntentProposal {
+        &self.proposal
+    }
+
+    /// Verdict granted by L2 (`Approve` or `Constrain`).
+    pub const fn verdict(&self) -> DiscernmentVerdict {
+        self.verdict
+    }
+
+    /// True when the intent was constrained to read-only / preview form.
+    pub const fn is_constrained(&self) -> bool {
+        matches!(self.verdict, DiscernmentVerdict::Constrain)
+    }
+}
+
+/// Outcome of submitting an [`IntentProposal`] to L2 [`DiscernmentGate`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SamkalpaOutcome {
+    /// Sealed token minted; effector may proceed via L2/L4.
+    Cleared(ApprovedIntent),
+    /// Held back awaiting calm, energy, cooldown, or human confirmation.
+    Deferred,
+    /// Rejected unconditionally (`Viparyaya` or L2 veto).
+    Vetoed,
+}
+
+/// Submits `proposal` to live L2 `gate`. `Viparyaya` is vetoed before even
+/// asking L2; only `Approve` or `Constrain` can mint [`ApprovedIntent`].
+pub fn submit_to_gate<G: DiscernmentGate>(gate: &G, proposal: IntentProposal) -> SamkalpaOutcome {
+    if matches!(proposal.vritti, Vritti::Viparyaya | Vritti::Nidra) {
+        return SamkalpaOutcome::Vetoed;
+    }
+    let verdict = gate.discern(&proposal.as_request());
+    match verdict {
+        DiscernmentVerdict::Approve | DiscernmentVerdict::Constrain => {
+            SamkalpaOutcome::Cleared(ApprovedIntent { proposal, verdict })
+        }
+        DiscernmentVerdict::Defer => SamkalpaOutcome::Deferred,
+        DiscernmentVerdict::Veto => SamkalpaOutcome::Vetoed,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{submit_to_gate, IntentProposal, SamkalpaOutcome};
+    use aios_contracts::{
+        CadenceBand, DiscernmentGate, DiscernmentRequest, DiscernmentVerdict, EffectorKind,
+        EntityId, EpistemicSource, RiskLevel, Vritti,
+    };
+
+    struct ApproveAll;
+    impl DiscernmentGate for ApproveAll {
+        fn discern(&self, _req: &DiscernmentRequest) -> DiscernmentVerdict {
+            DiscernmentVerdict::Approve
+        }
+    }
+
+    #[test]
+    fn viparyaya_and_nidra_never_clear_even_with_permissive_gate() {
+        let base = IntentProposal {
+            entity: EntityId::CORE,
+            effector: EffectorKind::Pani,
+            band: CadenceBand::Intelligence,
+            vritti: Vritti::Viparyaya,
+            source: EpistemicSource::Unverified,
+            risk_override: Some(RiskLevel::BoundedWrite),
+            cost: 1,
+            trace_id: 1,
+            word: 1,
+        };
+        assert_eq!(submit_to_gate(&ApproveAll, base), SamkalpaOutcome::Vetoed);
+        let mut nidra = base;
+        nidra.vritti = Vritti::Nidra;
+        assert_eq!(submit_to_gate(&ApproveAll, nidra), SamkalpaOutcome::Vetoed);
+        let mut ok = base;
+        ok.vritti = Vritti::Pramana;
+        assert!(matches!(
+            submit_to_gate(&ApproveAll, ok),
+            SamkalpaOutcome::Cleared(_)
+        ));
+    }
+}

@@ -4,6 +4,7 @@ members = [
     "contracts",
     "kernel",
     "vijnanamaya",
+    "manomaya",
     "runtime",
     "boot",
 ]

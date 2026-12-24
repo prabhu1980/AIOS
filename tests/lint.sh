@@ -6,5 +6,5 @@ cd "$ROOT"
 "$ROOT/tests/boundary.sh"
 cargo fmt --all -- --check
 cargo clippy --workspace --exclude aios-boot --all-targets --offline --frozen -- -D warnings
-cargo clippy -p aios-kernel -p aios-boot -p aios-runtime -p aios-contracts -p aios-vijnanamaya --target x86_64-unknown-uefi --offline --frozen -- -D warnings
-cargo clippy -p aios-kernel -p aios-boot -p aios-runtime -p aios-contracts -p aios-vijnanamaya --target aarch64-unknown-uefi --offline --frozen -- -D warnings
+cargo clippy -p aios-kernel -p aios-boot -p aios-runtime -p aios-contracts -p aios-vijnanamaya -p aios-manomaya --target x86_64-unknown-uefi --offline --frozen -- -D warnings
+cargo clippy -p aios-kernel -p aios-boot -p aios-runtime -p aios-contracts -p aios-vijnanamaya -p aios-manomaya --target aarch64-unknown-uefi --offline --frozen -- -D warnings

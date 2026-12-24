@@ -16,6 +16,7 @@ pub mod fixed;
 pub mod flow;
 pub mod introspection;
 pub mod ipc;
+pub mod manas;
 pub mod recovery;
 pub mod ring;
 pub mod signal;
@@ -31,6 +32,9 @@ pub use entity::EntityId;
 pub use flow::{Backpressure, FlowMeta};
 pub use introspection::{EntityState, FlowSnapshot, Health, IntrospectionReport, RecoveryRecipe};
 pub use ipc::{IpcMessage, IpcOp};
+pub use manas::{
+    EffectorKind, Guna, MemoryClass, RecordMeta, SensoryChannel, SensoryEvent, Vritti,
+};
 pub use recovery::{RecoveryEvent, RecoveryMachine, RecoveryState};
 pub use ring::{RingError, SignalRing};
 pub use signal::{Signal, SignalKind};

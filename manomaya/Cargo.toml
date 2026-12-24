@@ -1,0 +1,18 @@
+[package]
+name = "aios-manomaya"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Manomaya Kośa (L3): Tri-Guṇa mind, Indriyas, Citta-vṛtti, Ekāgratā focus, and 4-class Smṛti memory"
+
+[lib]
+name = "aios_manomaya"
+path = "src/lib.rs"
+
+[dependencies]
+aios-contracts = { path = "../contracts" }
+
+[dev-dependencies]
+aios-kernel = { path = "../kernel" }
+aios-vijnanamaya = { path = "../vijnanamaya" }
