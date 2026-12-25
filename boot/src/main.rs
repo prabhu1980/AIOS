@@ -660,6 +660,11 @@ mod uefi_boot {
                 }
                 continue;
             }
+            // A reserved query may arrive before the next IRQ. Its reply
+            // neither consumes an ordinary grant nor refreshes the watchdog.
+            if now == observed {
+                continue;
+            }
             // Wait beyond the last I/O grant. The next foreground drain still
             // reads all intervening IRQ stamps including a preempted task's.
             observed = match service.pulse_console(kernel, now, &mut device, || kala.sample()) {

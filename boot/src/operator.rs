@@ -34,9 +34,44 @@ pub fn may_rest(
         && (!partial || observed.saturating_sub(last) > 64)
 }
 
+/// One early reserved poll per IRQ. Only an advancing timer can open the
+/// next ordinary turn. Simultaneous readiness still gives control priority.
+pub fn active(
+    notice: aios_kernel::wake::Notice,
+    primary: &mut aios_runtime::device_registry::Readiness,
+    reserved: &mut aios_runtime::device_registry::Readiness,
+) -> bool {
+    let irq = notice.cause == aios_kernel::wake::Cause::Serial;
+    primary.record(notice.primary, irq);
+    reserved.record(notice.reserved, irq);
+    notice.reserved
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn shared_readiness_preserves_stop_and_does_not_double_credit() {
+        use aios_kernel::wake::{Cause, Notice};
+        let mut p = Default::default();
+        let mut r = Default::default();
+        for (primary, reserved) in [(true, false), (false, true), (true, true)] {
+            assert_eq!(
+                active(
+                    Notice::sample(Cause::Serial, primary, reserved),
+                    &mut p,
+                    &mut r
+                ),
+                reserved
+            );
+        }
+        assert!(!active(
+            Notice::sample(Cause::Timer, true, true),
+            &mut p,
+            &mut r
+        ));
+        assert_eq!((p.interrupts, p.ready, r.interrupts, r.ready), (1, 1, 1, 1));
+    }
     #[test]
     fn pending_word_and_backpressure_keep_periodic_fallback() {
         assert!(!may_rest(true, 5, None, 69, true));

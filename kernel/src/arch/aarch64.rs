@@ -338,10 +338,13 @@ unsafe fn read32(addr: usize) -> u32 {
 
 /// EL1 only. A masked IRQ is a WFI wake source. Never expose the UART
 /// SPIs to EL0's preemption path, which is reserved for the timer.
-pub(super) fn wait_stopped(observed: u64, window: crate::wake::Window) -> crate::wake::Cause {
-    use crate::wake::Cause;
+pub(super) fn wait_serial(
+    observed: u64,
+    window: Option<crate::wake::Window>,
+) -> crate::wake::Notice {
+    use crate::wake::{Cause, Notice};
     if !wake_armed() || !CONTROL_READY.load(Ordering::Acquire) {
-        return Cause::Retry;
+        return Notice::RETRY;
     }
     const UART_SPIS: u32 = (1 << 1) | (1 << 8); // QEMU virt SPI 1 and 8
     const MASK: usize = 0x38;
@@ -352,7 +355,7 @@ pub(super) fn wait_stopped(observed: u64, window: crate::wake::Window) -> crate:
     unsafe {
         let saved: u64;
         asm!("mrs {}, daif","msr daifset, #2","isb",out(reg)saved,options(nostack));
-        let periods = window.periods(read_ticks());
+        let periods = window.map_or(Some(1), |w| w.periods(read_ticks()));
         let reload = TIMER_RELOAD.load(Ordering::Relaxed);
         let limit = periods.and_then(|n| reload.checked_mul(u64::from(n)));
         if crate::time::irq_ticks() != observed
@@ -360,13 +363,23 @@ pub(super) fn wait_stopped(observed: u64, window: crate::wake::Window) -> crate:
             || read32(GICD_ISENABLER0 + 4) & UART_SPIS != 0
         {
             asm!("msr daif, {}",in(reg)saved,options(nostack));
-            return Cause::Retry;
+            return Notice::RETRY;
         }
-        let ready =
-            || read32(UART_FR) & UART_RX_EMPTY == 0 || read32(UART1_FR) & UART_RX_EMPTY == 0;
+        let sample = |cause| {
+            Notice::sample(
+                cause,
+                read32(UART_FR) & UART_RX_EMPTY == 0,
+                read32(UART1_FR) & UART_RX_EMPTY == 0,
+            )
+        };
+        let ready = || {
+            let n = sample(Cause::Ready);
+            n.primary || n.reserved
+        };
         if ready() {
+            let n = sample(Cause::Ready);
             asm!("msr daif, {}",in(reg)saved,options(nostack));
-            return Cause::Ready;
+            return n;
         }
         for irq in [33usize, 40] {
             let shift = 8 * (irq % 4);
@@ -389,7 +402,21 @@ pub(super) fn wait_stopped(observed: u64, window: crate::wake::Window) -> crate:
             Cause::Timer
         } else if ready() {
             Cause::Ready
-        } else if at >= window.deadline() {
+        } else if window.is_none() {
+            // The ordinary compare stays live even for a serial wake.
+            asm!("dsb sy", "wfi", "isb", options(nostack));
+            let pending = read32(GICD_BASE + 0x204) & UART_SPIS;
+            let n = sample(Cause::Ready);
+            if read_ticks() >= previous {
+                Cause::Timer
+            } else if (n.primary && pending == 1 << 1) || (n.reserved && pending == 1 << 8) {
+                Cause::Serial
+            } else if n.primary || n.reserved {
+                Cause::Ready
+            } else {
+                Cause::Retry
+            }
+        } else if window.is_some_and(|w| at >= w.deadline()) {
             Cause::Retry
         } else {
             // Program an absolute comparator. If the original timer became
@@ -415,12 +442,13 @@ pub(super) fn wait_stopped(observed: u64, window: crate::wake::Window) -> crate:
                 }
             }
         };
+        let notice = sample(cause);
         write32(GICD_BASE + 0x184, UART_SPIS);
         write32(UART_BASE + MASK, primary);
         write32(UART1 + MASK, reserved);
         asm!("dsb sy", options(nostack));
         write32(GICD_BASE + 0x284, UART_SPIS);
         asm!("dsb sy","isb","msr daif, {}","isb",in(reg)saved,options(nostack));
-        cause
+        notice
     }
 }

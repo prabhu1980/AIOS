@@ -351,12 +351,15 @@ unsafe fn inb(port: u16) -> u8 {
     value
 }
 
-/// One stopped foreground interval. UART interrupts are unmasked only
+/// Foreground wait. Only a settled stop may change the timer. UART interrupts are unmasked only
 /// across the HLT shadow and never while an ordinary task can run.
-pub(super) fn wait_stopped(observed: u64, window: crate::wake::Window) -> crate::wake::Cause {
-    use crate::wake::Cause;
+pub(super) fn wait_serial(
+    observed: u64,
+    window: Option<crate::wake::Window>,
+) -> crate::wake::Notice {
+    use crate::wake::{Cause, Notice};
     if !wake_armed() || !CONTROL_READY.load(Ordering::Acquire) {
-        return Cause::Retry;
+        return Notice::RETRY;
     }
     // SAFETY: q35, one CPU, initialized IDT and PIC. Only this foreground
     // owns the PIT and the IERs. CLI brackets every arm/check and restore.
@@ -364,14 +367,16 @@ pub(super) fn wait_stopped(observed: u64, window: crate::wake::Window) -> crate:
     // before EOI, so a level that stays asserted cannot block the timer.
     unsafe {
         asm!("cli", options(nostack));
-        let periods = window.periods(read_ticks());
+        let periods = window.map_or(Some(1), |w| w.periods(read_ticks()));
         if crate::time::irq_ticks() != observed || periods.is_none() || inb(PIC1_DATA) != 0xfe {
             asm!("sti", options(nostack));
-            return Cause::Retry;
+            return Notice::RETRY;
         }
-        if inb(COM1 + 5) & 1 != 0 || inb(COM2 + 5) & 1 != 0 {
+        let sample = |cause| Notice::sample(cause, inb(COM1 + 5) & 1 != 0, inb(COM2 + 5) & 1 != 0);
+        let early = sample(Cause::Ready);
+        if early.primary || early.reserved {
             asm!("sti", options(nostack));
-            return Cause::Ready;
+            return early;
         }
         let divisor = PIT_DIVISOR_100HZ * periods.unwrap_or(1);
         outb(COM2 + 4, 0x0b);
@@ -383,12 +388,14 @@ pub(super) fn wait_stopped(observed: u64, window: crate::wake::Window) -> crate:
         } else {
             // Mode 0, terminal count. In the timer handler re-arm mode 3
             // immediately, even if the foreground never runs again.
-            PIT_ONCE.store(true, Ordering::Release);
-            outb(PIT_CMD, 0x30);
-            outb(PIT_CH0, divisor as u8);
-            outb(PIT_CH0, (divisor >> 8) as u8);
+            if window.is_some() {
+                PIT_ONCE.store(true, Ordering::Release);
+                outb(PIT_CMD, 0x30);
+                outb(PIT_CH0, divisor as u8);
+                outb(PIT_CH0, (divisor >> 8) as u8);
+            }
             asm!("sti", "hlt", "cli", options(nostack));
-            if PIT_ONCE.swap(false, Ordering::AcqRel) {
+            if window.is_some() && PIT_ONCE.swap(false, Ordering::AcqRel) {
                 outb(PIT_CMD, 0x36);
                 outb(PIT_CH0, PIT_DIVISOR_100HZ as u8);
                 outb(PIT_CH0, (PIT_DIVISOR_100HZ >> 8) as u8);
@@ -401,11 +408,12 @@ pub(super) fn wait_stopped(observed: u64, window: crate::wake::Window) -> crate:
                 Cause::Retry
             }
         };
+        let notice = sample(cause);
         outb(PIC1_DATA, 0xfe);
         outb(COM1 + 1, 0);
         outb(COM2 + 1, 0);
         outb(COM2 + 4, 0x03);
         asm!("sti", options(nostack));
-        cause
+        notice
     }
 }

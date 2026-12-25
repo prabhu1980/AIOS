@@ -66,6 +66,42 @@ pub enum Cause {
     Retry,
 }
 
+/// Only readiness is sampled under the IRQ mask. No byte, grant or epoch
+/// crosses this boundary. When both FIFOs are ready a shared stub cannot
+/// attribute the IRQ to one port, so credit neither with a distinct IRQ.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Notice {
+    pub cause: Cause,
+    pub primary: bool,
+    pub reserved: bool,
+}
+
+impl Notice {
+    pub const RETRY: Self = Self {
+        cause: Cause::Retry,
+        primary: false,
+        reserved: false,
+    };
+    pub fn sample(cause: Cause, primary: bool, reserved: bool) -> Self {
+        let cause = match (cause, primary, reserved) {
+            (Cause::Timer | Cause::Retry, _, _) => {
+                return Self {
+                    cause,
+                    ..Self::RETRY
+                }
+            }
+            (_, false, false) => return Self::RETRY,
+            (_, true, true) => Cause::Ready,
+            _ => cause,
+        };
+        Self {
+            cause,
+            primary,
+            reserved,
+        }
+    }
+}
+
 #[derive(Default, Debug)]
 pub struct Statistics {
     pub serial: u64,
@@ -94,6 +130,25 @@ impl Statistics {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn serial_evidence_is_exclusive_and_never_implied_by_a_timer() {
+        for primary in [false, true] {
+            for reserved in [false, true] {
+                for cause in [Cause::Timer, Cause::Retry, Cause::Serial, Cause::Ready] {
+                    let n = Notice::sample(cause, primary, reserved);
+                    assert_eq!(
+                        n.cause == Cause::Serial,
+                        cause == Cause::Serial && primary != reserved
+                    );
+                    let serial = matches!(cause, Cause::Serial | Cause::Ready);
+                    assert_eq!(
+                        (n.primary, n.reserved),
+                        (serial && primary, serial && reserved)
+                    );
+                }
+            }
+        }
+    }
     fn stopped() -> Counts {
         Counts {
             epoch: 2,

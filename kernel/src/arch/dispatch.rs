@@ -102,6 +102,15 @@ pub struct Reserved(Layout, u8);
 
 #[cfg(target_os = "uefi")]
 impl Reserved {
+    /// A readiness notification cannot reprogram the running periodic
+    /// timer, acknowledge the UART payload, or admit ordinary work.
+    pub fn wait_active(&self, k: &crate::Kernel, observed: u64) -> crate::wake::Notice {
+        if k.counts().stopped || k.pinned() != 0 {
+            return crate::wake::Notice::RETRY;
+        }
+        target::wait_serial(observed, None)
+    }
+
     /// Only the reserved control owner may request a stopped window.
     /// Recheck the live gate here so a stale snapshot cannot extend it.
     pub fn wait_stopped(
@@ -114,7 +123,7 @@ impl Reserved {
         if !c.stopped || c.pending() != 0 || k.pinned() != 0 {
             return crate::wake::Cause::Retry;
         }
-        target::wait_stopped(observed, window)
+        target::wait_serial(observed, Some(window)).cause
     }
 
     pub fn read(&self) -> Option<u8> {

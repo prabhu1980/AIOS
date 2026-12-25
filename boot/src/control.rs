@@ -37,6 +37,8 @@ pub struct Control {
     telemetry: bool,
     reports: u64,
     wake: aios_kernel::wake::Statistics,
+    primary: aios_runtime::device_registry::Readiness,
+    reserved: aios_runtime::device_registry::Readiness,
 }
 impl Control {
     pub fn new(port: Reserved, clock: Calibration) -> Self {
@@ -56,6 +58,8 @@ impl Control {
             telemetry: false,
             reports: 0,
             wake: aios_kernel::wake::Statistics::default(),
+            primary: Default::default(),
+            reserved: Default::default(),
         }
     }
 
@@ -64,6 +68,17 @@ impl Control {
     pub fn wait(&mut self, k: &Kernel, observed: u64) -> bool {
         use aios_kernel::wake::{Cause, Window, MAX_PERIODS};
         let c = k.counts();
+        if !c.stopped && !self.isolated && self.last_wake != Some(observed) {
+            let n = self.port.wait_active(k, observed);
+            if crate::operator::active(n, &mut self.primary, &mut self.reserved) {
+                self.last_wake = Some(observed);
+                return true;
+            }
+            // On ordinary readiness only the authorized L4 turn may read
+            // the FIFO. A retry or a spurious wake cannot mint a turn.
+            aios_kernel::arch::wait_after(observed);
+            return false;
+        }
         if c.stopped && !self.isolated && k.pinned() == 0 && self.wake.late == 0 {
             let start = ticks();
             let ready = crate::operator::may_rest(
@@ -185,13 +200,26 @@ impl Control {
                 let _ = self.port.decode(b'?');
             }
             self.last = now;
-            if matches!(byte, b'@' | b'#') && stopped && self.out.sent == self.out.len {
+            if matches!(byte, b'@' | b'#' | b'$') && stopped && self.out.sent == self.out.len {
                 // A read-only status request cannot complete an old epoch.
                 let _ = self.port.decode(b'?');
                 self.partial = false;
                 self.out.len = 0;
                 self.out.sent = 0;
                 self.telemetry = true;
+                if byte == b'$' {
+                    let _ = writeln!(
+                        self.out,
+                        "P1 {} {} {} {} {}",
+                        k.counts().epoch,
+                        self.primary.interrupts,
+                        self.primary.ready,
+                        self.reserved.interrupts,
+                        self.reserved.ready
+                    );
+                    self.flush();
+                    break;
+                }
                 if byte == b'#' {
                     let (trace, failed, probed) = s.last_incident();
                     let _ = writeln!(

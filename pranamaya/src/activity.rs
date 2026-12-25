@@ -25,9 +25,42 @@ impl LineActivity {
     }
 }
 
+/// Per-channel counts over active waits. One observation is a readiness
+/// notification, never a byte count, read permit or completion receipt.
+#[derive(Default)]
+pub struct Readiness {
+    pub interrupts: u64,
+    pub ready: u64,
+}
+
+impl Readiness {
+    pub fn record(&mut self, available: bool, distinct_irq: bool) {
+        if available {
+            let slot = if distinct_irq {
+                &mut self.interrupts
+            } else {
+                &mut self.ready
+            };
+            *slot = slot.saturating_add(1);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn count_only_witnessed_readiness() {
+        let mut p = Readiness::default();
+        p.record(false, true);
+        p.record(false, false);
+        p.record(true, false);
+        assert_eq!((p.interrupts, p.ready), (0, 1));
+        p.ready = u64::MAX;
+        p.record(true, true);
+        p.record(true, false);
+        assert_eq!((p.interrupts, p.ready), (1, u64::MAX));
+    }
     #[test]
     fn split_input_and_discard_state_survive_empty_samples() {
         for bytes in [
