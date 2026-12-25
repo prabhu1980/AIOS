@@ -22,6 +22,12 @@ At startup the K3 demonstration bank must be reclaimed before the eight service 
 
 L1 grants each ordinary service slot two calibrated IRQ intervals per five-interval fixed window. Elapsed counter charges span the user invocation and intervening traps. Credits stay with the slot on replacement. Rounding up permits less than one interval of quantization plus interrupt latency and dispatch overhead. A fixed window can allow a burst across its boundary. The independent control path runs before ordinary service on a timer wake. Do not infer hardware deadlines or a sliding-window bound.
 
+### Service budget at a period boundary
+
+The dispatch countdown uses the positive remaining credit rounded up to one or two IRQs. Zero credit denies entry. Clipping the countdown again at a fixed period end used to allow an immediately arriving IRQ to take a fully funded service offline. When the two rules differ, at most one interval remains in the old period and more than one interval of credit is available. The old credit can cover that suffix. On return L1 charges total elapsed time once and debits the portion after rollover against the current period. Replacement preserves the budget. A genuine cutoff still isolates the service and no command is automatically reissued.
+
+The phase test controls interrupt arrival in a host fixture. The operator channel observed ordinary isolation during a timed-out x86 run, but the event's exact slot and cause were not recorded. A fresh complete qualification is required for the changed L1.
+
 ## Acceptance and failure replay
 
 1. Compare the firmware with the four independently reviewed user pages per target. Review compiler, ABI, page hashes, control flow and the privileged inventory. Run host components, pair fixtures, the chain, full regression, lint and both memory profiles. Require all four shortage refusals.

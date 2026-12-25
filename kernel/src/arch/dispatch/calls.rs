@@ -37,9 +37,12 @@ impl Budget {
         Some(now - self.start)
     }
     fn begin(&mut self, now: u64) -> Option<u8> {
-        let since = self.advance(now)?;
-        let available = self.remaining.min(5 * self.irq - since);
-        (available != 0).then(|| available.div_ceil(self.irq) as u8)
+        self.advance(now)?;
+        // A fixed-window rollover is not a service deadline. Clipping here
+        // lets a single coincident IRQ cut off even a fully funded call.
+        // When credit covers the old window's suffix, end charges the part
+        // after rollover against the next window. Never grant spent credit.
+        (self.remaining != 0).then(|| self.remaining.div_ceil(self.irq) as u8)
     }
     fn end(&mut self, begin: u64, now: u64) -> Option<()> {
         if begin != self.last || now <= begin {
@@ -154,12 +157,44 @@ mod tests {
         assert_eq!(b.begin(100), None);
         assert_eq!(b.begin(101), Some(2));
         assert!(b.end(101, 110).is_some());
-        assert_eq!(b.begin(149), Some(1));
+        assert_eq!(b.begin(149), Some(2));
         assert!(b.end(149, 156).is_some());
         assert_eq!((b.remaining, b.charged, b.start), (15, 37, 151));
         assert_eq!(b.begin(155), None);
         assert_eq!(b.begin(156), Some(2));
         assert_eq!(b.end(156, 156), None);
         assert!(Budget::new(u64::MAX, 0).is_none());
+    }
+
+    #[test]
+    fn timer_phase_cannot_shorten_a_funded_slice_or_restore_spent_credit() {
+        for phase in 0..50 {
+            for balance in 0..=20 {
+                let mut b = Budget::new(10, 0).unwrap();
+                b.remaining = balance;
+                let expected = match balance {
+                    0 => None,
+                    1..=10 => Some(1),
+                    _ => Some(2),
+                };
+                assert_eq!(b.begin(phase), expected);
+                assert_eq!((b.remaining, b.charged), (balance, 0));
+            }
+        }
+    }
+
+    #[test]
+    fn rollover_charges_the_new_window_once_including_a_late_return() {
+        for begin in 40..50 {
+            for after in 0..=21 {
+                let mut b = Budget::new(10, 0).unwrap();
+                assert_eq!(b.begin(begin), Some(2));
+                assert_eq!(b.end(begin, 50 + after), Some(()));
+                assert_eq!(b.start, 50);
+                assert_eq!(b.charged, 50 + after - begin);
+                assert_eq!(b.remaining, 20_u64.saturating_sub(after));
+                assert_eq!(b.begin(50 + after).is_none(), after >= 20);
+            }
+        }
     }
 }

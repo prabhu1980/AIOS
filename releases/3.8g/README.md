@@ -1,11 +1,13 @@
-# AIOS 3.8g engineering package
+# AIOS 3.8g engineering package · L1 rollover correction
 
-The [build archive](AIOS-38g-build.zip) contains normal and diagnostic UEFI images for QEMU x86-64 and AArch64, a complete source bundle, the embedded page manifest and the allocator proof with its Lean output. Verify [SHA256SUMS](SHA256SUMS) before use. The extracted archive contains separate SHA-256 values for each file.
+[Download the archive](AIOS-38g-build.zip) and verify [SHA256SUMS](SHA256SUMS). The build input is `5e11378d4d04f850f0d241ec182a9a925989fdb6`. The Git bundle in the ZIP points to that input. This packaging commit adds the release files only. Four UEFI images, the private page manifest, the allocator proof and its Lean output are included. The embedded SHA256.txt covers the other 13 entries.
 
-The build input is `ad0f96ece03e187d50a6ff3fccc61be582a6a319`. The ZIP is byte-for-byte identical to the one in local package commit `68548a72e3ba6fd2a6635b7ffa219d5dc42c94bf`. It contains `AIOS-38g.bundle` with the complete original history through the build input. The extracted bundle and allocator proof were checked locally.
+## What changed
 
-**Distribution branch** — The source files match the original build input except for the GitHub Actions workflow. This branch retains the repository's existing Ubuntu 24.04 runner. The bundled source specifies Ubuntu 26.04 for the newer QEMU dual-UART configuration. Use the bundled source for reproduction.
+A call with sufficient remaining credit can now run across a fixed period boundary. The two-interval allowance per five intervals, actual elapsed charge and exhausted-slot refusal stay in place. The earlier x86 timeouts revealed ordinary service isolation on the second run. The records cannot identify the exact historical cause. [Qualification boundary and assumptions](../../docs/assurance/ISOLATION-38G.md)
 
-**Qualification pending** — The ARM guest completed its 30-minute trial. The x86-64 guest timed out while awaiting a resume response near minute 29. The repeat was paused. The original timeout remains unexplained.
+## Local results
 
-See [the qualification boundary](../../docs/assurance/ISOLATION-38G.md) for the roles, emulator assumptions and limitations. The diagnostic images deliberately exercise failures. The package is an engineering candidate. Size, timing and test results do not establish a hardware speed record or whole-kernel verification.
+The host suite passed 281 tests. Sixteen guest profiles produced 12 successful boots and four expected shortage refusals. The two concurrent normal guests shared 1,800.078 seconds of mixed workload. x86-64 completed 3,174 replies and AArch64 completed 3,156. Neither reported an outstanding request at the final check or lost IRQ samples. x86-64 reported 109 late samples and AArch64 10.
+
+Against 3.7h, the paired median change in mean host time was +1.37% for raw mailbox work and −5.28% for supervised work over 130 matched pairs each. Paired-request serial P99 rose 12.92% on x86-64 and 12.14% on AArch64 across four boot pairs each. The serial path needs further investigation. These results describe specific host and QEMU workloads. No board, model inference, cross-OS rank or whole-kernel proof is claimed.
