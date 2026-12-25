@@ -6,7 +6,8 @@ on:
 
 jobs:
   cycle2:
-    runs-on: ubuntu-24.04
+    # QEMU >= 9.1 supplies the second non-secure PL011 on the virt board.
+    runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
       - uses: dtolnay/rust-toolchain@ae2c2f3e89eb685b1f91de2dcd56af4e567ab99c
