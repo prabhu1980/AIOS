@@ -24,6 +24,7 @@ const IDT_LEN: usize = 256;
 const IDT_ATTR_INT_GATE: u8 = 0x8E;
 const IRQ_TIMER_VEC: usize = 0x20;
 
+static PIT_ONCE: AtomicBool = AtomicBool::new(false);
 static SERIAL_READY: AtomicBool = AtomicBool::new(false);
 static CONTROL_READY: AtomicBool = AtomicBool::new(false);
 
@@ -84,6 +85,7 @@ static IDT: IdtCell = IdtCell(UnsafeCell::new([IdtEntry::missing(); IDT_LEN]));
 
 extern "C" {
     fn aios_x86_64_timer_stub();
+    fn aios_x86_64_uart_stub();
     fn aios_x86_64_spurious_stub();
 }
 
@@ -98,6 +100,11 @@ extern "C" fn aios_x86_64_timer_handler() -> u32 {
     // Send EOI first so we do not wedge the PIC if the watchdog halts.
     // SAFETY: Master 8259 PIC command port is owned by the kernel after ExitBootServices.
     unsafe {
+        if PIT_ONCE.swap(false, Ordering::AcqRel) {
+            outb(PIT_CMD, 0x36);
+            outb(PIT_CH0, PIT_DIVISOR_100HZ as u8);
+            outb(PIT_CH0, (PIT_DIVISOR_100HZ >> 8) as u8);
+        }
         outb(PIC1_CMD, 0x20);
     }
     if !crate::watchdog::on_timer_irq() {
@@ -142,6 +149,13 @@ pub fn arm_timer_irq() -> bool {
         }
         table[IRQ_TIMER_VEC] = IdtEntry::gate(timer_addr, cs, IDT_ATTR_INT_GATE);
 
+        let serial_gate = IdtEntry::gate(
+            aios_x86_64_uart_stub as *const () as usize,
+            cs,
+            IDT_ATTR_INT_GATE,
+        );
+        table[IRQ_TIMER_VEC + 3] = serial_gate;
+        table[IRQ_TIMER_VEC + 4] = serial_gate;
         let idtr = IdtPtr {
             limit: (core::mem::size_of::<[IdtEntry; IDT_LEN]>() - 1) as u16,
             base: table.as_ptr() as u64,
@@ -236,7 +250,7 @@ pub fn wake_armed() -> bool {
     rflags & (1 << 9) != 0
 }
 
-/// Reserve Q35 COM2 once, without a loopback byte or an IRQ3 handler.
+/// Reserve COM2. The foreground enables IRQ3 only during a settled stop.
 pub(super) fn control_init() -> bool {
     if CONTROL_READY.load(Ordering::Relaxed) {
         return true;
@@ -335,4 +349,63 @@ unsafe fn inb(port: u16) -> u8 {
         asm!("in al, dx", in("dx") port, out("al") value, options(nomem, nostack, preserves_flags));
     }
     value
+}
+
+/// One stopped foreground interval. UART interrupts are unmasked only
+/// across the HLT shadow and never while an ordinary task can run.
+pub(super) fn wait_stopped(observed: u64, window: crate::wake::Window) -> crate::wake::Cause {
+    use crate::wake::Cause;
+    if !wake_armed() || !CONTROL_READY.load(Ordering::Acquire) {
+        return Cause::Retry;
+    }
+    // SAFETY: q35, one CPU, initialized IDT and PIC. Only this foreground
+    // owns the PIT and the IERs. CLI brackets every arm/check and restore.
+    // No FIFO byte is consumed. The dedicated stub masks both serial lines
+    // before EOI, so a level that stays asserted cannot block the timer.
+    unsafe {
+        asm!("cli", options(nostack));
+        let periods = window.periods(read_ticks());
+        if crate::time::irq_ticks() != observed || periods.is_none() || inb(PIC1_DATA) != 0xfe {
+            asm!("sti", options(nostack));
+            return Cause::Retry;
+        }
+        if inb(COM1 + 5) & 1 != 0 || inb(COM2 + 5) & 1 != 0 {
+            asm!("sti", options(nostack));
+            return Cause::Ready;
+        }
+        let divisor = PIT_DIVISOR_100HZ * periods.unwrap_or(1);
+        outb(COM2 + 4, 0x0b);
+        outb(COM1 + 1, 1);
+        outb(COM2 + 1, 1);
+        outb(PIC1_DATA, 0xe6); // IRQ0, IRQ3 and IRQ4 only
+        let cause = if inb(COM1 + 5) & 1 != 0 || inb(COM2 + 5) & 1 != 0 {
+            Cause::Ready
+        } else {
+            // Mode 0, terminal count. In the timer handler re-arm mode 3
+            // immediately, even if the foreground never runs again.
+            PIT_ONCE.store(true, Ordering::Release);
+            outb(PIT_CMD, 0x30);
+            outb(PIT_CH0, divisor as u8);
+            outb(PIT_CH0, (divisor >> 8) as u8);
+            asm!("sti", "hlt", "cli", options(nostack));
+            if PIT_ONCE.swap(false, Ordering::AcqRel) {
+                outb(PIT_CMD, 0x36);
+                outb(PIT_CH0, PIT_DIVISOR_100HZ as u8);
+                outb(PIT_CH0, (PIT_DIVISOR_100HZ >> 8) as u8);
+            }
+            if crate::time::irq_ticks() != observed {
+                Cause::Timer
+            } else if inb(PIC1_DATA) == 0xfe && (inb(COM1 + 5) & 1 != 0 || inb(COM2 + 5) & 1 != 0) {
+                Cause::Serial
+            } else {
+                Cause::Retry
+            }
+        };
+        outb(PIC1_DATA, 0xfe);
+        outb(COM1 + 1, 0);
+        outb(COM2 + 1, 0);
+        outb(COM2 + 4, 0x03);
+        asm!("sti", options(nostack));
+        cause
+    }
 }

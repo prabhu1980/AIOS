@@ -14,9 +14,11 @@ report="$(mktemp)"
 trap 'rm -f "$report"' EXIT
 unit contracts -p aios-contracts --lib
 unit L1 -p aios-kernel --lib
-unit L2 -p aios-vijnanamaya --lib -- pramana:: viveka:: pratibha:: bija:: niscaya:: execution:: console_grant:: domain::
+unit L2 -p aios-vijnanamaya --lib -- pramana:: viveka:: pratibha:: bija:: niscaya:: execution:: console_grant:: domain:: d5::
 unit L3 -p aios-manomaya --lib -- --skip full_l1_l2_l3_union
 unit L4 -p aios-pranamaya --lib
+unit L5 -p aios-boot --bin aios-boot
+unit goal39 -p aios-runtime --test goal39
 unit pairs -p aios-runtime --test layer_pairs
 unit console -p aios-runtime --lib -- device_registry::
 unit ownership -p aios-runtime --lib -- qualification::

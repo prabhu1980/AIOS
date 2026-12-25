@@ -335,3 +335,92 @@ unsafe fn read32(addr: usize) -> u32 {
     // SAFETY: caller guarantees `addr` is a mapped MMIO register.
     unsafe { core::ptr::read_volatile(addr as *const u32) }
 }
+
+/// EL1 only. A masked IRQ is a WFI wake source. Never expose the UART
+/// SPIs to EL0's preemption path, which is reserved for the timer.
+pub(super) fn wait_stopped(observed: u64, window: crate::wake::Window) -> crate::wake::Cause {
+    use crate::wake::Cause;
+    if !wake_armed() || !CONTROL_READY.load(Ordering::Acquire) {
+        return Cause::Retry;
+    }
+    const UART_SPIS: u32 = (1 << 1) | (1 << 8); // QEMU virt SPI 1 and 8
+    const MASK: usize = 0x38;
+    const RX: u32 = (1 << 4) | (1 << 6);
+    // SAFETY: single CPU on virt with two PL011s and GICv2. Preserve the
+    // incoming DAIF. The two dedicated SPIs are inactive on entry and must
+    // be disabled, deasserted and cleared before unmasking the timer again.
+    unsafe {
+        let saved: u64;
+        asm!("mrs {}, daif","msr daifset, #2","isb",out(reg)saved,options(nostack));
+        let periods = window.periods(read_ticks());
+        let reload = TIMER_RELOAD.load(Ordering::Relaxed);
+        let limit = periods.and_then(|n| reload.checked_mul(u64::from(n)));
+        if crate::time::irq_ticks() != observed
+            || !matches!(limit, Some(1..=0x7fffffff))
+            || read32(GICD_ISENABLER0 + 4) & UART_SPIS != 0
+        {
+            asm!("msr daif, {}",in(reg)saved,options(nostack));
+            return Cause::Retry;
+        }
+        let ready =
+            || read32(UART_FR) & UART_RX_EMPTY == 0 || read32(UART1_FR) & UART_RX_EMPTY == 0;
+        if ready() {
+            asm!("msr daif, {}",in(reg)saved,options(nostack));
+            return Cause::Ready;
+        }
+        for irq in [33usize, 40] {
+            let shift = 8 * (irq % 4);
+            for (base, value) in [(GICD_IPRIORITYR, 0x80u32), (GICD_BASE + 0x800, 1)] {
+                let word = base + (irq / 4) * 4;
+                write32(word, (read32(word) & !(255 << shift)) | (value << shift));
+            }
+        }
+        let primary = read32(UART_BASE + MASK);
+        let reserved = read32(UART1 + MASK);
+        write32(UART_BASE + MASK, RX);
+        write32(UART1 + MASK, RX);
+        write32(GICD_ISENABLER0 + 4, UART_SPIS);
+        asm!("dsb sy", "isb", options(nostack));
+        let previous: u64;
+        asm!("mrs {}, cntv_cval_el0",out(reg)previous,options(nostack));
+        let start = read_ticks();
+        let at = start.saturating_add(limit.unwrap_or(reload));
+        let cause = if previous <= start {
+            Cause::Timer
+        } else if ready() {
+            Cause::Ready
+        } else if at >= window.deadline() {
+            Cause::Retry
+        } else {
+            // Program an absolute comparator. If the original timer became
+            // due while we armed, put it back immediately, preserving its
+            // pending edge. On an early UART wake restore the old deadline,
+            // never a fresh interval measured from the end of the handler.
+            asm!("msr cntv_cval_el0, {}","isb",in(reg)at,options(nostack));
+            if read_ticks() >= previous {
+                asm!("msr cntv_cval_el0, {}","isb",in(reg)previous,options(nostack));
+                Cause::Timer
+            } else {
+                asm!("dsb sy", "wfi", "isb", options(nostack));
+                let pending = read32(GICD_BASE + 0x204) & UART_SPIS;
+                if read_ticks() >= at {
+                    Cause::Timer
+                } else {
+                    asm!("msr cntv_cval_el0, {}","isb",in(reg)previous,options(nostack));
+                    if pending != 0 && ready() {
+                        Cause::Serial
+                    } else {
+                        Cause::Retry
+                    }
+                }
+            }
+        };
+        write32(GICD_BASE + 0x184, UART_SPIS);
+        write32(UART_BASE + MASK, primary);
+        write32(UART1 + MASK, reserved);
+        asm!("dsb sy", options(nostack));
+        write32(GICD_BASE + 0x284, UART_SPIS);
+        asm!("dsb sy","isb","msr daif, {}","isb",in(reg)saved,options(nostack));
+        cause
+    }
+}

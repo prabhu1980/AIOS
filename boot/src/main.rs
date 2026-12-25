@@ -9,6 +9,8 @@
 mod control;
 #[cfg(target_os = "uefi")]
 mod execution;
+#[cfg(any(test, target_os = "uefi"))]
+mod operator;
 #[cfg(target_os = "uefi")]
 mod uefi_boot {
     use aios_runtime::{
@@ -589,9 +591,12 @@ mod uefi_boot {
             serial::writeln("baremetal failed: missing domain");
             fail_boot()
         };
-        let Ok(mut service) = Service::activate(kernel, seed, workers, policy, mind, rt) else {
-            serial::writeln("baremetal failed: policy admission");
-            fail_boot()
+        let mut service = match Service::activate(kernel, seed, workers, policy, mind, rt) {
+            Ok(service) => service,
+            Err(reason) => {
+                let _ = writeln!(console, "baremetal failed: policy admission {:?}", reason);
+                fail_boot()
+            }
         };
         let mut control = crate::control::Control::new(reserved, clock);
         #[cfg(feature = "diagnostics")]
@@ -642,15 +647,17 @@ mod uefi_boot {
         );
 
         loop {
-            arch::wait_after(observed);
+            let event = control.wait(kernel, observed);
             let now = kala.sample();
-            if now == observed {
+            if now == observed && !event {
                 continue;
             }
             // Reserved work precedes each ordinary pulse, including a worker timeout.
-            if control.poll(kernel, &mut service, &mut device, now) {
-                observed = now;
-                watchdog::pet();
+            if control.poll(kernel, &mut service, &mut device, now, now != observed) {
+                if now != observed {
+                    observed = now;
+                    watchdog::pet();
+                }
                 continue;
             }
             // Wait beyond the last I/O grant. The next foreground drain still

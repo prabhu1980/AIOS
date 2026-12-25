@@ -14,6 +14,7 @@ mod approval;
 pub mod domain;
 pub mod effector;
 pub mod focus;
+pub mod goal;
 pub mod guna;
 pub mod indriya;
 pub mod manas;

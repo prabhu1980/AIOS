@@ -360,3 +360,77 @@ fn same_payload_with_a_different_l1_trace_never_completes() {
     b.receive(&mut s.b, &mut k).unwrap();
     assert_eq!(s.completed, 0);
 }
+
+#[test]
+fn observer_tracks_reversed_completions_and_new_generation_without_payloads() {
+    use aios_vijnanamaya::d5::{Outcome, Reason, Recovery};
+    let mut k = Kernel::new();
+    let mut s = Service::start(&mut k).unwrap();
+    step(&mut s, &mut k, "B00000004\n");
+    let first = s.next_report().unwrap();
+    let a = s.next_report().unwrap();
+    let second = s.next_report().unwrap();
+    let b = s.next_report().unwrap();
+    assert_eq!((first.trace, second.trace), (a.trace, b.trace));
+    assert_eq!(
+        (first.reason, second.reason),
+        (Reason::Input, Reason::Input)
+    );
+    let c = s.next_report().unwrap();
+    let d = s.next_report().unwrap();
+    assert_ne!(a.trace, b.trace);
+    assert_eq!((a.trace, b.trace), (d.trace, c.trace));
+    assert_eq!((a.cost, b.cost, c.cost, d.cost), (1, 1, 0, 0));
+    assert_eq!((a.queue, b.queue, c.queue, d.queue), (1, 2, 1, 0));
+    assert!(step(&mut s, &mut k, "F00000005\n").contains("STALLED"));
+    let input = s.next_report().unwrap();
+    let issued = s.next_report().unwrap();
+    assert_eq!(input.trace, issued.trace);
+    let _input_peer = s.next_report().unwrap();
+    let _peer = s.next_report().unwrap();
+    assert_eq!(s.next_report().unwrap().outcome, Outcome::Completed);
+    let fault = s.next_report().unwrap();
+    assert_eq!(
+        (fault.trace, fault.outcome),
+        (issued.trace, Outcome::Failed)
+    );
+    for _ in 0..50 {
+        step(&mut s, &mut k, "");
+    }
+    let live = s.next_report().unwrap();
+    assert_eq!(
+        (live.trace, live.reason, live.recovery),
+        (fault.trace, Reason::Probe, Recovery::Recovered)
+    );
+    assert_eq!(live.outcome, Outcome::ProbePassed);
+    assert_eq!(
+        s.last_incident(),
+        (fault.trace, fault.generation, live.generation)
+    );
+    assert!(live.generation > fault.generation);
+    assert_eq!(s.observer_counts(), (Default::default(), 2, 1));
+    assert!(step(&mut s, &mut k, "Q00000006\n").contains("output=7"));
+    assert_ne!(s.next_report().unwrap().trace, live.trace);
+}
+
+#[test]
+fn full_observer_never_blocks_stop_or_acceptance() {
+    let mut k = Kernel::new();
+    let mut s = Service::start(&mut k).unwrap();
+    for _ in 0..3 {
+        assert_eq!(
+            step(&mut s, &mut k, "B00000002\n").matches("REPLY").count(),
+            2
+        );
+    }
+    assert_eq!(s.observer_counts().0.overflow, 10);
+    assert!(step(&mut s, &mut k, "!").starts_with("STOPPED"));
+    let stopped = k.counts();
+    // Stop is immediate. Bytes before the first delimiter belong to
+    // the cancelled line, even if they look like a complete command.
+    assert_eq!(step(&mut s, &mut k, "Q00000002\n"), "");
+    assert_eq!(k.counts(), stopped);
+    assert_eq!(step(&mut s, &mut k, "Q00000002\n"), "PAUSED\n");
+    assert_eq!(k.counts(), stopped);
+    assert_eq!(k.counts().pending(), 0);
+}

@@ -102,6 +102,21 @@ pub struct Reserved(Layout, u8);
 
 #[cfg(target_os = "uefi")]
 impl Reserved {
+    /// Only the reserved control owner may request a stopped window.
+    /// Recheck the live gate here so a stale snapshot cannot extend it.
+    pub fn wait_stopped(
+        &self,
+        k: &crate::Kernel,
+        observed: u64,
+        window: crate::wake::Window,
+    ) -> crate::wake::Cause {
+        let c = k.counts();
+        if !c.stopped || c.pending() != 0 || k.pinned() != 0 {
+            return crate::wake::Cause::Retry;
+        }
+        target::wait_stopped(observed, window)
+    }
+
     pub fn read(&self) -> Option<u8> {
         target::control_read()
     }

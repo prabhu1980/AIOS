@@ -67,6 +67,19 @@ aios_task_enter:
     pop r15
     iretq
 
+// Foreground-only serial wake. Disable IRQ3/4 before issuing the
+// master EOI. The FIFO stays untouched for its authorised reader.
+// Interrupt gate preserves flags, no calls, no FP or stack switch.
+.global aios_x86_64_uart_stub
+aios_x86_64_uart_stub:
+    push rax
+    mov al, 0xfe
+    out 0x21, al
+    mov al, 0x20
+    out 0x20, al
+    pop rax
+    iretq
+
 .global aios_x86_64_timer_stub
 aios_x86_64_timer_stub:
     push_regs

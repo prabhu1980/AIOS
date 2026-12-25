@@ -10,7 +10,7 @@ use aios_runtime::{continuity::Service, device_registry::Console};
 use core::fmt::{self, Write};
 
 struct Output {
-    bytes: [u8; 192],
+    bytes: [u8; 288],
     len: usize,
     sent: usize,
 }
@@ -32,6 +32,11 @@ pub struct Control {
     latch: u64,
     isolated: bool,
     last: u64,
+    last_wake: Option<u64>,
+    partial: bool,
+    telemetry: bool,
+    reports: u64,
+    wake: aios_kernel::wake::Statistics,
 }
 impl Control {
     pub fn new(port: Reserved, clock: Calibration) -> Self {
@@ -39,15 +44,54 @@ impl Control {
             port,
             clock,
             out: Output {
-                bytes: [0; 192],
+                bytes: [0; 288],
                 len: 0,
                 sent: 0,
             },
             latch: 0,
             isolated: false,
             last: 0,
+            last_wake: None,
+            partial: false,
+            telemetry: false,
+            reports: 0,
+            wake: aios_kernel::wake::Statistics::default(),
         }
     }
+
+    /// Extend only settled, independently stopped windows. Never defer an
+    /// incomplete control word, in-flight receipt, or response transmission.
+    pub fn wait(&mut self, k: &Kernel, observed: u64) -> bool {
+        use aios_kernel::wake::{Cause, Window, MAX_PERIODS};
+        let c = k.counts();
+        if c.stopped && !self.isolated && k.pinned() == 0 && self.wake.late == 0 {
+            let start = ticks();
+            let ready = crate::operator::may_rest(
+                self.partial,
+                self.last,
+                self.last_wake,
+                observed,
+                self.out.sent == self.out.len,
+            );
+            let by = start.saturating_add(self.clock.per_irq().saturating_mul(MAX_PERIODS));
+            if let Some(window) = Window::stopped(c, ready, start, by, self.clock) {
+                let cause = self.port.wait_stopped(k, observed, window);
+                if cause == Cause::Retry {
+                    aios_kernel::arch::wait_after(observed);
+                }
+                self.wake.record(cause, window, ticks());
+                if matches!(cause, Cause::Serial | Cause::Ready) {
+                    // Always give the ordinary timer a turn after any input.
+                    self.last_wake = Some(observed);
+                    return true;
+                }
+                return false;
+            }
+        }
+        aios_kernel::arch::wait_after(observed);
+        false
+    }
+
     fn us(&self, start: u64, end: u64) -> u64 {
         self.clock
             .nanoseconds(end.saturating_sub(start))
@@ -61,7 +105,7 @@ impl Control {
             if self.out.sent >= self.out.len || !self.port.write(self.out.bytes[self.out.sent]) {
                 break;
             }
-            if self.out.sent == 0 {
+            if self.out.sent == 0 && !self.telemetry {
                 let delay = self.us(self.latch, ticks());
                 let _ = writeln!(self.out, " {delay}");
             }
@@ -111,7 +155,13 @@ impl Control {
         s: &mut Service,
         device: &mut Console,
         now: u64,
+        advance: bool,
     ) -> bool {
+        // The D5 producer never waits for this reader. Count each
+        // accepted report once and bound our cost by the FIFO capacity.
+        while s.next_report().is_some() {
+            self.reports = self.reports.saturating_add(1);
+        }
         let stopped = k.counts().stopped;
         self.isolated |= s.under_pressure() || s.offline() || device.offline();
         // A resume receipt must never precede the disposal of old input.
@@ -135,8 +185,47 @@ impl Control {
                 let _ = self.port.decode(b'?');
             }
             self.last = now;
+            if matches!(byte, b'@' | b'#') && stopped && self.out.sent == self.out.len {
+                // A read-only status request cannot complete an old epoch.
+                let _ = self.port.decode(b'?');
+                self.partial = false;
+                self.out.len = 0;
+                self.out.sent = 0;
+                self.telemetry = true;
+                if byte == b'#' {
+                    let (trace, failed, probed) = s.last_incident();
+                    let _ = writeln!(
+                        self.out,
+                        "K5 {} {} {} {} {}",
+                        k.counts().epoch,
+                        trace,
+                        failed,
+                        probed,
+                        self.wake.retries
+                    );
+                    self.flush();
+                    break;
+                }
+                let (loss, generation, recovered) = s.observer_counts();
+                let lost = loss
+                    .missing
+                    .saturating_add(loss.regressed)
+                    .saturating_add(loss.overflow);
+                let _ = crate::operator::status(
+                    &mut self.out,
+                    k.counts().epoch,
+                    &self.wake,
+                    self.reports,
+                    lost,
+                    generation,
+                    recovered,
+                );
+                self.flush();
+                break;
+            }
             let word = self.port.decode(byte).unwrap_or(88);
             let word = if byte == b'!' { u64::from(b'!') } else { word };
+            self.partial = word == 0;
             if word == 0 {
                 continue;
             }
@@ -154,6 +243,7 @@ impl Control {
             let elapsed = self.us(seen, self.latch);
             let c = k.counts();
             if self.out.sent == self.out.len {
+                self.telemetry = false;
                 self.out.len = 0;
                 self.out.sent = 0;
                 let _ = write!(
@@ -177,7 +267,7 @@ impl Control {
             break;
         }
         if stopped || k.counts().stopped || self.isolated {
-            if s.withheld(now).is_err() {
+            if advance && s.withheld(now).is_err() {
                 self.port.stop(k);
                 self.isolated = true;
             }

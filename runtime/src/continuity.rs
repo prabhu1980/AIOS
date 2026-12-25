@@ -103,10 +103,12 @@ struct Response {
     outcome: Result<Transfer, TaskFailure>,
 }
 
+mod progress;
 mod worker;
 use worker::{invoke, TaskFailure};
 
 pub struct Service {
+    history: progress::History,
     #[cfg(any(test, feature = "diagnostics"))]
     allocation: aios_kernel::frames::Allocation,
     #[cfg(any(test, feature = "diagnostics"))]
@@ -190,6 +192,7 @@ impl Service {
             pressure: None,
             #[cfg(any(test, feature = "diagnostics"))]
             pressure_active: false,
+            history: progress::History::new(),
             workers,
             policy,
             b,
@@ -389,6 +392,7 @@ impl Service {
                     return Err(Error::Correlation);
                 }
                 self.failed += 1;
+                self.settled(k, &p, false);
                 #[cfg(target_os = "uefi")]
                 self.remember(p.key, false);
                 writeln!(
@@ -417,6 +421,7 @@ impl Service {
             return Err(Error::Correlation);
         }
         self.completed += 1;
+        self.settled(k, &p, true);
         #[cfg(target_os = "uefi")]
         self.remember(p.key, true);
         self.observed |= if target == WORKER { 1 } else { 2 };
@@ -485,6 +490,7 @@ impl Service {
             Ok(first) => first,
             Err(e) => return Self::refusal(out, e),
         };
+        self.issued(k, &first);
         if lane == b'B' {
             // Both real IPC requests are outstanding before either worker runs.
             let second = match self.issue(k, PEER, n) {
@@ -496,6 +502,7 @@ impl Service {
                     return Self::refusal(out, e);
                 }
             };
+            self.issued(k, &second);
             let r2 = second.respond(&mut self.b, k, &mut self.workers, ops[1])?;
             let r1 = first.respond(&mut self.b, k, &mut self.workers, ops[0])?;
             #[cfg(any(test, feature = "diagnostics"))]
@@ -542,6 +549,7 @@ impl Service {
             self.console.clear()?;
             self.clear_pending = false;
         }
+        let prior_quiet = self.quiet;
         let mut input = [0; aios_vijnanamaya::console_grant::RX_MAX];
         let len = port
             .read(
@@ -553,6 +561,7 @@ impl Service {
             .map_err(|_| Error::Device)?;
         #[cfg(target_os = "uefi")]
         let _raw = self.console.stage(&input[..len])?;
+        self.history.line.receive(&input[..len]);
         #[cfg(all(target_os = "uefi", feature = "diagnostics"))]
         if let Some(raw @ b'j'..=b'v') = _raw {
             self.withheld(now)?;
@@ -595,14 +604,19 @@ impl Service {
         if data.next().is_some() {
             return Err(Error::Transport);
         }
-        port.write(
-            self.b.console_policy(CLIENT),
-            k.staging_port(),
-            now,
-            sample,
-            out.bytes(),
-        )
-        .map_err(|_| Error::Output)
+        let sent = port
+            .write(
+                self.b.console_policy(CLIENT),
+                k.staging_port(),
+                now,
+                sample,
+                out.bytes(),
+            )
+            .map_err(|_| Error::Output)?;
+        if len == 0 && out.bytes().is_empty() && self.quiet > prior_quiet {
+            self.idle_observation(k);
+        }
+        Ok(sent)
     }
 
     /// Begin at the post-handoff boundary. Only IRQ-backed service may use

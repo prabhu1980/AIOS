@@ -106,6 +106,7 @@ impl Service {
                     return Err(Error::Recovery);
                 }
                 self.health = Health::Ready;
+                self.replaced(k);
                 writeln!(out, "RECOVERED gen={} tick={}", self.generation, self.tick)?;
             }
             LadderOutcome::Contained => {

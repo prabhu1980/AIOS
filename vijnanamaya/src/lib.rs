@@ -15,6 +15,7 @@
 pub mod bija;
 pub mod buddhi;
 pub mod console_grant;
+pub mod d5;
 pub mod domain;
 pub mod execution;
 pub mod ids;

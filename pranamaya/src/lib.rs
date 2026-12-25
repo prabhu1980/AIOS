@@ -3,6 +3,7 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+pub mod activity;
 pub mod domain;
 
 #[cfg(not(target_os = "uefi"))]
