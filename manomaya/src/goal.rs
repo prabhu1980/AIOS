@@ -5,9 +5,17 @@
 use crate::{EffectScope, Evidence, MAX_SMRTI_AGE_TICKS};
 use aios_contracts::EntityId;
 
+/// Numeric case values are local to the skill that interprets them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Skill {
+    Sound,
+    Job,
+}
+
 /// One requested effect, from one source incarnation to one scoped destination.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Key {
+    pub skill: Skill,
     pub owner: EntityId,
     pub scope: EffectScope,
     pub source: EntityId,
@@ -19,29 +27,35 @@ pub struct Key {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Finding {
-    Unknown,
-    Clear,
+    Unknown(Skill),
+    Clear(Skill),
     /// Proposed local case value. Corroboration must agree exactly.
-    Candidate(u64),
+    Candidate(Skill, u64),
 }
 
 impl Finding {
+    fn skill(self) -> Skill {
+        match self {
+            Self::Unknown(skill) | Self::Clear(skill) | Self::Candidate(skill, _) => skill,
+        }
+    }
+
     /// Equipment round. The caller supplies the limit for this operating mode.
     /// A repeatable excursion warrants a case, never a diagnosis or equipment action.
     pub fn sound(level: Option<u32>, limit: u32, mode: u32) -> Self {
         match level {
-            None => Self::Unknown,
-            Some(value) if value > limit => Self::Candidate(u64::from(mode)),
-            Some(_) => Self::Clear,
+            None => Self::Unknown(Skill::Sound),
+            Some(value) if value > limit => Self::Candidate(Skill::Sound, u64::from(mode)),
+            Some(_) => Self::Clear(Skill::Sound),
         }
     }
 
     /// Batch audit. A different job's completion cannot establish this job's state.
     pub fn job(expected: u64, finished: Option<u64>) -> Self {
         if expected != 0 && finished == Some(expected) {
-            Self::Candidate(expected)
+            Self::Candidate(Skill::Job, expected)
         } else {
-            Self::Unknown
+            Self::Unknown(Skill::Job)
         }
     }
 }
@@ -162,7 +176,7 @@ impl Goal {
     }
 
     pub fn observe(&mut self, key: Key, sample: Sample, now: u64) -> Result<Phase, Error> {
-        if key != self.key {
+        if key != self.key || sample.finding.skill() != self.key.skill {
             return Err(Error::Mismatch);
         }
         if !matches!(self.advance(now)?, Phase::Observe | Phase::Recheck) {
@@ -190,8 +204,8 @@ impl Goal {
                 && now - p.tick <= MAX_SMRTI_AGE_TICKS
         });
         self.phase = match (sample.evidence, sample.finding) {
-            (Evidence::Direct, Finding::Clear) if prior.is_none() || agrees => Phase::NoAction,
-            (Evidence::Direct, Finding::Candidate(_)) if agrees => Phase::Proposed,
+            (Evidence::Direct, Finding::Clear(_)) if prior.is_none() || agrees => Phase::NoAction,
+            (Evidence::Direct, Finding::Candidate(_, _)) if agrees => Phase::Proposed,
             _ if self.samples[2].is_some() => Phase::Inconclusive,
             _ => Phase::Recheck,
         };
@@ -259,9 +273,14 @@ impl Goal {
     }
 
     /// A separately authorized verifier reads the destination by original key.
-    /// None means absence or uncertain delivery, never permission to retry.
-    pub fn readback(&mut self, actual: Option<Proposal>, now: u64) -> Result<Phase, Error> {
-        if actual.is_some_and(|record| record.key != self.key) {
+    /// Even an empty result carries the queried key and never permits a retry.
+    pub fn readback(
+        &mut self,
+        queried: Key,
+        actual: Option<Proposal>,
+        now: u64,
+    ) -> Result<Phase, Error> {
+        if queried != self.key || actual.is_some_and(|record| record.key != queried) {
             return Err(Error::Mismatch);
         }
         let phase = self.advance(now)?;

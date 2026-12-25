@@ -12,6 +12,9 @@ unit() {
 }
 report="$(mktemp)"
 trap 'rm -f "$report"' EXIT
+echo "=== External K5 and P1 observer controls (synthetic) ==="
+python3 -B tests/progress39.py --self-test
+python3 -B tests/active39.py --self-test
 unit contracts -p aios-contracts --lib
 unit L1 -p aios-kernel --lib
 unit L2 -p aios-vijnanamaya --lib -- pramana:: viveka:: pratibha:: bija:: niscaya:: execution:: console_grant:: domain:: d5::

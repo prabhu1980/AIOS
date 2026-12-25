@@ -201,6 +201,18 @@ fn uart_failure_does_not_retry_an_already_completed_effect() {
         s.pulse(&mut k, 1, || bytes.next(), &mut Disconnected),
         Err(Error::Output)
     );
+    use aios_vijnanamaya::d5::{Outcome, Reason};
+    let [input, grant, worker, output] = core::array::from_fn(|_| s.next_report().unwrap());
+    assert_eq!(
+        (input.trace, grant.trace, worker.trace),
+        (output.trace, output.trace, output.trace)
+    );
+    assert_eq!(worker.outcome, Outcome::Completed);
+    assert_eq!(
+        (output.reason, output.outcome),
+        (Reason::Output, Outcome::Failed)
+    );
+    assert_eq!(s.next_report(), None);
     let mut log = String::new();
     let mut status = "?\n".bytes();
     s.pulse(&mut k, 8, || status.next(), &mut log).unwrap();
@@ -281,6 +293,22 @@ fn an_expired_reply_from_the_correct_worker_cannot_complete() {
     let mut log = String::new();
     s.complete(&mut k, &mut log, pending, response).unwrap();
     assert!(log.starts_with("FAILED lane=P ") && log.contains("reason=late"));
+    use aios_vijnanamaya::d5::{Deadline, Outcome, Reason, Source};
+    let rejected = s.next_report().unwrap();
+    assert_eq!(
+        (
+            rejected.source,
+            rejected.reason,
+            rejected.outcome,
+            rejected.deadline
+        ),
+        (
+            Source::Supervisor,
+            Reason::Deadline,
+            Outcome::Expired,
+            Deadline::Tick(s.tick)
+        )
+    );
     assert_eq!(
         (s.failed, s.outstanding(), k.pending_len(CLIENT)),
         (1, 0, 0)
@@ -372,6 +400,8 @@ fn observer_tracks_reversed_completions_and_new_generation_without_payloads() {
     let second = s.next_report().unwrap();
     let b = s.next_report().unwrap();
     assert_eq!((first.trace, second.trace), (a.trace, b.trace));
+    assert_eq!((first.queue, second.queue), (0, 1));
+    assert_eq!((first.budget, second.budget), (a.budget + 1, b.budget + 1));
     assert_eq!(
         (first.reason, second.reason),
         (Reason::Input, Reason::Input)
@@ -433,4 +463,108 @@ fn full_observer_never_blocks_stop_or_acceptance() {
     assert_eq!(step(&mut s, &mut k, "Q00000002\n"), "PAUSED\n");
     assert_eq!(k.counts(), stopped);
     assert_eq!(k.counts().pending(), 0);
+}
+
+#[test]
+fn refusal_observes_pre_admission_and_never_borrows_an_accepted_trace() {
+    use aios_vijnanamaya::d5::{Deadline, Outcome, Reason, Source};
+    let mut k = Kernel::new();
+    let mut s = Service::start(&mut k).unwrap();
+    let (caller, cap) = s.b.caller(PEER).unwrap();
+    assert!(k.revoke_capability(caller, cap));
+    let response = step(&mut s, &mut k, "B00000007\n");
+    assert!(response.ends_with("REJECTED\n"));
+    let [q, grant, p, declined, worker] = core::array::from_fn(|_| s.next_report().unwrap());
+    assert_ne!(q.trace, 0);
+    assert_eq!((q.trace, grant.trace), (worker.trace, worker.trace));
+    assert_eq!(
+        (p.source, p.reason, p.queue),
+        (Source::Device, Reason::Input, 1)
+    );
+    assert_eq!(
+        (declined.reason, declined.outcome),
+        (Reason::Refused, Outcome::Refused)
+    );
+    for event in [p, declined] {
+        assert_eq!(
+            (event.trace, event.cost, event.deadline),
+            (0, 0, Deadline::None)
+        );
+    }
+    assert_eq!(s.next_report(), None);
+    for text in ["P00000001\n", "Qx\n"] {
+        assert_eq!(step(&mut s, &mut k, text), "REJECTED\n");
+        assert_eq!(s.next_report().unwrap().reason, Reason::Input);
+        let refusal = s.next_report().unwrap();
+        assert_eq!(
+            (refusal.reason, refusal.trace, refusal.cost),
+            (Reason::Refused, 0, 0)
+        );
+        assert_eq!(s.next_report(), None);
+    }
+    assert_eq!((k.counts().issued, k.counts().pending()), (1, 0));
+}
+
+#[test]
+fn console_receipt_is_one_observation_after_both_worker_settlements() {
+    use aios_vijnanamaya::d5::{Deadline, Outcome, Reason, Source};
+    let mut k = Kernel::new();
+    let mut s = Service::start(&mut k).unwrap();
+    let mut port = s.bind_console().unwrap();
+    // The host console has no RX bytes. Drive the normal command path, then
+    // use its real bounded TX adapter and the fresh sample supplied to it.
+    let pair = step(&mut s, &mut k, "B00000008\n");
+    assert_eq!(
+        s.send_output(&mut k, &mut port, || 4, pair.as_bytes()),
+        Ok(4)
+    );
+    let [q, grant, p, grant2, rp, rq, tx] = core::array::from_fn(|_| s.next_report().unwrap());
+    assert_eq!((q.trace, grant.trace), (rq.trace, rq.trace));
+    assert_eq!((p.trace, grant2.trace), (rp.trace, rp.trace));
+    assert_eq!((tx.trace, tx.secondary_trace), (rp.trace, rq.trace));
+    assert_eq!(
+        (tx.source, tx.reason, tx.outcome),
+        (Source::Device, Reason::Transmit, Outcome::Transmitted)
+    );
+    assert_eq!(
+        (grant.deadline, rq.deadline, tx.deadline),
+        (Deadline::Tick(2), Deadline::Tick(2), Deadline::Tick(5))
+    );
+    assert_eq!(s.next_report(), None);
+    let reply = step(&mut s, &mut k, "Q00000009\n");
+    assert_eq!(
+        s.send_output(&mut k, &mut port, || 1, reply.as_bytes()),
+        Err(Error::Output)
+    );
+    let [_, _, worker, expired] = core::array::from_fn(|_| s.next_report().unwrap());
+    assert_eq!(worker.outcome, Outcome::Completed);
+    assert_eq!((expired.trace, expired.secondary_trace), (worker.trace, 0));
+    assert_eq!(
+        (expired.reason, expired.outcome, expired.deadline),
+        (Reason::Transmit, Outcome::Expired, Deadline::None)
+    );
+    assert_eq!((s.completed, s.failed, s.outstanding()), (3, 0, 0));
+    assert_eq!(
+        s.send_output(&mut k, &mut port, || panic!("no fresh sample"), &[]),
+        Ok(2)
+    );
+    assert_eq!(s.next_report(), None);
+    assert_eq!(s.observer_counts().0, Default::default());
+}
+
+#[test]
+fn preemption_is_neither_a_processor_fault_nor_a_known_absolute_deadline() {
+    use aios_vijnanamaya::d5::{Deadline, Outcome, Reason};
+    let mut k = Kernel::new();
+    let mut s = Service::start(&mut k).unwrap();
+    step(&mut s, &mut k, "B00000004\n");
+    while s.next_report().is_some() {}
+    assert!(step(&mut s, &mut k, "T00000005\n").contains("reason=preempted"));
+    let [_, _, input, grant, overrun, healthy] = core::array::from_fn(|_| s.next_report().unwrap());
+    assert_eq!((grant.trace, input.trace), (overrun.trace, overrun.trace));
+    assert_eq!(
+        (overrun.reason, overrun.outcome, overrun.deadline),
+        (Reason::Preempted, Outcome::Failed, Deadline::None)
+    );
+    assert_eq!(healthy.outcome, Outcome::Completed);
 }

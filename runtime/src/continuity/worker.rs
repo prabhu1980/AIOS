@@ -11,6 +11,7 @@ pub(super) enum TaskFailure {
     Preempted,
     Unavailable,
     Late,
+    ExpiredPulse,
     Invalid,
 }
 
@@ -20,7 +21,7 @@ impl TaskFailure {
             Self::Fault(..) => "fault",
             Self::Preempted => "preempted",
             Self::Unavailable => "unavailable",
-            Self::Late => "late",
+            Self::Late | Self::ExpiredPulse => "late",
             Self::Invalid => "invalid",
         }
     }

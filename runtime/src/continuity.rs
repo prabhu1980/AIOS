@@ -380,7 +380,7 @@ impl Service {
                 if self.tick == p.issued_at {
                     Ok((s, t.trace()))
                 } else {
-                    Err(TaskFailure::Late)
+                    Err(TaskFailure::ExpiredPulse)
                 }
             }
             Err(reason) => Err(reason),
@@ -392,7 +392,7 @@ impl Service {
                     return Err(Error::Correlation);
                 }
                 self.failed += 1;
-                self.settled(k, &p, false);
+                self.settled(k, &p, Some(reason));
                 #[cfg(target_os = "uefi")]
                 self.remember(p.key, false);
                 writeln!(
@@ -421,7 +421,7 @@ impl Service {
             return Err(Error::Correlation);
         }
         self.completed += 1;
-        self.settled(k, &p, true);
+        self.settled(k, &p, None);
         #[cfg(target_os = "uefi")]
         self.remember(p.key, true);
         self.observed |= if target == WORKER { 1 } else { 2 };
@@ -453,11 +453,15 @@ impl Service {
         lane: u8,
         n: u32,
     ) -> Result<(), Error> {
+        let target = if lane == b'P' { PEER } else { WORKER };
+        let generation = self.generation(target);
+        let input = self.input(k, generation);
         // Only the diagnostic profile can select a fault after *both*
         // ordinary IPC admissions. The original client sequence is retained.
         #[cfg(any(test, feature = "diagnostics"))]
         let (lane, ops) = match lane {
             b'F' | b'X' | b'T' if !self.paused && self.observed != 7 => {
+                self.refused(k, generation);
                 writeln!(out, "REJECTED")?;
                 return Ok(());
             }
@@ -468,41 +472,56 @@ impl Service {
         };
         #[cfg(not(any(test, feature = "diagnostics")))]
         let ops = [TaskOp::Run; 2];
-        let lane = match self.select(lane)? {
+        let lane = match self
+            .select(lane)
+            .inspect_err(|_| self.refused(k, generation))?
+        {
             msg::PAUSED => {
+                self.refused(k, generation);
                 writeln!(out, "PAUSED")?;
                 return Ok(());
             }
             msg::UNAVAILABLE => {
+                self.refused(k, generation);
                 writeln!(out, "UNAVAILABLE")?;
                 return Ok(());
             }
             msg::DEFER => {
+                self.refused(k, generation);
                 writeln!(out, "DEFERRED")?;
                 return Ok(());
             }
             choice @ (msg::Q | msg::P | msg::B) if !self.paused && choice == u64::from(lane) => {
                 choice as u8
             }
-            _ => return Err(self.policy.refuse()),
+            _ => {
+                self.refused(k, generation);
+                return Err(self.policy.refuse());
+            }
         };
-        let first = match self.issue(k, if lane == b'P' { PEER } else { WORKER }, n) {
+        let first = match self.issue(k, target, n) {
             Ok(first) => first,
-            Err(e) => return Self::refusal(out, e),
+            Err(e) => {
+                self.refused(k, generation);
+                return Self::refusal(out, e);
+            }
         };
-        self.issued(k, &first);
+        self.issued(k, &first, input);
         if lane == b'B' {
             // Both real IPC requests are outstanding before either worker runs.
+            let peer = self.generation(PEER);
+            let input = self.input(k, peer);
             let second = match self.issue(k, PEER, n) {
                 Ok(second) => second,
                 Err(e) => {
+                    self.refused(k, peer);
                     // Q already owns an accepted request even if P declines.
                     let response = first.respond(&mut self.b, k, &mut self.workers, ops[0])?;
                     self.complete(k, out, first, response)?;
                     return Self::refusal(out, e);
                 }
             };
-            self.issued(k, &second);
+            self.issued(k, &second, input);
             let r2 = second.respond(&mut self.b, k, &mut self.workers, ops[1])?;
             let r1 = first.respond(&mut self.b, k, &mut self.workers, ops[0])?;
             #[cfg(any(test, feature = "diagnostics"))]
@@ -604,15 +623,7 @@ impl Service {
         if data.next().is_some() {
             return Err(Error::Transport);
         }
-        let sent = port
-            .write(
-                self.b.console_policy(CLIENT),
-                k.staging_port(),
-                now,
-                sample,
-                out.bytes(),
-            )
-            .map_err(|_| Error::Output)?;
+        let sent = self.send_output(k, port, sample, out.bytes())?;
         if len == 0 && out.bytes().is_empty() && self.quiet > prior_quiet {
             self.idle_observation(k);
         }
@@ -633,7 +644,11 @@ impl Service {
     fn control(&mut self, k: &mut Kernel, out: &mut impl Write, cmd: Command) -> Result<(), Error> {
         match cmd {
             #[cfg(target_os = "uefi")]
-            Command::Paused => writeln!(out, "PAUSED")?,
+            Command::Paused => {
+                self.input(k, 0);
+                self.refused(k, 0);
+                writeln!(out, "PAUSED")?;
+            }
             Command::Stop => {
                 #[cfg(not(target_os = "uefi"))]
                 {
@@ -661,7 +676,9 @@ impl Service {
                     self.outstanding()
                 )?;
             }
-            Command::Request(lane, n) => self.request(k, out, lane, n)?,
+            Command::Request(lane, n) => self
+                .request(k, out, lane, n)
+                .inspect_err(|e| self.output_failure(k, e))?,
             #[cfg(any(test, feature = "diagnostics"))]
             Command::Stall(fatal)
                 if !self.paused && self.health == Health::Ready && self.observed == 7 =>
@@ -676,7 +693,11 @@ impl Service {
             }
             #[cfg(any(test, feature = "diagnostics"))]
             Command::Stall(_) => writeln!(out, "REJECTED")?,
-            Command::Reject => writeln!(out, "REJECTED")?,
+            Command::Reject => {
+                self.input(k, 0);
+                self.refused(k, 0);
+                writeln!(out, "REJECTED")?;
+            }
         }
         Ok(())
     }
@@ -742,6 +763,7 @@ impl Service {
         out: &mut impl Write,
     ) -> Result<(), Error> {
         self.advance_sample(now)?;
+        self.history.begin_pulse();
         let at = SampledTick(now);
         let mask = self.policy.ask(msg::heartbeat(
             self.policy.generation(),

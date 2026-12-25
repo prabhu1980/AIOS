@@ -4,7 +4,9 @@
 #![forbid(unsafe_code)]
 
 use aios_contracts::{
-    device::{submit_authorized, Backend, DeviceError, DeviceKind, DeviceOp, EndpointRef},
+    device::{
+        submit_authorized, Backend, DeviceError, DeviceKind, DeviceOp, DeviceReceipt, EndpointRef,
+    },
     CadenceBand, EntityId, FlowMeta, IpcMessage, IpcOp,
 };
 use aios_kernel::{
@@ -12,7 +14,7 @@ use aios_kernel::{
     Kernel,
 };
 use aios_manomaya::{
-    goal::{Error, Finding, Goal, Key, Phase, Proposal, Sample, Submission},
+    goal::{Error, Finding, Goal, Key, Phase, Proposal, Sample, Skill, Submission},
     EffectScope, Evidence,
 };
 use aios_pranamaya::{Serial, SerialRegisters};
@@ -20,12 +22,16 @@ use aios_vijnanamaya::{
     console_grant::{RX_MAX, TX_MAX},
     ids, BuddhiEngine,
 };
-use core::{cell::RefCell, num::NonZeroU32};
+use core::{
+    cell::{Cell, RefCell},
+    num::NonZeroU32,
+};
 
-struct Registers<'a>(&'a RefCell<Vec<String>>);
+struct Registers<'a>(&'a RefCell<Vec<String>>, &'a Cell<u64>);
 impl SerialRegisters for Registers<'_> {
     fn receive(&mut self) -> Option<u8> {
-        panic!("unexpected RX")
+        self.1.set(self.1.get() + 1);
+        None
     }
     fn transmit(&mut self, text: &str) -> bool {
         self.0.borrow_mut().push(text.to_owned());
@@ -33,15 +39,28 @@ impl SerialRegisters for Registers<'_> {
     }
 }
 
+// The runtime associates a logical proposal with the transport's full expected
+// receipt at grant consumption. The host Serial contract completes in this tick.
+struct Pending {
+    proposal: Proposal,
+    expected: DeviceReceipt,
+}
+impl Pending {
+    fn resolve(&self, actual: DeviceReceipt) -> Option<Proposal> {
+        (actual == self.expected).then_some(self.proposal)
+    }
+}
+
 // Fixture-only record format for a pair of matching direct observations.
 fn encode(p: &Proposal) -> String {
     let k = p.key;
-    let Finding::Candidate(job) = p.first.finding else {
+    assert_eq!(k.skill, Skill::Job);
+    let Finding::Candidate(Skill::Job, job) = p.first.finding else {
         panic!()
     };
     assert_eq!(p.second.finding, p.first.finding);
     assert_eq!([p.first.evidence, p.second.evidence], [Evidence::Direct; 2]);
-    [
+    let fields = [
         k.owner.0,
         k.scope.subject_generation,
         k.source.0,
@@ -59,11 +78,13 @@ fn encode(p: &Proposal) -> String {
         job,
     ]
     .map(|n| n.to_string())
-    .join(",")
+    .join(",");
+    format!("job:v1,{fields}")
 }
 
 // Read only the actual sink bytes. No proposal or delivery receipt is passed in.
 fn decode(text: &str) -> Proposal {
+    let text = text.strip_prefix("job:v1,").unwrap();
     let [owner,subject_generation,source,source_generation,target,target_generation,
         expires_at,goal_id,request_id,attempt,seq1,tick1,seq2,tick2,job]: [u64;15] =
         text.split(',').map(|s| s.parse().unwrap()).collect::<Vec<_>>().try_into().unwrap();
@@ -71,10 +92,11 @@ fn decode(text: &str) -> Proposal {
         seq,
         tick,
         evidence: Evidence::Direct,
-        finding: Finding::Candidate(job),
+        finding: Finding::Candidate(Skill::Job, job),
     };
     Proposal {
         key: Key {
+            skill: Skill::Job,
             owner: EntityId(owner),
             source: EntityId(source),
             source_generation,
@@ -128,12 +150,16 @@ fn live_grants_gate_two_job_records_and_reconcile_only_the_original_effect() {
         ));
         let mut grants = b.console_policy(owner).bind(ep).unwrap();
         let wire = RefCell::new(Vec::new());
-        let mut serial = Serial::attach(ep, owner, cap.generation, Registers(&wire)).unwrap();
+        let polls = Cell::new(0);
+        let mut serial =
+            Serial::attach(ep, owner, cap.generation, Registers(&wire, &polls)).unwrap();
         let mut goals = Vec::new();
-        for request_id in 1..=2 {
-            let now = request_id * 3;
-            let job = 70 + request_id;
+        let mut previous = None;
+        for index in 1..=2 {
+            let now = index * 3;
+            let job = 70 + index;
             let key = Key {
+                skill: Skill::Job,
                 owner,
                 source,
                 source_generation: sender.generation,
@@ -143,8 +169,8 @@ fn live_grants_gate_two_job_records_and_reconcile_only_the_original_effect() {
                     target_generation: ep.generation,
                     expires_at: 20,
                 },
-                goal_id: now,
-                request_id,
+                goal_id: 100 + index,
+                request_id: 90 + index,
                 attempt: 1,
             };
             let mut goal = Goal::new(key, now - 2).unwrap();
@@ -170,10 +196,36 @@ fn live_grants_gate_two_job_records_and_reconcile_only_the_original_effect() {
                     evidence: Evidence::Direct,
                     finding: Finding::job(job, Some(delivered.word)),
                 };
+                if tick == now - 1 {
+                    let wrong_kind = Sample {
+                        finding: Finding::sound(Some(48), 40, job.try_into().unwrap()),
+                        ..sample
+                    };
+                    assert_eq!(goal.observe(key, wrong_kind, tick), Err(Error::Mismatch));
+                    assert_eq!(goal.phase(), Phase::Recheck);
+                }
                 goal.observe(key, sample, tick).unwrap();
             }
-            let proposal = goal.proposal().unwrap();
-            let mut receipt = None;
+            // Interleave a real, unrelated transfer on the same grant allocator.
+            let (rx, empty) = b
+                .console_policy(owner)
+                .issue(&mut grants, ep, DeviceOp::Read, now, &[])
+                .unwrap();
+            let mut buf = [0x55; RX_MAX];
+            let poll =
+                k.staging_port()
+                    .transfer(&right, StageBuffer::Receive(&mut buf), |window| {
+                        let StageBuffer::Receive(data) = window else {
+                            panic!()
+                        };
+                        let got = submit_authorized(&mut serial, &rx, data, now, empty)?;
+                        assert_eq!(got, rx.receipt(0, now).unwrap());
+                        Ok::<_, DeviceError>(got.bytes)
+                    });
+            assert_eq!(poll, Ok(Ok(0)));
+            assert_eq!(polls.get(), index);
+            assert_eq!(buf, [0x55; RX_MAX]);
+            let mut delivery = None;
             let issued = goal
                 .issue(now, |record| {
                     assert_eq!(record.key, key);
@@ -193,14 +245,20 @@ fn live_grants_gate_two_job_records_and_reconcile_only_the_original_effect() {
                         .console_policy(owner)
                         .issue(&mut grants, ep, DeviceOp::Write, now, bytes)
                         .unwrap();
-                    assert_eq!(
-                        (req.request_id, req.intent_id, req.attempt),
-                        (key.request_id, key.goal_id, key.attempt)
-                    );
+                    assert!(req.request_id > rx.request_id);
+                    assert_ne!(req.request_id, key.request_id);
+                    assert_ne!(req.intent_id, key.goal_id);
+                    assert_eq!((req.operation, req.intent_id), (DeviceOp::Write, now));
+                    assert_eq!(req.attempt, 1);
+                    assert_eq!((req.len, approved), (bytes.len(), bytes));
                     assert_eq!(
                         (req.subject, req.subject_generation, req.endpoint),
                         (owner, cap.generation, ep)
                     );
+                    let pending = Pending {
+                        proposal: *record,
+                        expected: req.receipt(req.len, now).unwrap(),
+                    };
                     match case {
                         Case::Revoke => assert!(k.revoke_capability(caller, cap)),
                         Case::Stop => k.test_close(),
@@ -224,13 +282,14 @@ fn live_grants_gate_two_job_records_and_reconcile_only_the_original_effect() {
                                     at,
                                     approved,
                                 )?;
-                                receipt = Some(got);
+                                assert_eq!(pending.resolve(got), Some(*record));
+                                delivery = Some((pending, got));
                                 Ok(got.bytes)
                             });
                     match (case, result) {
                         (Case::Deliver, Ok(Ok(n))) => {
                             assert_eq!(n, bytes.len());
-                            assert_eq!(receipt, Some(req.receipt(n, now).unwrap()));
+                            assert!(delivery.is_some());
                             Submission::Issued
                         }
                         (Case::Expire, Ok(Err(DeviceError::Expired)))
@@ -246,16 +305,30 @@ fn live_grants_gate_two_job_records_and_reconcile_only_the_original_effect() {
             );
             if case != Case::Deliver {
                 assert_eq!(issued, Phase::Denied);
-                assert!(receipt.is_none() && wire.borrow().is_empty());
+                assert!(delivery.is_none() && wire.borrow().is_empty());
                 assert_eq!(goal.issue(now, |_| panic!()), Err(Error::WrongPhase));
                 break;
             }
             assert_eq!(issued, Phase::Issued);
-            if request_id == 1 {
+            let (pending, got) = delivery.unwrap();
+            if index == 1 {
                 // Discard the acknowledgement after delivery. Reconcile by original identity.
-                assert_eq!(goal.readback(None, now), Ok(Phase::Unresolved));
+                previous = Some(got);
+                assert_eq!(goal.readback(key, None, now), Ok(Phase::Unresolved));
             } else {
-                assert_eq!(goal.receipt(proposal, now), Ok(Phase::Completed));
+                let stale = previous.unwrap();
+                assert_eq!(pending.resolve(stale), None);
+                // Hold every field but the allocated transport ID constant.
+                assert_eq!(
+                    pending.resolve(DeviceReceipt {
+                        request_id: stale.request_id,
+                        ..got
+                    }),
+                    None
+                );
+                assert_eq!(goal.phase(), Phase::Issued);
+                let confirmed = pending.resolve(got).unwrap();
+                assert_eq!(goal.receipt(confirmed, now), Ok(Phase::Completed));
             }
             goals.push(goal);
         }
@@ -263,11 +336,24 @@ fn live_grants_gate_two_job_records_and_reconcile_only_the_original_effect() {
             let records = wire.borrow();
             assert_eq!(records.len(), 2);
             let (old, new) = (decode(&records[0]), decode(&records[1]));
-            assert_eq!(goals[1].readback(Some(old), 7), Err(Error::Mismatch));
+            assert_eq!(goals[1].readback(old.key, None, 21), Err(Error::Mismatch));
+            assert_eq!(
+                goals[1].readback(new.key, Some(old), 7),
+                Err(Error::Mismatch)
+            );
             assert_eq!(goals[1].phase(), Phase::Completed);
-            assert_eq!(goals[1].readback(Some(new), 7), Ok(Phase::Verified));
-            assert_eq!(goals[0].readback(Some(new), 8), Err(Error::Mismatch));
-            assert_eq!(goals[0].readback(Some(old), 8), Ok(Phase::Reconciled));
+            assert_eq!(
+                goals[1].readback(new.key, Some(new), 7),
+                Ok(Phase::Verified)
+            );
+            assert_eq!(
+                goals[0].readback(old.key, Some(new), 8),
+                Err(Error::Mismatch)
+            );
+            assert_eq!(
+                goals[0].readback(old.key, Some(old), 8),
+                Ok(Phase::Reconciled)
+            );
             assert_eq!(goals[0].issue(9, |_| panic!()), Err(Error::WrongPhase));
         }
     }

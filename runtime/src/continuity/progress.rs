@@ -1,13 +1,16 @@
 //! Observation cannot grant, retry, refresh a lease or clear a failure.
 //! A record's trace is the L1 request identity, never a command or payload.
-use super::{Health, Pending, Service, CLIENT, WORKER};
+use super::{Error, Health, Pending, Service, TaskFailure, CLIENT, WORKER};
+use aios_contracts::device::DeviceError;
 use aios_kernel::{time, Kernel};
-use aios_vijnanamaya::d5::{Losses, Observer, Outcome, Reason, Recovery, Report, Source};
+use aios_vijnanamaya::d5::{Deadline, Losses, Observer, Outcome, Reason, Recovery, Report, Source};
 
 pub(super) struct History {
     pub(super) queue: Observer,
     sequences: [u64; 4],
     pub(super) line: aios_pranamaya::activity::LineActivity,
+    // Up to two settled logical replies share one synchronous UART write.
+    outputs: [Option<(u64, u32)>; 2],
     failed_trace: u64,
     // Last failed request, failing generation, verified new generation.
     incident: (u64, u32, u32),
@@ -15,16 +18,27 @@ pub(super) struct History {
 }
 
 impl History {
+    pub(super) fn begin_pulse(&mut self) {
+        self.outputs = [None; 2];
+    }
+
     pub(super) const fn new() -> Self {
         Self {
             queue: Observer::new(),
             sequences: [0; 4],
             line: aios_pranamaya::activity::LineActivity::new(),
+            outputs: [None; 2],
             failed_trace: 0,
             incident: (0, 0, 0),
             recoveries: 0,
         }
     }
+}
+
+fn expires_after(tick: u64, inclusive_age: u64) -> Deadline {
+    tick.checked_add(inclusive_age)
+        .and_then(|t| t.checked_add(1))
+        .map_or(Deadline::None, Deadline::Tick)
 }
 
 impl Service {
@@ -50,80 +64,160 @@ impl Service {
         &mut self,
         k: &Kernel,
         source: Source,
-        trace: u64,
-        generation: u32,
+        (trace, generation): (u64, u32),
         reason: Reason,
         outcome: Outcome,
-    ) {
+        deadline: Deadline,
+    ) -> u64 {
         let queue = k.counts().pending();
         let pressure = self.under_pressure();
         let id = &mut self.history.sequences[source as usize];
         *id = id.saturating_add(1);
         let recovery = match self.health {
-            Health::Ready if self.generation > 1 => Recovery::Recovered,
+            Health::Ready if outcome == Outcome::ProbePassed => Recovery::Recovered,
             Health::Ready => Recovery::None,
             Health::Contained => Recovery::Contained,
             _ => Recovery::Waiting,
         };
-        // Credits are client admission units remaining. A single grant is
-        // charged once at issue. Zero deadline means no counter lease here.
-        let _ = self.history.queue.record(Report {
+        // Remaining client admission units. Each actual issue costs one.
+        let stored = self.history.queue.record(Report {
             source,
             sequence: *id,
             tick: self.tick,
             counter: time::ticks(),
             trace,
+            secondary_trace: if matches!(reason, Reason::Output | Reason::Transmit) {
+                self.history.outputs[1].map_or(0, |id| id.0)
+            } else {
+                0
+            },
             generation,
             queue: u16::try_from(queue).unwrap_or(u16::MAX),
             pressure,
             budget: u64::from(self.b.credits(CLIENT)),
             cost: u64::from(reason == Reason::Authorized),
-            deadline: 0,
+            deadline,
             reason,
             recovery,
             outcome,
         });
+        if stored {
+            *id
+        } else {
+            0
+        }
     }
 
-    pub(super) fn issued(&mut self, k: &Kernel, p: &Pending) {
-        // An input receives a logical identity only after L1 admission.
-        // A paired command supplies two distinct logical inputs.
+    /// Capture the actual pre-admission budget, queue and timestamps. There
+    /// is no L1 trace yet. Never guess a future identity for a refused input.
+    pub(super) fn input(&mut self, k: &Kernel, generation: u32) -> u64 {
         self.report(
             k,
             Source::Device,
-            p.request.trace(),
-            p.generation,
+            (0, generation),
             Reason::Input,
             Outcome::Pending,
-        );
+            Deadline::None,
+        )
+    }
+
+    pub(super) fn refused(&mut self, k: &Kernel, generation: u32) {
         self.report(
             k,
             Source::Supervisor,
-            p.request.trace(),
-            p.generation,
-            Reason::Authorized,
-            Outcome::Pending,
+            (0, generation),
+            Reason::Refused,
+            Outcome::Refused,
+            Deadline::None,
         );
     }
 
-    pub(super) fn settled(&mut self, k: &Kernel, p: &Pending, ok: bool) {
-        if !ok && p.request.destination() == WORKER {
+    pub(super) fn issued(&mut self, k: &Kernel, p: &Pending, input: u64) {
+        self.history.queue.bind_input(input, p.request.trace());
+        // The cooperative completion check accepts only this service pulse.
+        self.report(
+            k,
+            Source::Supervisor,
+            (p.request.trace(), p.generation),
+            Reason::Authorized,
+            Outcome::Pending,
+            expires_after(p.issued_at, 0),
+        );
+    }
+
+    pub(super) fn settled(&mut self, k: &Kernel, p: &Pending, failed: Option<TaskFailure>) {
+        if failed.is_some() && p.request.destination() == WORKER {
             self.history.failed_trace = p.request.trace();
             self.history.incident = (p.request.trace(), p.generation, 0);
         }
-        let (reason, outcome) = if ok {
-            (Reason::Sample, Outcome::Completed)
-        } else {
-            (Reason::Fault, Outcome::Failed)
+        let (reason, deadline) = match failed {
+            None => (Reason::Sample, expires_after(p.issued_at, 0)),
+            Some(TaskFailure::ExpiredPulse) => (Reason::Deadline, expires_after(p.issued_at, 0)),
+            Some(TaskFailure::Late) => (
+                Reason::Deadline,
+                expires_after(p.issued_at, aios_vijnanamaya::pramana::HEARTBEAT_TIMEOUT),
+            ),
+            Some(TaskFailure::Preempted) => (Reason::Preempted, Deadline::None),
+            Some(TaskFailure::Fault(..)) => (Reason::Fault, Deadline::None),
+            Some(TaskFailure::Invalid) => (Reason::Invalid, Deadline::None),
+            Some(TaskFailure::Unavailable) => (Reason::Unavailable, Deadline::None),
         };
-        self.report(
-            k,
-            Source::Worker,
-            p.request.trace(),
-            p.generation,
-            reason,
-            outcome,
+        let id = (p.request.trace(), p.generation);
+        let (source, outcome) = match failed {
+            Some(TaskFailure::ExpiredPulse) => (Source::Supervisor, Outcome::Expired),
+            Some(TaskFailure::Late) => (Source::Worker, Outcome::Expired),
+            Some(_) => (Source::Worker, Outcome::Failed),
+            None => (Source::Worker, Outcome::Completed),
+        };
+        self.report(k, source, id, reason, outcome, deadline);
+        let slot = usize::from(self.history.outputs[0].is_some());
+        self.history.outputs[slot] = Some(id);
+    }
+
+    /// One physical submission can cover two logical replies, including an
+    /// error line. A failed submission cannot undo or retry a worker effect.
+    fn output(&mut self, k: &Kernel, reason: Reason, outcome: Outcome, deadline: Deadline) {
+        // A control or refusal line has no issued worker trace.
+        let id = self.history.outputs[0].unwrap_or_default();
+        self.report(k, Source::Device, id, reason, outcome, deadline);
+        self.history.outputs = [None; 2];
+    }
+
+    pub(super) fn output_failure(&mut self, k: &Kernel, error: &Error) {
+        if *error == Error::Output {
+            self.output(k, Reason::Output, Outcome::Failed, Deadline::None);
+        }
+    }
+
+    pub(super) fn send_output(
+        &mut self,
+        k: &mut Kernel,
+        port: &mut crate::device_registry::Console,
+        sample: impl FnOnce() -> u64,
+        text: &[u8],
+    ) -> Result<u64, Error> {
+        if text.is_empty() {
+            return Ok(self.tick);
+        }
+        let sent = port.write(
+            self.b.console_policy(CLIENT),
+            k.staging_port(),
+            self.tick,
+            sample,
+            text,
         );
+        let (outcome, deadline) = match sent {
+            // ConsoleGrants issues and consumes the permit at this fresh
+            // sample. Its exclusive expiry is not an end-to-end UART bound.
+            Ok(at) => (Outcome::Transmitted, expires_after(at, 0)),
+            Err(DeviceError::Expired) => (Outcome::Expired, Deadline::None),
+            Err(DeviceError::Busy | DeviceError::Denied | DeviceError::Stale) => {
+                (Outcome::Refused, Deadline::None)
+            }
+            Err(_) => (Outcome::Failed, Deadline::None),
+        };
+        self.output(k, Reason::Transmit, outcome, deadline);
+        sent.map_err(|_| Error::Output)
     }
 
     pub(super) fn replaced(&mut self, k: &Kernel) {
@@ -135,10 +229,10 @@ impl Service {
         self.report(
             k,
             Source::Supervisor,
-            trace,
-            self.generation,
+            (trace, self.generation),
             Reason::Probe,
             Outcome::ProbePassed,
+            Deadline::None,
         );
     }
 
@@ -156,10 +250,10 @@ impl Service {
             self.report(
                 k,
                 Source::Kernel,
-                0,
-                self.generation,
+                (0, self.generation),
                 Reason::Sample,
                 Outcome::Quiet,
+                Deadline::None,
             );
         }
     }

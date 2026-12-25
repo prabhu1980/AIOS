@@ -19,6 +19,11 @@ pub enum Reason {
     Sample,
     Input,
     Authorized,
+    Preempted,
+    Unavailable,
+    Invalid,
+    Output,
+    Transmit,
     Refused,
     Deadline,
     Pressure,
@@ -40,15 +45,28 @@ pub enum Outcome {
     Quiet,
     Pending,
     Completed,
+    /// The local endpoint accepted the complete write. No remote acknowledgement.
+    Transmitted,
+    Expired,
+    Refused,
     ProbePassed,
     Failed,
     Stopped,
 }
 
+/// Exclusive bound in the domain where it was actually enforced. A raw
+/// architecture counter and the supervisor's IRQ tick are not interchangeable.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Deadline {
+    None,
+    Counter(u64),
+    Tick(u64),
+}
+
 /// Use an opaque event ID for trace, never input, output, addresses or hashes
 /// of message contents. Keep that ID through a change of entity generation.
 /// Tick and counter are nondecreasing per source. Express budget and cost in
-/// the same unit, and deadline in counter units.
+/// the same unit. Zero trace means no issued request was identified.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Report {
     pub source: Source,
@@ -56,12 +74,15 @@ pub struct Report {
     pub tick: u64,
     pub counter: u64,
     pub trace: u64,
+    /// A second reply covered by the same console write, otherwise zero.
+    /// The generation field belongs to the primary trace only.
+    pub secondary_trace: u64,
     pub generation: u32,
     pub queue: u16,
     pub pressure: bool,
     pub budget: u64,
     pub cost: u64,
-    pub deadline: u64,
+    pub deadline: Deadline,
     pub reason: Reason,
     pub recovery: Recovery,
     pub outcome: Outcome,
@@ -143,6 +164,30 @@ impl Observer {
         }
         self.queue[(self.head + self.len) % CAPACITY] = Some(report);
         self.len += 1;
+        true
+    }
+
+    /// A decoded input precedes admission. Attach its assigned L1 identity
+    /// once, only to the exact unconsumed tail. Never rewrite a prior trace,
+    /// event time, budget or outcome. Loss of this annotation cannot issue work.
+    pub fn bind_input(&mut self, sequence: u64, trace: u64) -> bool {
+        if sequence == 0 || trace == 0 || self.is_empty() {
+            return false;
+        }
+        let tail = (self.head + self.len - 1) % CAPACITY;
+        let Some(input) = &mut self.queue[tail] else {
+            return false;
+        };
+        if input.source != Source::Device
+            || input.sequence != sequence
+            || input.reason != Reason::Input
+            || input.outcome != Outcome::Pending
+            || input.trace != 0
+            || input.secondary_trace != 0
+        {
+            return false;
+        }
+        input.trace = trace;
         true
     }
 
@@ -259,16 +304,44 @@ mod tests {
             tick: 17,
             counter: 30,
             trace: 41,
+            secondary_trace: 0,
             generation: 2,
             queue: 1,
             pressure: false,
             budget: 5,
             cost: 1,
-            deadline: 70,
+            deadline: Deadline::Counter(70),
             reason: Reason::Sample,
             recovery: Recovery::None,
             outcome: Outcome::Pending,
         }
+    }
+
+    #[test]
+    fn input_identity_can_only_be_attached_to_its_unconsumed_tail_once() {
+        let mut observer = Observer::new();
+        let input = Report {
+            reason: Reason::Input,
+            trace: 0,
+            deadline: Deadline::None,
+            ..sample(Source::Device, 1)
+        };
+        assert!(observer.record(input));
+        assert!(!observer.bind_input(1, 0));
+        assert!(!observer.bind_input(2, 51));
+        assert!(observer.bind_input(1, 51));
+        assert!(!observer.bind_input(1, 52));
+        assert_eq!(observer.pop(), Some(Report { trace: 51, ..input }));
+        assert!(!observer.bind_input(1, 52));
+        let refused = Report {
+            sequence: 2,
+            ..input
+        };
+        assert!(observer.record(refused));
+        assert!(observer.record(sample(Source::Supervisor, 1)));
+        assert!(!observer.bind_input(2, 53));
+        assert_eq!(observer.pop(), Some(refused));
+        assert_eq!(observer.losses(), Losses::default());
     }
 
     #[test]

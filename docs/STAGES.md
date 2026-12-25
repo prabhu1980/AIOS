@@ -66,3 +66,7 @@ Qualification requires both CPU targets, a clean build, all 3.5R and 3.6 control
 ## 3.8c · Resumable execution
 
 [The process contract and qualification procedure](assurance/3.8c.md) cover three private slots, retirement, calibrated CPU budgets and handoff. The two live console services still use their original ABI. The 3.8d operator reserve and the L2 and L3 migrations remain separate stages.
+
+## 3.9 · Recovery and stillness under R4
+
+See the [engineering scope and checks](assurance/RECOVERY-39.md). The baseline is 3.8g. Promotion remains conditional on the original gates and measured improvement.
