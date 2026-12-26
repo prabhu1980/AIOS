@@ -115,3 +115,28 @@ in volatile memory. The query carries no payload and confers no authority.
 Host regressions exercise all six captured budget windows, stale deferred
 decisions, incomplete output, peer refusal and independent operator records.
 Qualification still requires fresh dual-target evidence for this exact commit.
+
+### The last part of a pre-entry wait
+
+The first combined forced RX check on ARM lost readiness after five replies.
+Its operator timestamps did not capture the exact IRQ samples. One sufficient
+cause can be tested directly. With 100 counter units per period, an eligible
+boundary at 300 and wakes at 98, 198, 298 and 401, waiting for another IRQ
+after 298 exceeds the 400-unit limit.
+
+[Yoga Sūtra 3.54 in Yogasudhākara](https://sanskritdocuments.org/doc_yoga/yogasudhAkaraH.html)
+uses “क्षणतत्क्रमयोः” to consider an instant and its succession.
+[Gītā 6.17](https://sanskritdocuments.org/doc_giitaa/bhagvadnew.html)
+describes measured sleeping and waking, “युक्तस्वप्नावबोधस्य”.
+An eligibility boundary can fall between interrupts. After an actual IRQ
+during a protected admission pause, if at most one eighth of a calibrated
+period remains, check the real counter for a bounded interval. Use at most
+65,536 interruptible samples in one batch. This can cost active CPU time.
+No active waiting is added to regular idle, preflight or stopped windows.
+A late or reversed sample cannot grant entry. A long host stall can still
+prevent service. The original four-period and IRQ limits are unchanged.
+
+A separate 512 MiB x86 diagnostic boot reported K3_REJECT Clock during
+the startup process exercises. The original record does not identify the
+comparison. Future diagnostic failures distinguish a receipt overrun from
+an arithmetic or counter rejection, retaining the same hard failure.

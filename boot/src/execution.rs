@@ -14,12 +14,18 @@ struct Probe<'a> {
     bank: &'a mut ProcessBank,
     limit: u64,
     max_over: u64,
+    #[cfg(feature = "diagnostics")]
+    rejection: Option<(u64, u64)>,
 }
 
 impl Probe<'_> {
     fn observe(&mut self, r: Receipt) -> Result<ProcessStop, Error> {
         self.max_over = self.max_over.max(r.overshoot);
         if r.elapsed == 0 || r.overshoot > self.limit {
+            #[cfg(feature = "diagnostics")]
+            {
+                self.rejection = Some((r.elapsed, r.allowance));
+            }
             return Err(Error::Clock);
         }
         Ok(r.stop)
@@ -62,6 +68,8 @@ pub fn qualify(
     let mut p = Probe {
         bank,
         max_over: 0,
+        #[cfg(feature = "diagnostics")]
+        rejection: None,
         limit: clock.per_irq().checked_mul(4).ok_or(Error::Clock)?,
     };
     require(p.bank.create(code[0], code[0].len(), 0) == Err(Error::Bounds))?;
@@ -82,8 +90,31 @@ pub fn qualify(
     writeln!(out, "K3_READY slots=3 exits=3 q={QUANTUM} t={PERIOD}")
         .map_err(|_| Error::Platform)?;
     #[cfg(feature = "diagnostics")]
-    p.exercise(fixture, clock, out)?;
+    if let Err(error) = p.exercise(fixture, clock, out) {
+        // Preserve the rejection. Only report after leaving the timed path.
+        if error == Error::Clock {
+            match p.rejection {
+                Some((elapsed, allowance)) => {
+                    let _ = writeln!(out, "K3_CLOCK receipt elapsed={elapsed} allowance={allowance} max_over={} limit={}", p.max_over, p.limit);
+                }
+                None => {
+                    let _ = writeln!(
+                        out,
+                        "K3_CLOCK counter-or-arithmetic max_over={} limit={}",
+                        p.max_over, p.limit
+                    );
+                }
+            }
+        }
+        return Err(error);
+    }
     Ok(())
+}
+
+#[cfg(feature = "diagnostics")]
+fn arithmetic(stage: &str) -> Error {
+    aios_kernel::serial::writeln(stage);
+    Error::Clock
 }
 
 #[cfg(feature = "diagnostics")]
@@ -130,7 +161,9 @@ impl Probe<'_> {
         self.exhaust(image, clock)?;
         self.recycle(image, out)?;
         let faults = if cfg!(target_arch = "aarch64") { 2 } else { 1 };
-        let ns = clock.nanoseconds(self.max_over).ok_or(Error::Clock)?;
+        let ns = clock
+            .nanoseconds(self.max_over)
+            .ok_or_else(|| arithmetic("K3_CLOCK convert"))?;
         writeln!(out,"K3_PROCESS preempted=3 blocked=3 resumed=3 cycles=1000 stale=1000 faults={} denied=2 max_over={} limit={} ns={}",faults,self.max_over,self.limit,ns).map_err(|_| Error::Platform)
     }
 
@@ -161,7 +194,7 @@ impl Probe<'_> {
                     .inspect(id)?
                     .charged
                     .try_into()
-                    .map_err(|_| Error::Clock)?;
+                    .map_err(|_| arithmetic("K3_CLOCK charge"))?;
                 visits[i] += 1;
                 self.bank.reclaim(id)?;
                 require(self.bank.run(id) == Err(Error::Stale))?;
@@ -205,11 +238,17 @@ impl Probe<'_> {
         let period = clock
             .per_irq()
             .checked_mul(PERIOD.into())
-            .ok_or(Error::Clock)?;
+            .ok_or_else(|| arithmetic("K3_CLOCK period"))?;
         let now = ticks();
         let edge = now
-            .checked_add(period - now.checked_sub(start).ok_or(Error::Clock)? % period)
-            .ok_or(Error::Clock)?;
+            .checked_add(
+                period
+                    - now
+                        .checked_sub(start)
+                        .ok_or_else(|| arithmetic("K3_CLOCK origin"))?
+                        % period,
+            )
+            .ok_or_else(|| arithmetic("K3_CLOCK edge"))?;
         for _ in 0..64 {
             if ticks() >= edge {
                 break;

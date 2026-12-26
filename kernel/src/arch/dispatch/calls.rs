@@ -12,6 +12,35 @@ enum Entry {
     Invalid,
 }
 
+// Only for an active, interrupted pre-entry wait. A periodic wake
+// just before a credit boundary can make the next wake too late. Limit
+// the counter tail to 1/8 of a period and one finite observation batch.
+// No clock read substitutes for an IRQ, a grant or an entry timestamp.
+const EDGE_READS: usize = 65_536;
+
+fn align_edge(
+    mut at: u64,
+    boundary: u64,
+    period: u64,
+    mut counter: impl FnMut() -> u64,
+) -> Option<u64> {
+    if at >= boundary || boundary - at > period / 8 {
+        return Some(at);
+    }
+    for _ in 0..EDGE_READS {
+        core::hint::spin_loop();
+        let next = counter();
+        if next < at {
+            return None;
+        }
+        at = next;
+        if at >= boundary {
+            break;
+        }
+    }
+    Some(at)
+}
+
 struct Budget {
     irq: u64,
     start: u64,
@@ -213,6 +242,10 @@ impl Domain {
             return TaskExit::Unavailable;
         }
         let mut first = None;
+        let period = self.budget.irq;
+        let boundary = self.budget.start.checked_add(5 * period);
+        let mut aligned = false;
+        let mut prior_sample = at;
         let Some((begin, slice)) = self.budget.admit(at, pause, || {
             let irq = crate::time::irq_ticks();
             let start = *first.get_or_insert(irq);
@@ -226,7 +259,24 @@ impl Domain {
             if after <= irq || after.checked_sub(start)? > 4 {
                 return None;
             }
-            Some(crate::time::ticks())
+            let sample = crate::time::ticks();
+            if sample <= prior_sample {
+                return None;
+            }
+            prior_sample = sample;
+            let edge = boundary?;
+            if !aligned && sample < edge && edge - sample <= period / 8 {
+                aligned = true;
+                let instant = align_edge(sample, edge, period, crate::time::ticks)?;
+                prior_sample = instant;
+                if crate::time::irq_ticks().checked_sub(start)? > 4 {
+                    return None;
+                }
+                // admit still checks the original elapsed limit on the
+                // actual post-wake sample. Never substitute the boundary.
+                return Some(instant);
+            }
+            Some(sample)
         }) else {
             // A bad clock or an interrupted or late pause is not a
             // simple credit refusal. No entry is permitted.
@@ -245,7 +295,58 @@ impl Domain {
 
 #[cfg(test)]
 mod tests {
-    use super::{Budget, Entry};
+    use super::{align_edge, Budget, Entry, EDGE_READS};
+
+    #[test]
+    fn near_edge_has_one_finite_tail_and_cannot_fabricate_time() {
+        for t in [287, 300, 301] {
+            assert_eq!(align_edge(t, 300, 100, || panic!()), Some(t));
+        }
+        let mut reads = 0;
+        assert_eq!(
+            align_edge(298, 300, 100, || {
+                reads += 1;
+                298
+            }),
+            Some(298)
+        );
+        assert_eq!(reads, EDGE_READS);
+        assert_eq!(align_edge(298, 300, 100, || 297), None);
+        assert_eq!(
+            align_edge(u64::MAX - 1, u64::MAX, 8, || u64::MAX),
+            Some(u64::MAX)
+        );
+    }
+
+    #[test]
+    fn narrow_miss_uses_actual_rollover_without_a_late_fourth_wake() {
+        for (last, expected) in [
+            (None, None),
+            (Some(499), None),
+            (Some(500), Some((500, 2))),
+            (Some(600), Some((600, 2))),
+            (Some(601), None),
+        ] {
+            let mut b = Budget::new(100, 0).unwrap();
+            b.end(0, 200).unwrap();
+            let mut irq = [298, 398, 498, 601].into_iter();
+            let mut count = 0;
+            let result = b.admit(200, &mut true, || {
+                count += 1;
+                let at = irq.next()?;
+                match last {
+                    None => Some(at),
+                    Some(edge) => align_edge(at, 500, 100, || edge),
+                }
+            });
+            assert_eq!(result, expected);
+            assert_eq!(count, if last.is_some_and(|v| v >= 500) { 3 } else { 4 });
+            assert_eq!(b.charged, 200);
+            if result.is_none() {
+                assert_eq!(b.remaining, 0);
+            }
+        }
+    }
 
     #[test]
     fn preflight_spends_nothing_and_six_recorded_gaps_recover_at_their_own_boundary() {
