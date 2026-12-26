@@ -71,3 +71,47 @@ loss and no ordinary effects during stop. Retain every adverse result. Compare
 latency. Keep the original control, isolation, RAM, proof and 1,800-second
 dual-target checks. Emulated timing and IRQ counts cannot establish board
 power or a physical latency advantage. No release follows from this document.
+
+## Admission and delivery after diagnostic four
+
+**39-QUAL, attempt 5.** The preceding experiment saw a returned call spend
+the rest of a slot's elapsed credit without exhausting its two timer debits.
+The next decoder call on ARM and the next policy heartbeat on x86 lost
+service before entry. In a separate loaded pair, only Q settled. Its reply
+remained buffered when P failed.
+
+[Gītā 18.30](https://sanskritdocuments.org/doc_giitaa/bhagvadnew.html)
+describes discernment of action and restraint, “प्रवृत्तिं च निवृत्तिं च”.
+Use that distinction at admission. Preserve the existing two periods in five
+and the original charges. L1 checks eligibility without spending credit.
+A turn blocked at its outset drains time and returns to operator arbitration
+with the FIFO untouched. Within a turn each protected service may wait once
+before entry, for at most four waits, four timer ticks and four calibrated
+periods. A broken clock or failed wait still fails closed. A committed
+register action, worker, or partially consumed protocol is never restarted.
+
+A completed decode that paused before a new request gives the operator
+another turn. Store no authority with the decoded request. Discard on stop,
+and check age, epoch and worker generation before fresh selection. A pause
+inside an approval keeps the same logical service sample and trace. Check
+the scope again after TAKE. The independent four-IRQ worker deadline still
+runs. No wait refreshes the watchdog.
+
+Use the distinction in Kārikā 30–31 above to account for each lane, then
+record transmission separately. Settle accepted work even if formatting
+fails. A refused P cannot discard a complete authorized Q response.
+An incomplete response is withheld. After a new settled output loss with
+online services, ordinary work stops for operator review. There is no
+automatic resend.
+
+During a stop, query `%` on the reserved UART for the latest interrupted
+delivery. The line is `TX current_epoch settlement_epoch state q_trace q_generation q_result p_trace p_generation p_result`.
+State 0 means no incident, 1 means unsent, 2 means submission unconfirmed,
+and 3 means a local transport receipt for an interrupted turn. Each result
+is 0 for absent, 1 for completed or 2 for failed. A local receipt cannot
+prove reception by the requester. Only the latest incident is retained,
+in volatile memory. The query carries no payload and confers no authority.
+
+Host regressions exercise all six captured budget windows, stale deferred
+decisions, incomplete output, peer refusal and independent operator records.
+Qualification still requires fresh dual-target evidence for this exact commit.

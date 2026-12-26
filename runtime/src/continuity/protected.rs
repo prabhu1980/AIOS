@@ -117,6 +117,14 @@ impl Service {
             self.tick,
             o.word,
         )?;
+        // TAKE can itself cross the pre-entry wait. The service sample,
+        // attempt and scope must still match. No new expiry or trace.
+        if !self.mind.pause || self.policy.waited() {
+            if let Err(err) = o.check(self, k) {
+                self.mind.unsent(o.key)?;
+                return Err(err);
+            }
+        }
         let mut port = Port::new(&mut self.b, k, o.target, o.subject, o.generation.into());
         if port.speak(CLIENT, BAND, o.trace, o.word.into()).is_err() {
             self.mind.unsent(o.key)?;

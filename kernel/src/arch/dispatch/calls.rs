@@ -5,6 +5,13 @@
 #[cfg(target_os = "uefi")]
 use super::{target, Image, Reserved, TaskExit};
 
+#[derive(Debug, PartialEq, Eq)]
+enum Entry {
+    Funded,
+    WaitUntil(u64),
+    Invalid,
+}
+
 struct Budget {
     irq: u64,
     start: u64,
@@ -36,6 +43,21 @@ impl Budget {
         }
         Some(now - self.start)
     }
+    // A read-only observation grants no slice. A call must always sample
+    // again, including after another service has run or a slot was replaced.
+    fn entry(&self, now: u64) -> Entry {
+        if now < self.last {
+            return Entry::Invalid;
+        }
+        if self.remaining != 0 || now - self.start >= 5 * self.irq {
+            return Entry::Funded;
+        }
+        match self.start.checked_add(5 * self.irq) {
+            Some(next) => Entry::WaitUntil(next),
+            None => Entry::Invalid,
+        }
+    }
+
     fn begin(&mut self, now: u64) -> Option<u8> {
         self.advance(now)?;
         // A fixed-window rollover is not a service deadline. Clipping here
@@ -56,10 +78,12 @@ impl Budget {
         if let Some(slice) = self.begin(now) {
             return Some((now, slice));
         }
-        if now < self.last || self.remaining != 0 || !core::mem::take(pause) {
+        let Entry::WaitUntil(boundary) = self.entry(now) else {
+            return None;
+        };
+        if !core::mem::take(pause) {
             return None;
         }
-        let boundary = self.start.checked_add(5 * self.irq)?;
         for _ in 0..4 {
             let at = next_irq()?;
             if at <= self.last || at.checked_sub(now)? > 4 * self.irq {
@@ -145,6 +169,21 @@ impl Domain {
     pub fn online(&self) -> bool {
         self.online
     }
+    /// Non-spending foreground preflight. A pending window can keep
+    /// the same slot and generation while the operator regains control.
+    pub fn ready_for_turn(&mut self) -> bool {
+        if !self.online || self.budget.remaining != 0 {
+            return self.online;
+        }
+        match self.budget.entry(crate::time::ticks()) {
+            Entry::Funded => true,
+            Entry::WaitUntil(_) => false,
+            Entry::Invalid => {
+                self.suspend();
+                false
+            }
+        }
+    }
     pub fn suspend(&mut self) {
         self.online = false;
     }
@@ -164,9 +203,17 @@ impl Domain {
         if !self.online {
             return TaskExit::Unavailable;
         }
-        self.online = false;
+        let at = crate::time::ticks();
+        if !*pause
+            && self.budget.remaining == 0
+            && matches!(self.budget.entry(at), Entry::WaitUntil(_))
+        {
+            // No entry, wait or state change. The adapter owns any
+            // partial transaction and can still suspend it explicitly.
+            return TaskExit::Unavailable;
+        }
         let mut first = None;
-        let Some((begin, slice)) = self.budget.admit(crate::time::ticks(), pause, || {
+        let Some((begin, slice)) = self.budget.admit(at, pause, || {
             let irq = crate::time::irq_ticks();
             let start = *first.get_or_insert(irq);
             if !crate::arch::wake_armed() {
@@ -181,8 +228,12 @@ impl Domain {
             }
             Some(crate::time::ticks())
         }) else {
+            // A bad clock or an interrupted or late pause is not a
+            // simple credit refusal. No entry is permitted.
+            self.suspend();
             return TaskExit::Unavailable;
         };
+        self.online = false;
         let exit = target::domain_call(self.slot, offset, word, slice);
         if self.budget.end(begin, crate::time::ticks()).is_none() {
             return TaskExit::Unavailable;
@@ -194,7 +245,66 @@ impl Domain {
 
 #[cfg(test)]
 mod tests {
-    use super::Budget;
+    use super::{Budget, Entry};
+
+    #[test]
+    fn preflight_spends_nothing_and_six_recorded_gaps_recover_at_their_own_boundary() {
+        // IRQ units, prior window, entry, exit, credit, next demand.
+        for (irq, start, at, end, balance, next) in [
+            (
+                679442,
+                22349743551,
+                22350032987,
+                22351803100,
+                1356997,
+                22351803343,
+            ),
+            (
+                32738545,
+                1181858927163,
+                1181886651360,
+                1181983573590,
+                65477090,
+                1181984230828,
+            ),
+            (680049, 962049818, 964319568, 978648987, 1358466, 978649368),
+            (
+                32957535,
+                56782432414,
+                56824985786,
+                58178769360,
+                64624190,
+                58178802298,
+            ),
+            (
+                656841, 2385078057, 2387191993, 2399599681, 1304738, 2399600443,
+            ),
+            (
+                33063501,
+                45431482061,
+                45497075539,
+                47242097355,
+                65976618,
+                47242131271,
+            ),
+        ] {
+            let mut b = Budget::new(irq, start).unwrap();
+            b.remaining = balance;
+            assert_eq!(b.begin(at), Some(2));
+            b.end(at, end).unwrap();
+            let boundary = b.start + 5 * irq;
+            assert_eq!(b.entry(end - 1), Entry::Invalid);
+            assert_eq!(b.entry(next), Entry::WaitUntil(boundary));
+            assert_eq!(b.entry(boundary - 1), Entry::WaitUntil(boundary));
+            assert_eq!(b.entry(boundary), Entry::Funded);
+            assert_eq!((b.remaining, b.charged, b.last), (0, end - at, end));
+            assert_eq!(b.admit(next, &mut false, || panic!()), None);
+            assert_eq!(
+                b.admit(boundary, &mut false, || panic!()),
+                Some((boundary, 2))
+            );
+        }
+    }
     #[test]
     fn relaunch_cannot_refill_and_crossing_a_period_charges_both_windows() {
         let mut b = Budget::new(10, 51).unwrap();

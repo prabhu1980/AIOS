@@ -63,6 +63,7 @@ mod framing;
 mod policy;
 #[cfg(any(test, feature = "diagnostics"))]
 mod pressure;
+mod turn;
 use aios_vijnanamaya::domain as msg;
 mod recovery;
 mod report;
@@ -103,13 +104,16 @@ struct Response {
     outcome: Result<Transfer, TaskFailure>,
 }
 
+mod delivery;
+pub use delivery::{Delivery, Settlement};
 mod progress;
 mod worker;
 use worker::{invoke, TaskFailure};
 
 pub struct Service {
-    // Completed RX only. No frame, grant, parsed intent or worker request
-    // survives the return to operator control.
+    // Only a completed read or an unapproved decoded request may
+    // survive a return to the operator. Never a grant or a receipt.
+    held_command: Option<turn::Request>,
     held_input: Option<([u8; aios_vijnanamaya::console_grant::RX_MAX], usize, u32)>,
     history: progress::History,
     #[cfg(any(test, feature = "diagnostics"))]
@@ -197,6 +201,7 @@ impl Service {
             pressure_active: false,
             history: progress::History::new(),
             held_input: None,
+            held_command: None,
             workers,
             policy,
             b,
@@ -522,7 +527,9 @@ impl Service {
                     // Q already owns an accepted request even if P declines.
                     let response = first.respond(&mut self.b, k, &mut self.workers, ops[0])?;
                     self.complete(k, out, first, response)?;
-                    return Self::refusal(out, e);
+                    let result = Self::refusal(out, e);
+                    self.history.outputs.interrupted = result.is_err();
+                    return result;
                 }
             };
             self.issued(k, &second, input);
@@ -568,12 +575,21 @@ impl Service {
             return Err(Error::Time);
         }
         #[cfg(target_os = "uefi")]
+        if !self.ready_for_turn(port) {
+            // The clock may advance while waiting for an existing window.
+            // No polling of the FIFO, no grants, no change to held input.
+            self.advance_sample(now)?;
+            return Ok(now);
+        }
+        #[cfg(target_os = "uefi")]
         if self.clear_pending {
             self.console.clear()?;
             self.clear_pending = false;
         }
         let prior_quiet = self.quiet;
-        let (input, len) = if let Some((bytes, len, epoch)) = self.held_input.take() {
+        let (input, len) = if self.held_command.is_some() {
+            ([0; aios_vijnanamaya::console_grant::RX_MAX], 0)
+        } else if let Some((bytes, len, epoch)) = self.held_input.take() {
             let state = k.counts();
             if state.stopped || state.epoch != epoch {
                 self.withheld(now)?;
@@ -638,14 +654,16 @@ impl Service {
         let mut data = input[..len].iter().copied();
         let mut out = crate::device_registry::ResponseBuffer::new();
         #[cfg(target_os = "uefi")]
-        self.pulse(k, now, &mut out)?;
+        let pulse = self.pulse(k, now, &mut out);
         #[cfg(not(target_os = "uefi"))]
-        self.pulse(k, now, || data.next(), &mut out)?;
-        #[cfg(not(target_os = "uefi"))]
-        if data.next().is_some() {
-            return Err(Error::Transport);
-        }
-        let sent = self.send_output(k, port, sample, out.bytes())?;
+        let pulse = self.pulse(k, now, || data.next(), &mut out).and_then(|()| {
+            if data.next().is_some() {
+                Err(Error::Transport)
+            } else {
+                Ok(())
+            }
+        });
+        let sent = self.finish_console(k, port, sample, out.bytes(), pulse)?;
         if len == 0 && out.bytes().is_empty() && self.quiet > prior_quiet {
             self.idle_observation(k);
         }
@@ -698,9 +716,18 @@ impl Service {
                     self.outstanding()
                 )?;
             }
-            Command::Request(lane, n) => self
-                .request(k, out, lane, n)
-                .inspect_err(|e| self.output_failure(k, e))?,
+            Command::Request(lane, n) => {
+                let mut render = delivery::Render {
+                    writer: out,
+                    failed: false,
+                };
+                let result = self.request(k, &mut render, lane, n);
+                if render.failed {
+                    self.output_failure(k);
+                    return result.and(Err(Error::Output));
+                }
+                result?;
+            }
             #[cfg(any(test, feature = "diagnostics"))]
             Command::Stall(fatal)
                 if !self.paused && self.health == Health::Ready && self.observed == 7 =>
@@ -749,6 +776,7 @@ impl Service {
     /// Drain clock samples without executing ordinary scheduling or device grants.
     pub fn withheld(&mut self, now: u64) -> Result<(), Error> {
         self.held_input = None;
+        self.held_command = None;
         #[cfg(not(target_os = "uefi"))]
         {
             self.console = Console::default();
@@ -785,8 +813,8 @@ impl Service {
         #[cfg(not(target_os = "uefi"))] mut read: impl FnMut() -> Option<u8>,
         out: &mut impl Write,
     ) -> Result<(), Error> {
-        self.advance_sample(now)?;
         self.history.begin_pulse();
+        self.advance_sample(now)?;
         let at = SampledTick(now);
         let mask = self.policy.ask(msg::heartbeat(
             self.policy.generation(),
@@ -869,11 +897,30 @@ impl Service {
         if matches!(self.health,Health::Recovering{earliest} if now>=earliest) {
             self.recover(k, out)?;
         }
+        if let Some(request) = self.held_command.take() {
+            let cmd = request.resume(k, self.generation, now);
+            #[cfg(target_os = "uefi")]
+            if self.policy.waited() && matches!(cmd, Command::Request(..)) {
+                // Retain the original age, never renew it on a second wait.
+                self.held_command = Some(request);
+                return Ok(());
+            }
+            return self.control(k, out, cmd);
+        }
         #[cfg(target_os = "uefi")]
         {
             let (cmd, paused) = self.console.decode(now, self.generation)?;
             self.paused = paused;
             if let Some(cmd) = cmd {
+                // Finish COMMIT/TIME together. An intervening CLEAR would
+                // otherwise be taken as a scalar. Poll before new authority.
+                if let Command::Request(lane, word) = cmd {
+                    if self.console.waited() || self.policy.waited() {
+                        self.held_command =
+                            Some(turn::Request::new(k, self.generation, now, lane, word));
+                        return Ok(());
+                    }
+                }
                 return self.control(k, out, cmd);
             }
         }

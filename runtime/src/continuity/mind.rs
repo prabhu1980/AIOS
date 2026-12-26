@@ -28,6 +28,7 @@ pub(super) struct Mind {
     pub(super) slot: Domain,
     generation: u32,
     next: u32,
+    pub(super) pause: bool,
 }
 
 fn peer(target: EntityId) -> Result<bool, Error> {
@@ -44,6 +45,7 @@ impl Mind {
             slot,
             generation: 0,
             next: 0,
+            pause: false,
         };
         mind.reset()?;
         Ok(mind)
@@ -57,6 +59,7 @@ impl Mind {
         }
         self.generation = generation;
         self.next = 0;
+        self.pause = false;
         self.echo(self.control(false), wire::INIT, generation)
     }
 
@@ -79,7 +82,7 @@ impl Mind {
             return Err(Error::Rejected);
         }
         let op = key.op(verb, data);
-        let TaskExit::Returned(answer) = self.slot.call(op) else {
+        let TaskExit::Returned(answer) = self.slot.call_with_pause(op, &mut self.pause) else {
             return Err(self.fail());
         };
         if key.generation != self.slot.generation() || !self.slot.online() {

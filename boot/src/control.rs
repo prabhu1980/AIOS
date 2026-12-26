@@ -128,6 +128,10 @@ impl Control {
         }
     }
 
+    pub fn stop_for_output(&self, k: &mut Kernel) {
+        self.port.stop(k);
+    }
+
     fn execute(&mut self, k: &mut Kernel, s: &mut Service, device: &mut Console, word: u64) -> u8 {
         let op = word as u8;
         let epoch = (word >> 8) as u32;
@@ -200,13 +204,23 @@ impl Control {
                 let _ = self.port.decode(b'?');
             }
             self.last = now;
-            if matches!(byte, b'@' | b'#' | b'$') && stopped && self.out.sent == self.out.len {
+            if matches!(byte, b'@' | b'#' | b'$' | b'%') && stopped && self.out.sent == self.out.len
+            {
                 // A read-only status request cannot complete an old epoch.
                 let _ = self.port.decode(b'?');
                 self.partial = false;
                 self.out.len = 0;
                 self.out.sent = 0;
                 self.telemetry = true;
+                if byte == b'%' {
+                    let _ = crate::operator::delivery(
+                        &mut self.out,
+                        k.counts().epoch,
+                        s.last_delivery(),
+                    );
+                    self.flush();
+                    break;
+                }
                 if byte == b'$' {
                     let _ = writeln!(
                         self.out,

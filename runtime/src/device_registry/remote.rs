@@ -170,6 +170,10 @@ impl Console {
         !self.0.port.pause
     }
 
+    pub(crate) fn ready_for_turn(&mut self) -> bool {
+        self.0.port.slot.ready_for_turn()
+    }
+
     pub fn offline(&self) -> bool {
         !self.0.port.slot.online()
     }

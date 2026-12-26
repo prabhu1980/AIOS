@@ -7,6 +7,8 @@ use aios_vijnanamaya::domain as msg;
 pub(super) struct Policy {
     #[cfg(target_os = "uefi")]
     slot: Domain,
+    #[cfg(target_os = "uefi")]
+    pause: bool,
     #[cfg(not(target_os = "uefi"))]
     state: [u64; 64],
 }
@@ -32,6 +34,8 @@ impl Policy {
         let mut p = Self {
             #[cfg(target_os = "uefi")]
             slot,
+            #[cfg(target_os = "uefi")]
+            pause: false,
             #[cfg(not(target_os = "uefi"))]
             state: [0; 64],
         };
@@ -48,7 +52,20 @@ impl Policy {
             1
         }
     }
+    #[cfg(target_os = "uefi")]
+    pub(super) fn ready_for_turn(&mut self) -> bool {
+        self.pause = true;
+        self.slot.ready_for_turn()
+    }
+    #[cfg(target_os = "uefi")]
+    pub(super) fn waited(&self) -> bool {
+        !self.pause
+    }
     fn begin(&mut self) -> Result<(), Error> {
+        #[cfg(target_os = "uefi")]
+        {
+            self.pause = false;
+        }
         let g = self.generation();
         if self.ask(msg::init(g))? != msg::READY {
             return Err(Error::Admission);
@@ -62,7 +79,7 @@ impl Policy {
     }
     pub(super) fn ask(&mut self, op: u64) -> Result<u64, Error> {
         #[cfg(target_os = "uefi")]
-        match self.slot.call(op) {
+        match self.slot.call_with_pause(op, &mut self.pause) {
             TaskExit::Returned(n) if n != 0 => Ok(n),
             _ => {
                 self.slot.suspend();

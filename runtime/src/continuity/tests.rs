@@ -606,3 +606,222 @@ fn a_withheld_or_changed_epoch_cannot_revive_buffered_input() {
         assert_eq!((s.seq, k.counts().issued), (0, 0));
     }
 }
+
+#[test]
+fn hard_second_refusal_keeps_q_receipt_and_error_with_one_authorized_write() {
+    use aios_vijnanamaya::d5::{Outcome, Reason};
+    for expired in [false, true] {
+        let mut k = Kernel::new();
+        let mut s = Service::start(&mut k).unwrap();
+        let mut port = s.bind_console().unwrap();
+        let mut bytes = [0; aios_vijnanamaya::console_grant::RX_MAX];
+        bytes[..10].copy_from_slice(b"B0000002a\n");
+        s.held_input = Some((bytes, 10, k.counts().epoch));
+        // The final observation ID belongs to Q. P cannot even observe.
+        s.attempt = u64::MAX - 1;
+        let mut samples = 0;
+        let result = s.pulse_console(&mut k, 2, &mut port, || {
+            samples += 1;
+            if expired {
+                1
+            } else {
+                2
+            }
+        });
+        assert_eq!(result, Err(Error::Evidence));
+        assert_eq!((samples, s.seq, s.completed, s.outstanding()), (1, 1, 1, 0));
+        assert_eq!((k.counts().issued, k.counts().pending()), (1, 0));
+        let [q, grant, p, refused, settled, tx] =
+            core::array::from_fn(|_| s.next_report().unwrap());
+        assert_eq!(s.next_report(), None);
+        assert_ne!(q.trace, 0);
+        assert_eq!(
+            (grant.trace, settled.trace, tx.trace),
+            (q.trace, q.trace, q.trace)
+        );
+        assert_eq!(settled.outcome, Outcome::Completed);
+        assert_eq!((p.trace, refused.trace, tx.secondary_trace), (0, 0, 0));
+        assert_eq!(refused.reason, Reason::Refused);
+        assert_eq!(tx.reason, Reason::Transmit);
+        assert_eq!(
+            tx.outcome,
+            if expired {
+                Outcome::Expired
+            } else {
+                Outcome::Transmitted
+            }
+        );
+        let incident = s.last_delivery();
+        assert_eq!(incident.epoch, k.counts().epoch);
+        assert_eq!(incident.state, if expired { 2 } else { 3 });
+        assert_eq!(
+            incident.lanes[0],
+            Settlement {
+                trace: q.trace,
+                generation: 1,
+                outcome: 1
+            }
+        );
+        assert_eq!(incident.lanes[1], Settlement::default());
+        assert_eq!(
+            s.pulse_console(&mut k, 3, &mut port, || panic!("repeated TX")),
+            Ok(3)
+        );
+        assert_eq!(s.last_delivery(), incident);
+        assert_eq!(k.counts().completed, 1);
+    }
+}
+
+#[test]
+fn interrupted_turn_never_sends_a_fragment_or_crosses_stop() {
+    for stop in [false, true] {
+        let mut k = Kernel::new();
+        let mut s = Service::start(&mut k).unwrap();
+        let mut port = s.bind_console().unwrap();
+        s.attempt = u64::MAX - 1;
+        let mut bytes = "B00000007\n".bytes();
+        let mut out = String::new();
+        assert_eq!(
+            s.pulse(&mut k, 1, || bytes.next(), &mut out),
+            Err(Error::Evidence)
+        );
+        assert!(out.starts_with("REPLY lane=Q input=7 output=8 seq=1 "));
+        assert_eq!(out.lines().count(), 1);
+        let epoch = k.counts().epoch;
+        if stop {
+            k.test_close();
+        } else {
+            assert_eq!(out.pop(), Some('\n'));
+        }
+        // Simulate the hard domain error at the same return boundary.
+        let result = s.finish_console(
+            &mut k,
+            &mut port,
+            || panic!("unapproved submission"),
+            out.as_bytes(),
+            Err(Error::Supervisor),
+        );
+        assert_eq!(result, Err(Error::Supervisor));
+        let d = s.last_delivery();
+        assert_eq!((d.state, d.epoch), (1, epoch));
+        assert_eq!((d.lanes[0].outcome, d.lanes[1].outcome), (1, 0));
+    }
+}
+
+#[test]
+fn formatter_disconnect_cannot_strand_the_other_receipt_or_skip_fault_handling() {
+    use aios_vijnanamaya::d5::{Outcome, Reason};
+    struct Disconnect(usize);
+    impl Write for Disconnect {
+        fn write_str(&mut self, _: &str) -> core::fmt::Result {
+            self.0 += 1;
+            match self.0 {
+                1 => Ok(()),
+                2 => Err(core::fmt::Error),
+                _ => panic!("writer called after failure"),
+            }
+        }
+    }
+    let mut k = Kernel::new();
+    let mut s = Service::start(&mut k).unwrap();
+    step(&mut s, &mut k, "B00000001\n");
+    while s.next_report().is_some() {}
+    let mut bytes = "T00000005\n".bytes();
+    assert_eq!(
+        s.pulse(&mut k, 2, || bytes.next(), &mut Disconnect(0)),
+        Err(Error::Output)
+    );
+    assert_eq!((s.failed, s.completed, k.counts().pending()), (1, 3, 0));
+    assert_eq!(k.pending_len(CLIENT), 0);
+    let [q, _, p, _, rp, rq, tx] = core::array::from_fn(|_| s.next_report().unwrap());
+    assert_eq!((rp.trace, rq.trace), (p.trace, q.trace));
+    assert_eq!(
+        (rp.outcome, rq.outcome),
+        (Outcome::Failed, Outcome::Completed)
+    );
+    assert_eq!((tx.trace, tx.secondary_trace), (p.trace, q.trace));
+    assert_eq!((tx.reason, tx.outcome), (Reason::Output, Outcome::Failed));
+    let d = s.last_delivery();
+    assert_eq!(d.state, 1);
+    assert_eq!((d.lanes[0].trace, d.lanes[1].trace), (q.trace, p.trace));
+    assert_eq!((d.lanes[0].outcome, d.lanes[1].outcome), (1, 2));
+    assert_eq!(step(&mut s, &mut k, "P00000007\n"), "UNAVAILABLE\n");
+    assert!(step(&mut s, &mut k, "Q00000007\n").starts_with("REPLY lane=Q"));
+    assert_eq!(s.last_delivery(), d);
+}
+
+#[test]
+fn failed_delivery_survives_telemetry_overflow_and_later_success() {
+    let mut k = Kernel::new();
+    let mut s = Service::start(&mut k).unwrap();
+    let mut port = s.bind_console().unwrap();
+    for _ in 0..2 {
+        step(&mut s, &mut k, "B00000002\n");
+    }
+    let pair = step(&mut s, &mut k, "B00000003\n");
+    assert_eq!(
+        s.send_output(&mut k, &mut port, || 1, pair.as_bytes()),
+        Err(Error::Output)
+    );
+    assert!(s.observer_counts().0.overflow > 0);
+    let d = s.last_delivery();
+    assert_eq!(d.state, 2);
+    let [q, p] = d.lanes;
+    assert_ne!(q.trace, p.trace);
+    assert_eq!((q.outcome, p.outcome), (1, 1));
+    for (line, lane) in pair.lines().zip([p, q]) {
+        assert!(line.contains(&format!(" sent={} ", lane.trace)));
+    }
+    let reply = step(&mut s, &mut k, "Q00000009\n");
+    assert_eq!(
+        s.send_output(&mut k, &mut port, || 4, reply.as_bytes()),
+        Ok(4)
+    );
+    assert_eq!(s.last_delivery(), d);
+}
+
+#[test]
+fn later_stop_or_revocation_preserves_the_settled_identity_without_a_receipt() {
+    for stop in [true, false] {
+        let mut k = Kernel::new();
+        let mut s = Service::start(&mut k).unwrap();
+        let mut port = s.bind_console().unwrap();
+        let initial = step(&mut s, &mut k, "P00000001\n");
+        assert_eq!(
+            s.send_output(&mut k, &mut port, || 0, initial.as_bytes()),
+            Err(Error::Output)
+        );
+        let prior = s.last_delivery();
+        let reply = step(&mut s, &mut k, "P00000001\n");
+        let epoch = k.counts().epoch;
+        if stop {
+            k.test_close();
+        } else {
+            let (caller, cap) = s.b.caller(CLIENT).unwrap();
+            assert!(k.revoke_capability(caller, cap));
+        }
+        assert_eq!(
+            s.finish_console(
+                &mut k,
+                &mut port,
+                || {
+                    assert!(!stop);
+                    2
+                },
+                reply.as_bytes(),
+                Ok(())
+            ),
+            Err(Error::Output)
+        );
+        let d = s.last_delivery();
+        let [q, p] = d.lanes;
+        assert_eq!(q, Settlement::default());
+        assert_ne!(p.trace, prior.lanes[1].trace);
+        assert!(reply.contains(&format!(" sent={} ", p.trace)));
+        assert_eq!(
+            (d.epoch, d.state, p.outcome),
+            (epoch, if stop { 1 } else { 2 }, 1)
+        );
+        assert_eq!((k.counts().completed, k.counts().pending()), (2, 0));
+    }
+}

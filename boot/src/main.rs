@@ -667,9 +667,22 @@ mod uefi_boot {
             }
             // Wait beyond the last I/O grant. The next foreground drain still
             // reads all intervening IRQ stamps including a preempted task's.
+            let prior = service.last_delivery();
             observed = match service.pulse_console(kernel, now, &mut device, || kala.sample()) {
                 Ok(last) => last,
                 Err(_) if service.offline() || device.offline() => now,
+                Err(aios_runtime::continuity::Error::Output)
+                    if crate::operator::new_loss(
+                        prior,
+                        service.last_delivery(),
+                        kernel.counts(),
+                    ) =>
+                {
+                    // Settlement survived, but at least one reply is uncertain.
+                    // Keep the independent channel alive for stopped readback.
+                    control.stop_for_output(kernel);
+                    now
+                }
                 Err(reason) => {
                     let _ = writeln!(console, "baremetal failed: foreground {:?}", reason);
                     fail_boot();

@@ -1,7 +1,29 @@
 //! Read-only stopped-system status on the separate operator UART.
 #![forbid(unsafe_code)]
 
-use aios_kernel::wake::Statistics;
+use aios_kernel::{interlock::Counts, wake::Statistics};
+use aios_runtime::continuity::Delivery;
+
+pub fn new_loss(prior: Delivery, current: Delivery, counts: Counts) -> bool {
+    !counts.stopped
+        && counts.pending() == 0
+        && counts.epoch == current.epoch
+        && matches!(current.state, 1 | 2)
+        && current.lanes != prior.lanes
+        && current
+            .lanes
+            .iter()
+            .any(|lane| lane.trace != 0 && lane.generation != 0 && matches!(lane.outcome, 1 | 2))
+}
+
+pub fn delivery(out: &mut impl Write, epoch: u32, d: Delivery) -> Result {
+    let [q, p] = d.lanes;
+    writeln!(
+        out,
+        "TX {} {} {} {} {} {} {} {} {}",
+        epoch, d.epoch, d.state, q.trace, q.generation, q.outcome, p.trace, p.generation, p.outcome
+    )
+}
 use core::fmt::{Result, Write};
 
 /// No ordinary channel output and no payload/evidence contents.
@@ -80,6 +102,48 @@ mod tests {
         assert!(!may_rest(false, 5, Some(6), 6, true));
         assert!(!may_rest(false, 5, None, 6, false));
         assert!(may_rest(false, 5, None, 6, true));
+    }
+    #[test]
+    fn stopped_delivery_status_keeps_terminal_lanes_and_requires_a_fresh_error() {
+        use aios_runtime::continuity::Settlement;
+        let mut c = aios_kernel::Kernel::new().counts();
+        let previous = Delivery::default();
+        let mut incident = Delivery {
+            epoch: c.epoch,
+            state: 1,
+            ..previous
+        };
+        assert!(!new_loss(previous, incident, c));
+        incident.lanes[0] = Settlement {
+            trace: 455,
+            generation: 1,
+            outcome: 1,
+        };
+        assert!(new_loss(previous, incident, c));
+        assert!(!new_loss(incident, incident, c));
+        let mut line = String::new();
+        delivery(&mut line, 2, incident).unwrap();
+        assert_eq!(line, "TX 2 1 1 455 1 1 0 0 0\n");
+        incident.state = 3;
+        assert!(!new_loss(previous, incident, c));
+        incident.state = 2;
+        assert!(new_loss(previous, incident, c));
+        c.stopped = true;
+        assert!(!new_loss(previous, incident, c));
+        c.stopped = false;
+        c.epoch += 1;
+        assert!(!new_loss(previous, incident, c));
+        c.epoch -= 1;
+        c.accepted += 1;
+        assert!(!new_loss(previous, incident, c));
+        incident.lanes[1] = Settlement {
+            trace: u64::MAX,
+            generation: u32::MAX,
+            outcome: 2,
+        };
+        line.clear();
+        delivery(&mut line, u32::MAX, incident).unwrap();
+        assert!(line.len() <= 192 && line.ends_with(" 2\n"));
     }
     #[test]
     fn bounded_status_has_an_unambiguous_layout() {

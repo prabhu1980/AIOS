@@ -10,6 +10,7 @@ use aios_kernel::{
 pub(in crate::continuity) struct Console {
     slot: Domain,
     staged: bool,
+    pause: bool,
     // Last acknowledged projection, used to initialize a replacement. The
     // active page owns the transition and whether to dispatch a request.
     paused: bool,
@@ -20,13 +21,24 @@ impl Console {
         let mut console = Self {
             slot,
             staged: false,
+            pause: false,
             paused: false,
         };
         console.begin()?;
         Ok(console)
     }
 
+    pub(in crate::continuity) fn ready_for_turn(&mut self) -> bool {
+        self.pause = true;
+        self.slot.ready_for_turn()
+    }
+
+    pub(in crate::continuity) fn waited(&self) -> bool {
+        !self.pause
+    }
+
     fn begin(&mut self) -> Result<(), Error> {
+        self.pause = false;
         self.staged = false;
         self.expect(
             msg::init(
@@ -44,7 +56,7 @@ impl Console {
     }
 
     fn ask(&mut self, word: u64) -> Result<u64, Error> {
-        match self.slot.call(word) {
+        match self.slot.call_with_pause(word, &mut self.pause) {
             TaskExit::Returned(v) if v != 0 => Ok(v),
             _ => Err(self.fail()),
         }

@@ -1,6 +1,7 @@
 //! Observation cannot grant, retry, refresh a lease or clear a failure.
 //! A record's trace is the L1 request identity, never a command or payload.
-use super::{Error, Health, Pending, Service, TaskFailure, CLIENT, WORKER};
+use super::delivery::{Delivery, Outputs};
+use super::{Error, Health, Pending, Service, TaskFailure, CLIENT, PEER, WORKER};
 use aios_contracts::device::DeviceError;
 use aios_kernel::{time, Kernel};
 use aios_vijnanamaya::d5::{Deadline, Losses, Observer, Outcome, Reason, Recovery, Report, Source};
@@ -10,7 +11,8 @@ pub(super) struct History {
     sequences: [u64; 4],
     pub(super) line: aios_pranamaya::activity::LineActivity,
     // Up to two settled logical replies share one synchronous UART write.
-    outputs: [Option<(u64, u32)>; 2],
+    pub(super) outputs: Outputs,
+    pub(super) last_delivery: Delivery,
     failed_trace: u64,
     // Last failed request, failing generation, verified new generation.
     incident: (u64, u32, u32),
@@ -19,15 +21,16 @@ pub(super) struct History {
 
 impl History {
     pub(super) fn begin_pulse(&mut self) {
-        self.outputs = [None; 2];
+        self.outputs = Outputs::default();
     }
 
-    pub(super) const fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             queue: Observer::new(),
             sequences: [0; 4],
             line: aios_pranamaya::activity::LineActivity::new(),
-            outputs: [None; 2],
+            outputs: Outputs::default(),
+            last_delivery: Delivery::default(),
             failed_trace: 0,
             incident: (0, 0, 0),
             recoveries: 0,
@@ -87,7 +90,7 @@ impl Service {
             counter: time::ticks(),
             trace,
             secondary_trace: if matches!(reason, Reason::Output | Reason::Transmit) {
-                self.history.outputs[1].map_or(0, |id| id.0)
+                self.history.outputs.secondary()
             } else {
                 0
             },
@@ -170,23 +173,34 @@ impl Service {
             None => (Source::Worker, Outcome::Completed),
         };
         self.report(k, source, id, reason, outcome, deadline);
-        let slot = usize::from(self.history.outputs[0].is_some());
-        self.history.outputs[slot] = Some(id);
+        self.history.outputs.settle(
+            k.counts().epoch,
+            p.request.destination() == PEER,
+            id,
+            failed.is_some(),
+        );
     }
 
     /// One physical submission can cover two logical replies, including an
     /// error line. A failed submission cannot undo or retry a worker effect.
     fn output(&mut self, k: &Kernel, reason: Reason, outcome: Outcome, deadline: Deadline) {
         // A control or refusal line has no issued worker trace.
-        let id = self.history.outputs[0].unwrap_or_default();
-        self.report(k, Source::Device, id, reason, outcome, deadline);
-        self.history.outputs = [None; 2];
+        let first = self.history.outputs.first();
+        self.report(
+            k,
+            Source::Device,
+            (first.trace, first.generation),
+            reason,
+            outcome,
+            deadline,
+        );
+        self.history
+            .outputs
+            .finish(&mut self.history.last_delivery, reason, outcome);
     }
 
-    pub(super) fn output_failure(&mut self, k: &Kernel, error: &Error) {
-        if *error == Error::Output {
-            self.output(k, Reason::Output, Outcome::Failed, Deadline::None);
-        }
+    pub(super) fn output_failure(&mut self, k: &Kernel) {
+        self.output(k, Reason::Output, Outcome::Failed, Deadline::None);
     }
 
     pub(super) fn send_output(
