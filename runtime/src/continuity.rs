@@ -108,6 +108,9 @@ mod worker;
 use worker::{invoke, TaskFailure};
 
 pub struct Service {
+    // Completed RX only. No frame, grant, parsed intent or worker request
+    // survives the return to operator control.
+    held_input: Option<([u8; aios_vijnanamaya::console_grant::RX_MAX], usize, u32)>,
     history: progress::History,
     #[cfg(any(test, feature = "diagnostics"))]
     allocation: aios_kernel::frames::Allocation,
@@ -193,6 +196,7 @@ impl Service {
             #[cfg(any(test, feature = "diagnostics"))]
             pressure_active: false,
             history: progress::History::new(),
+            held_input: None,
             workers,
             policy,
             b,
@@ -569,15 +573,33 @@ impl Service {
             self.clear_pending = false;
         }
         let prior_quiet = self.quiet;
-        let mut input = [0; aios_vijnanamaya::console_grant::RX_MAX];
-        let len = port
-            .read(
-                self.b.console_policy(CLIENT),
-                k.staging_port(),
-                now,
-                &mut input,
-            )
-            .map_err(|_| Error::Device)?;
+        let (input, len) = if let Some((bytes, len, epoch)) = self.held_input.take() {
+            let state = k.counts();
+            if state.stopped || state.epoch != epoch {
+                self.withheld(now)?;
+                return Ok(now);
+            }
+            (bytes, len)
+        } else {
+            let mut bytes = [0; aios_vijnanamaya::console_grant::RX_MAX];
+            let len = port
+                .read(
+                    self.b.console_policy(CLIENT),
+                    k.staging_port(),
+                    now,
+                    &mut bytes,
+                )
+                .map_err(|_| Error::Device)?;
+            #[cfg(target_os = "uefi")]
+            if port.read_paused() {
+                // A periodic IRQ occurred. Return with the original tick so
+                // the foreground polls the operator before any new decision.
+                self.advance_sample(now)?;
+                self.held_input = Some((bytes, len, k.counts().epoch));
+                return Ok(now);
+            }
+            (bytes, len)
+        };
         #[cfg(target_os = "uefi")]
         let _raw = self.console.stage(&input[..len])?;
         self.history.line.receive(&input[..len]);
@@ -726,6 +748,7 @@ impl Service {
 
     /// Drain clock samples without executing ordinary scheduling or device grants.
     pub fn withheld(&mut self, now: u64) -> Result<(), Error> {
+        self.held_input = None;
         #[cfg(not(target_os = "uefi"))]
         {
             self.console = Console::default();

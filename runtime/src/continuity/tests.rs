@@ -568,3 +568,41 @@ fn preemption_is_neither_a_processor_fault_nor_a_known_absolute_deadline() {
     );
     assert_eq!(healthy.outcome, Outcome::Completed);
 }
+
+#[test]
+fn completed_input_after_a_pause_is_used_once_on_a_fresh_pulse() {
+    let mut k = Kernel::new();
+    let mut s = Service::start(&mut k).unwrap();
+    let mut port = s.bind_console().unwrap();
+    let mut bytes = [0; aios_vijnanamaya::console_grant::RX_MAX];
+    bytes[..10].copy_from_slice(b"B00000008\n");
+    s.advance_sample(1).unwrap();
+    s.held_input = Some((bytes, 10, k.counts().epoch));
+    assert_eq!(s.pulse_console(&mut k, 6, &mut port, || 6), Ok(6));
+    assert!(s.held_input.is_none());
+    assert_eq!((s.seq, s.tick, k.counts().completed), (2, 6, 2));
+    assert_eq!(s.pulse_console(&mut k, 7, &mut port, || panic!()), Ok(7));
+    assert_eq!(
+        (s.seq, k.counts().completed, k.counts().pending()),
+        (2, 2, 0)
+    );
+}
+
+#[test]
+fn a_withheld_or_changed_epoch_cannot_revive_buffered_input() {
+    for stop in [true, false] {
+        let mut k = Kernel::new();
+        let mut s = Service::start(&mut k).unwrap();
+        let mut port = s.bind_console().unwrap();
+        let mut bytes = [0; aios_vijnanamaya::console_grant::RX_MAX];
+        bytes[..10].copy_from_slice(b"Q00000008\n");
+        s.held_input = Some((bytes, 10, k.counts().epoch + u32::from(!stop)));
+        if stop {
+            s.withheld(1).unwrap();
+            assert!(s.held_input.is_none());
+        }
+        assert_eq!(s.pulse_console(&mut k, 2, &mut port, || panic!()), Ok(2));
+        assert!(s.held_input.is_none());
+        assert_eq!((s.seq, k.counts().issued), (0, 0));
+    }
+}

@@ -44,6 +44,34 @@ impl Budget {
         // after rollover against the next window. Never grant spent credit.
         (self.remaining != 0).then(|| self.remaining.div_ceil(self.irq) as u8)
     }
+    /// Admission only. Never run a service from the wait loop. A zero
+    /// balance represents at least two periods spent in this five-period
+    /// window. Allow three periods plus one IRQ for phase alignment.
+    fn admit(
+        &mut self,
+        now: u64,
+        pause: &mut bool,
+        mut next_irq: impl FnMut() -> Option<u64>,
+    ) -> Option<(u64, u8)> {
+        if let Some(slice) = self.begin(now) {
+            return Some((now, slice));
+        }
+        if now < self.last || self.remaining != 0 || !core::mem::take(pause) {
+            return None;
+        }
+        let boundary = self.start.checked_add(5 * self.irq)?;
+        for _ in 0..4 {
+            let at = next_irq()?;
+            if at <= self.last || at.checked_sub(now)? > 4 * self.irq {
+                return None;
+            }
+            if at >= boundary {
+                return Some((at, self.begin(at)?));
+            }
+            self.last = at;
+        }
+        None
+    }
     fn end(&mut self, begin: u64, now: u64) -> Option<()> {
         if begin != self.last || now <= begin {
             return None;
@@ -121,19 +149,38 @@ impl Domain {
         self.online = false;
     }
     pub fn call(&mut self, word: u64) -> TaskExit {
-        self.run(0, word)
+        self.run(0, word, &mut false)
+    }
+    /// Foreground only. A caller may offer one pause across a group of
+    /// calls. This never grants time or repeats an entered call.
+    pub fn call_with_pause(&mut self, word: u64, pause: &mut bool) -> TaskExit {
+        self.run(0, word, pause)
     }
     #[cfg(feature = "diagnostics")]
     pub fn interrupt(&mut self, overrun: bool) -> TaskExit {
-        self.run(if overrun { 48 } else { 32 }, 0)
+        self.run(if overrun { 48 } else { 32 }, 0, &mut false)
     }
-    fn run(&mut self, offset: u64, word: u64) -> TaskExit {
+    fn run(&mut self, offset: u64, word: u64, pause: &mut bool) -> TaskExit {
         if !self.online {
             return TaskExit::Unavailable;
         }
         self.online = false;
-        let begin = crate::time::ticks();
-        let Some(slice) = self.budget.begin(begin) else {
+        let mut first = None;
+        let Some((begin, slice)) = self.budget.admit(crate::time::ticks(), pause, || {
+            let irq = crate::time::irq_ticks();
+            let start = *first.get_or_insert(irq);
+            if !crate::arch::wake_armed() {
+                return None;
+            }
+            // Running periodic timer only. Do not arm a stopped window,
+            // touch either FIFO payload or refresh the watchdog.
+            crate::arch::wait_after(irq);
+            let after = crate::time::irq_ticks();
+            if after <= irq || after.checked_sub(start)? > 4 {
+                return None;
+            }
+            Some(crate::time::ticks())
+        }) else {
             return TaskExit::Unavailable;
         };
         let exit = target::domain_call(self.slot, offset, word, slice);
@@ -196,5 +243,85 @@ mod tests {
                 assert_eq!(b.begin(50 + after).is_none(), after >= 20);
             }
         }
+    }
+
+    #[test]
+    fn a_funded_or_unoffered_call_never_pauses() {
+        let mut pause = true;
+        for phase in 0..50 {
+            for balance in 1..=20 {
+                let mut b = Budget::new(10, 0).unwrap();
+                b.remaining = balance;
+                assert_eq!(
+                    b.admit(phase, &mut pause, || panic!()),
+                    Some((phase, if balance <= 10 { 1 } else { 2 }))
+                );
+                assert!(pause);
+            }
+        }
+        let mut b = spent();
+        assert_eq!(b.admit(20, &mut false, || panic!()), None);
+        assert_eq!(b.admit(19, &mut pause, || panic!()), None);
+        assert!(pause);
+    }
+
+    fn spent() -> Budget {
+        let mut b = Budget::new(10, 0).unwrap();
+        assert_eq!(b.begin(0), Some(2));
+        assert_eq!(b.end(0, 20), Some(()));
+        b
+    }
+
+    #[test]
+    fn exhausted_entry_waits_once_and_preserves_charge_and_phase() {
+        for phase in 20..50 {
+            for first in 1..=10 {
+                let mut b = spent();
+                let mut pause = true;
+                let mut irq = phase + first;
+                let (entry, slice) = b
+                    .admit(phase, &mut pause, || {
+                        let t = irq;
+                        irq += 10;
+                        Some(t)
+                    })
+                    .unwrap();
+                assert!((50..60).contains(&entry));
+                assert_eq!(slice, 2);
+                assert_eq!(
+                    (b.start, b.charged, b.remaining, pause),
+                    (50, 20, 20, false)
+                );
+                assert_eq!(b.end(entry, entry + 20), Some(()));
+                assert_eq!(b.admit(entry + 20, &mut pause, || panic!()), None);
+                assert_eq!((b.charged, b.remaining), (40, 0));
+            }
+        }
+    }
+
+    #[test]
+    fn failed_or_interrupted_wait_cannot_dispatch_or_restore_funding() {
+        for times in [&[20][..], &[21, 20], &[30, 31, 32, 33, 50], &[40], &[]] {
+            let mut next = times.iter().copied();
+            let mut b = spent();
+            let mut pause = true;
+            assert_eq!(b.admit(20, &mut pause, || next.next()), None);
+            assert_eq!((pause, b.charged, b.remaining, b.start), (false, 20, 0, 0));
+        }
+        let mut b = Budget::new(10, u64::MAX - 30).unwrap();
+        b.end(u64::MAX - 30, u64::MAX - 10).unwrap();
+        assert_eq!(b.admit(u64::MAX, &mut true, || panic!()), None);
+    }
+
+    #[test]
+    fn a_late_wake_cannot_start_work_outside_the_time_bound() {
+        let mut b = spent();
+        assert_eq!(b.admit(23, &mut true, || Some(64)), None);
+        assert_eq!((b.start, b.charged, b.remaining), (0, 20, 0));
+        let mut b = spent();
+        assert_eq!(b.admit(23, &mut true, || Some(63)), Some((63, 2)));
+        assert_eq!((b.start, b.charged, b.remaining), (50, 20, 20));
+        b.end(63, 70).unwrap();
+        assert_eq!((b.charged, b.remaining), (27, 13));
     }
 }

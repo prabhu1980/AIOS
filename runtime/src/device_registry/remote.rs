@@ -21,6 +21,8 @@ pub(super) struct Remote {
     // Recovery floor for requests already committed by the grant owner.
     // The private page owns live duplicate detection and transaction state.
     floor: u64,
+    // One opportunity for the entire issued read and its optional write.
+    pause: bool,
 }
 
 impl Remote {
@@ -39,12 +41,14 @@ impl Remote {
             client,
             generation,
             floor: 0,
+            pause: false,
         };
         port.init()?;
         Ok(port)
     }
 
     fn init(&mut self) -> Result<(), DeviceError> {
+        self.pause = false;
         self.expect(msg::init(self.slot.generation()), msg::FLOOR)?;
         self.expect(self.floor, msg::READY)
     }
@@ -55,7 +59,9 @@ impl Remote {
     }
 
     fn ask(&mut self, word: u64) -> Result<u64, DeviceError> {
-        match self.slot.call(word) {
+        // Keep the exact word here, including an already consumed byte or
+        // transmit result. Never repeat register I/O or a submitted call.
+        match self.slot.call_with_pause(word, &mut self.pause) {
             TaskExit::Returned(v) if v != 0 => Ok(v),
             _ => Err(self.fail()),
         }
@@ -141,6 +147,9 @@ impl DevicePortV1 for Remote {
             return Err(DeviceError::Denied);
         }
         let tx = req.operation == DeviceOp::Write;
+        if !tx {
+            self.pause = true;
+        }
         self.expect(msg::open(self.slot.generation(), tx, req.len), msg::ID)?;
         self.floor = self.floor.max(req.request_id);
         let action = self.ask(req.request_id)?;
@@ -155,6 +164,12 @@ impl DevicePortV1 for Remote {
 }
 
 impl Console {
+    /// Only inspect immediately after a successful read. A consumed
+    /// opportunity means the periodic clock advanced during that transfer.
+    pub(crate) fn read_paused(&self) -> bool {
+        !self.0.port.pause
+    }
+
     pub fn offline(&self) -> bool {
         !self.0.port.slot.online()
     }
